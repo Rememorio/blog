@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Claude Code 源码阅读（十）：Prompt cache 不是开关，速度来自请求形状</title>
+    <title>长对话为什么有时秒回、有时突然变慢：看懂请求前缀 | Claude Code 源码阅读（十）</title>
     <meta
       name="description"
-      content="沿 Claude Code 公开镜像源码拆解 prompt cache、cache_control、稳定前缀、fork cache-safe params、cached microcompact、tool result replacement 和 cache break detection。"
+      content="把前九篇全部串起来：从缓存断点摆放、动态内容挪到尾部、测试头整场粘住、大结果预览逐字节复用，到响应级缓存断层检测，读懂 Claude Code 怎样维护稳定的请求前缀。"
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="Claude Code 源码阅读（十）：Prompt cache 不是开关，速度来自请求形状" />
+    <meta property="og:title" content="长对话为什么有时秒回、有时突然变慢：看懂请求前缀" />
     <meta
       property="og:description"
-      content="真正影响 Claude Code 速度和成本的，不是有没有打开缓存，而是 system、tools、messages、headers 和 fork suffix 是否被组织成可复用的请求前缀。"
+      content="Prompt Cache 的速度来自连续请求能否保持一字不差的前缀。这一篇拆清 Claude Code 为了护住这条前缀做的全部工程细节。"
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/fork-cache-prefix.png" />
@@ -20,59 +20,10 @@
     <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/claude-code/zh/prompt-cache-performance/" />
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/claude-code/en/prompt-cache-performance/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/claude-code/" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
-    <style>
-      .article-body strong {
-        color: var(--navy);
-        font-weight: 900;
-      }
-
-      .note.key-point {
-        border-color: rgba(197, 139, 45, 0.38);
-        background: rgba(197, 139, 45, 0.12);
-      }
-
-      .note.reading-contract {
-        border-color: rgba(31, 119, 123, 0.32);
-        background: rgba(31, 119, 123, 0.1);
-      }
-
-      .shape-example {
-        margin: 28px 0;
-      }
-
-      .shape-example pre {
-        margin-bottom: 8px;
-      }
-
-      .article-body pre code {
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-      }
-
-      .shape-example figcaption {
-        color: var(--muted);
-        font-size: 14px;
-        line-height: 1.55;
-      }
-
-
-      @media (max-width: 760px) {
-        .site-header .local-nav {
-          flex-wrap: wrap;
-          gap: 5px;
-          overflow-x: visible;
-          justify-content: center;
-        }
-
-        .site-header .local-nav a {
-          padding-inline: 6px;
-          font-size: 11px;
-        }
-      }
-    </style>
-  <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="stylesheet" href="../article.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -104,478 +55,265 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code 源码阅读 · 第十篇</p>
-            <h1>Prompt cache 不是开关，速度来自请求形状</h1>
+            <h1>长对话为什么有时秒回、有时突然变慢：看懂请求前缀</h1>
             <p class="lead">
-              写到第十篇，前面那些看起来分散的机制终于汇合到同一个问题：为什么同一段长会话，
-              有时下一轮能很快，有时又像从头读了一遍？Claude Code 的源码答案不是“打开 prompt cache 就行”，
-              而是让 system、tools、messages、headers、compact、resume 和 fork 子任务都尽量长成稳定的请求前缀。
+              修订单折扣单测聊到第 18 轮，前面十几轮都是两秒出字，怎么第 19 轮突然卡了十几秒、费用还猛涨了一截？
+              读到最后一篇，前面九篇的许多古怪设计终于汇成一条暗线：服务端缓存认的是<strong>从头开始一字不差的请求前缀</strong>，
+              Claude Code 几乎把半套运行时都围绕这条前缀精雕细琢。
             </p>
             <div class="meta-line">
-              <span>项目：Claude Code</span>
-              <span>主题：prompt cache / performance / request shape</span>
-              <span>范围：公开镜像源码与官方文档</span>
+              <span>系列 10 / 10</span>
+              <span>终章收束：用前缀纪律串起全系列</span>
+              <span>范围：2026-03-31 公开镜像快照</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/fork-cache-prefix.png"
-                alt="一次性内部 fork 复用父前缀 S，并在缓存断点之后追加任务 F；F 仍发送，但不写旁路缓存尾部"
+                alt="一次性内部 Fork 复用父会话已经缓存的前缀 S，在断点后附上短任务 F；F 照常发送，但跳过写入旁路缓存尾部"
               />
+              <figcaption>把缓存断点停在共享前缀末尾，一次性旁路任务就能白蹭前面几万字的缓存，又不污染主线尾部。</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
             <p>
-              <a href="../transcript-resume/">上一篇</a>讲 resume 时，我们一直在区分 UI、transcript、
-              运行时状态和 API request。到了 prompt cache，这个区分更重要。缓存命中的对象不是“聊天窗口”，
-              也不是“磁盘里的 transcript”，而是 provider 看到的一段请求前缀。
-              只要这段前缀的字节形状、工具 schema、系统块、cache marker、beta headers 或模型参数变了，
-              客户端本地再怎么觉得“还是同一段会话”，服务端也可能没法复用上一轮的处理结果。
+              你可以把 Anthropic 的 Prompt Cache 想象成一本带书签的厚字典：只要下一轮翻开时，从第 1 页到书签那一页的每一个字、
+              每一个工具定义、甚至请求头里的开关都和上一轮完全一致，服务端就直接从书签后面接着读，又快又省钱；
+              可只要第 3 页悄悄多了一行字，书签后面几万字就全得重新算一遍。
             </p>
 
-            <div class="note key-point">
+            <div class="reading-contract">
               <p>
-                这篇的结论先说清：<strong>Claude Code 能否复用缓存，取决于连续请求能否保留相同的前缀。</strong>
-                <code>cache_control</code> 只是 marker；真正让 marker 有用的，是把动态内容挪到尾部，
-                把会话级开关固定下来，让 fork 子任务共享前缀并只追加短尾巴，并确保 compact 和工具结果替换不会反复改写旧前缀。
+                <strong>这篇帮你搞清什么：</strong>看懂缓存断点在系统提示词和消息里各插在哪里；
+                明白延迟工具、晚连上的 MCP、测试请求头和超长工具输出替换分别怎么防止把前缀改花；
+                以及缓存真的突然掉了，客户端怎样自动对比前后请求找出嫌疑原因。
               </p>
             </div>
 
-            <div class="note reading-contract">
+            <div class="evidence-note">
               <p>
-                <strong>阅读目标：</strong>本篇只追客户端源码可见的缓存行为：
-                <code>getCacheControl()</code> 怎样生成 marker，<code>addCacheBreakpoints()</code>
-                怎样放置请求级 cache marker，动态工具和 beta header 怎样避免打穿前缀，
-                fork path 怎样复用父级 cache-safe params，cached microcompact 和 content replacement
-                怎样缩短上下文但保持旧前缀稳定，最后再看 cache break detection 用响应计数验证是否真的断了。
+                <strong>资料范围：</strong>接口规则参考
+                <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic Prompt Caching 文档</a>；
+                客户端请求构造、替换状态与断层检测核对自
+                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 公开镜像快照</a>。
               </p>
             </div>
 
+            <h2>一、书签怎么插：系统块和消息体各有规矩</h2>
             <p>
-              产品和 API 行为参考 Anthropic
-              <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">prompt caching 文档</a>
-              与 Claude Code
-              <a href="https://code.claude.com/docs/en/overview">官方概览</a>；
-              源码层来自
-              <a href="https://github.com/Rememorio/claude-code">Rememorio/claude-code 公开镜像</a>。
-              本文核对的是公开镜像 2026 年 3 月 31 日的固定快照，源码链接指向同一提交。它不是 Anthropic 官方源码仓库，也不能代表此后的产品实现。下文区分客户端可见字段、官方 API 合同和推断，不推导 provider 内部的 KV、缓存驱逐或替换算法。
-            </p>
-
-            <h2>一、Prompt cache 复用的是稳定前缀</h2>
-            <p>
-              如果把 prompt cache 想成一个布尔开关，很快会误读源码。Claude Code 的 API 请求不是一段单纯的 text prompt；
-              它至少由 system blocks、message list、tool schemas、model、thinking、extra body、beta headers
-              和 cache marker 共同构成。缓存复用依赖的是这些东西在可缓存前缀内足够稳定，而不是某个配置值孤立地为真。
+              在接口层，插书签靠的是 <code>cache_control</code> 字段。
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L430"><code>getCacheControl()</code> 与 <code>should1hCacheTTL()</code></a>
+              生成这个标记时，第一条纪律是<strong>会话中途别乱换缓存有效期（TTL）</strong>：
+              客户端在会话启动确定资格后会把结果缓存起来，避免聊到一半缓存标记突然从 5 分钟变成 1 小时，连带着把前缀形状改掉。
             </p>
 
             <p>
-              源码里最直接的 marker 生成在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L373"><code>getCacheControl()</code></a>。
-              它返回 <code>{ type: "ephemeral" }</code>，并在符合条件时加上 <code>ttl: "1h"</code>，
-              在全局缓存策略允许时加上 <code>scope: "global"</code>。这说明 marker 本身并不神秘：
-              它告诉 API 哪个断点可参与缓存；<code>scope: "global"</code> 属于这份客户端的条件路径，不能直接当作普通公开 API 对所有调用者的合同。真正难的是：下次请求来到同一个断点时，前面的结构还像不像上次。
-            </p>
-
-            <h3>1.1 TTL 也会影响请求形状</h3>
-            <p>
-              一个容易忽略的细节是 TTL。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L376-L430"><code>should1hCacheTTL()</code></a>
-              并不总走同一条资格检查。Bedrock 调用显式启用 <code>ENABLE_PROMPT_CACHING_1H_BEDROCK</code> 时直接返回 true；其他路径在首次需要时把用户资格和 allowlist 缓存到 bootstrap state，
-              目的是避免会话中途 GrowthBook 缓存或 overage 状态变化，导致 <code>cache_control</code>
-              从 5 分钟形状变成 1 小时形状，或者反过来。源码注释把这种变化视为缓存风险；能直接确认的是客户端 marker 与选择策略的稳定性，不能据此推导所有 provider 都使用相同的 TTL 缓存键规则。
-            </p>
-
-
-
-            <h3>1.2 system 和 message 各有自己的 marker 位置</h3>
-            <p>
-              system prompt 的 marker 在
+              插书签的位置由两处把关：系统提示词块在
               <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237"><code>buildSystemPromptBlocks()</code></a>
-              里加。源码还留下一个很硬的提醒：不要再为了缓存多加 block，否则可能被 API 拒绝。
-              message 侧则由
+              里加标记（注释特意提醒别乱拆多块，以免触碰 API 上限）；消息数组这边由
               <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109"><code>addCacheBreakpoints()</code></a>
-              控制。它每个请求只放一个 message-level <code>cache_control</code> marker；
-              普通请求放在最后一条 message，<code>skipCacheWrite</code> 场景则把 marker 放到倒数第二条，
-              让共享前缀可以被读到，但 fork-only 尾巴不留下新的缓存尾部。
+              只插<strong>一个</strong>消息级断点：
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">shape-level example
+              <pre><code class="language-text">普通主线对话：
+  [系统 + 工具 + 稳定历史 S] + [本轮最新消息 U] ◀── 断点插在最后，顺手把 S + U 写进缓存
 
-main turn:
-  S = system + tools + stable history
-  U = current user turn
-  cache marker sits after S + U
-
-fire-and-forget fork:
-  S = shared parent prefix
-  F = fork-only task suffix
-  cache marker sits after S, not after S + F</code></pre>
-              <figcaption>
-                这只是形状示例，不表示 provider 内部索引。源码事实是：<code>skipCacheWrite</code>
-                会改变 marker index，让短生命周期 fork 读共享前缀而不写入自己的尾巴。<code>F</code> 仍会作为未缓存输入处理；在 compact fork 里它就是摘要任务指令，父对话之后不会从这段旁路尾部继续。
-              </figcaption>
+一次性旁路任务（如生成摘要、记忆提炼，设置 skipCacheWrite）：
+  [父会话共享前缀 S] ◀── 断点往前移一格 + [一次性任务指令 F]
+  效果：白读 S 的热缓存；F 照常算输入，但不再为 S + F 写一份没人会接着聊的废缓存</code></pre>
+              <figcaption>把断点往前挪一格，是“蹭父会话缓存、不浪费缓存写入费”的核心技巧。</figcaption>
             </figure>
 
-            <h2>二、动态内容必须躲开稳定前缀</h2>
+            <h2>二、把爱变动的东西统统挪出前缀</h2>
             <p>
-              一个 coding agent 的请求很容易变：工具池会变，MCP server 会重连，Chrome 工具可能晚到，
-              slash command 和 skill 会让可用能力变化，advisor 可能临时打开。简单做法是每次把这些动态材料都塞进系统提示词前面。
-              但这样每多一个工具、少一个工具，稳定前缀就被改写了。
-            </p>
-
-            <p>
-              Claude Code 的源码里有很多“为了不动前缀”的小设计。
-              在 API 请求装配中，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1322-L1345">deferred tools</a>
-              原本会被 prepend 成一段 meta user message；注释说如果启用 delta attachment，就改走持久化的
-              <code>deferred_tools_delta</code>，因为每次工具池变化都 prepend 会 bust cache。
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1347-L1356">Chrome tool-search instructions</a>
-              也是同样逻辑：Chrome 晚连接时，如果把说明 append 到 system prompt，会打穿 prompt cache，
-              所以启用 delta 后挪到 <code>mcp_instructions_delta</code>。
-            </p>
-
-            <p>
-              MCP 和 global cache 的关系也在请求装配处显式处理。
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230">源码判断</a>
-              全局缓存可用时，如果将要渲染的是用户级、动态的 MCP tool，就不把 marker 放在 system prompt 的全局缓存路径上。
-              这不是保守地牺牲性能，而是避免把某个用户的动态工具段误当成全局稳定材料。
-            </p>
-
-            <p>
-              <a href="../memory-layer/">第二篇 Memory</a> 里提到的 <code>CLAUDE.md</code>、auto memory 和 agent memory
-              都在提醒我们：长期材料要先看 prompt 入口，再谈 cache。<code>CLAUDE.md</code> / rules 不是 system prompt 本体，
-              而是经 <code>prependUserContext()</code> 变成 meta user message，进入 API-bound messages 的前部；
-              auto memory 的内容 entrypoint 可被注入 user context 或 relevant-memory attachments，写入/检索规则则来自 memory prompt section。
-              于是判断标准就很简单：最终写入请求的文本稳定时，它可以和其他前缀材料一起被复用；
-              memory 文件、auto-memory index 或其他 user-context 文本在重载后不同，provider 看到的前缀也可能变化。
-              所以“memory 是动态的”不是 cache 失效的充分条件，<strong>最终写入 API request 的那段文本变了</strong>才是关键。
+              写代码的过程中，环境总在变：外部工具晚连上了、延迟工具刚被搜出来、某个实验开关临时打开了。
+              如果随手把这些新信息插在系统提示词或消息最开头，前缀立刻就断。Claude Code 沿着整个请求做了六处“防变动”隔离：
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>动态来源</th>
-                    <th>源码处理</th>
-                    <th>保护的东西</th>
+                    <th>容易变动的东西</th>
+                    <th>如果直接改开头会怎样</th>
+                    <th>源码怎么躲开前缀</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td>memory / user context</td>
-                    <td>通过 <code>prependUserContext()</code> 进入 messages 前部。</td>
-                    <td>长期规则稳定时可随前缀复用；重载或写入后可能改写前缀。</td>
+                    <td><code>CLAUDE.md</code> 与记忆</td>
+                    <td>每轮扫盘改写 <code>messages[0]</code>，前缀全作废</td>
+                    <td>进程内缓存读取结果，只在重载或压缩时刷新（第二篇）。</td>
                   </tr>
                   <tr>
-                    <td>deferred tools</td>
-                    <td>优先走 delta attachment，避免每次 prepend 新 meta message。</td>
-                    <td>messages 前缀不因工具池发现顺序改变。</td>
+                    <td>延迟加载工具列表</td>
+                    <td>每发现一个新工具就改开头提示消息</td>
+                    <td>启用增量模式后，改在对话尾部追加 <code>deferred_tools_delta</code> 补丁（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1322-L1345"><code>claude.ts</code></a>）。</td>
                   </tr>
                   <tr>
-                    <td>Chrome tool instructions</td>
-                    <td>连接晚到时移出 system prompt append 路径。</td>
-                    <td>system prompt 不被临时说明打穿。</td>
+                    <td>晚连上的 Chrome / MCP 说明</td>
+                    <td>追加进系统提示词，直接打穿整条缓存</td>
+                    <td>改走尾部的 <code>mcp_instructions_delta</code>（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1347-L1356"><code>claude.ts</code></a>）。</td>
                   </tr>
                   <tr>
-                    <td>MCP tools</td>
-                    <td>动态 MCP tool 会改变 global cache strategy。</td>
-                    <td>全局缓存只覆盖真正稳定的 system prompt。</td>
+                    <td>MCP 工具与内置工具混排</td>
+                    <td>新工具按字母插队，后面工具定义全移位</td>
+                    <td>内置工具固定连续排在最前，MCP 与顾问工具追加在后（第六篇）。</td>
                   </tr>
                   <tr>
-                    <td>advisor tool</td>
-                    <td>追加在已有 tool schemas 后面。</td>
-                    <td>开关 advisor 只扰动尾部，而不是整段工具前缀。</td>
+                    <td>动态 MCP 工具与全局缓存</td>
+                    <td>把某用户私有工具混进全局缓存范围</td>
+                    <td>检测到动态 MCP 工具时主动切出系统提示词的全局缓存路径（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230"><code>claude.ts</code></a>）。</td>
                   </tr>
                   <tr>
-                    <td>beta headers</td>
-                    <td>会话级 sticky-on latch。</td>
-                    <td>中途开关不改变 server-side cache key。</td>
+                    <td>Beta 请求头（如快速模式、缓存编辑）</td>
+                    <td>中途开关一次头字段，服务端缓存键直接变</td>
+                    <td>一旦某请求头首次发出去，整场会话粘住持续发送，只在请求体里动态开关实际行为（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1689"><code>claude.ts</code></a>）。</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
-            <h3>2.1 headers 也要稳定</h3>
+            <h2>三、压缩和替换大输出时，照样死守逐字节一致</h2>
             <p>
-              很多 cache miss 不来自正文，而来自请求配置。Claude Code 在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1458">API 装配中 latch 动态 beta headers</a>：
-              AFK、fast mode、cache editing、thinking clear 都有各自的 sticky 逻辑。
-              注释写得很清楚：一旦某个 header 首次发送，就尽量在本会话余下请求中继续发送，
-              以免中途 toggle 改变 server-side cache key。
+              除了防着新东西插队，还有两处最容易在不知不觉中把旧前缀改花的暗坑：<strong>缩短旧工具输出</strong>和<strong>压缩长历史</strong>。
+            </p>
+
+            <h3>3.1 大输出替换：见过的就冻住，换过的原样复用</h3>
+            <p>
+              跑完 <code>pnpm test</code> 吐出五万字日志时，客户端会把完整日志存盘，只把一小段预览放进消息。
+              这里藏着一个隐蔽的缓存杀手：假如第 5 轮时 A 日志没被替换、B 日志被换成了预览，结果第 6 轮重新算预算又把 A 替换了，
+              或者重新去硬盘读 B 拼出了一段多了个换行符的新预览——前面已经热好的前缀瞬间报废。
             </p>
 
             <p>
-              这里的微妙之处是“header 稳定”和“行为仍可动态”并不冲突。
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1642-L1657">fast mode</a>
-              的 header 会 latch，<code>speed="fast"</code> 仍然会按 cooldown 动态决定；
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1672-L1689">cache editing</a>
-              的 beta header 会 latch，但是否真的发送 <code>cache_edits</code> 仍由当前 feature 和 provider 条件决定。
-              也就是说，源码把“会影响 cache key 的外形”和“本轮实际行为”拆开了。
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L789"><code>ContentReplacementState</code></a>
+              立下了一条铁律：每条工具结果只做一次决定。
             </p>
 
-            <h2>三、Fork path：为了 cache，故意不像普通 subagent</h2>
+            <figure class="shape-example">
+              <pre><code class="language-text">seenIds      = { A, B }
+replacements = { B: "结果已存入 /path/...，前 300 字符预览..." }
+
+第 6 轮重新组装请求时：
+  · A（已见过、没替换） → 永久冻住保留原文，后续轮次保持不变
+  · B（已见过、已替换） → 直接查表贴回同一串字节，跳过重新读盘重拼
+  · C（本轮刚出现的新结果）→ 只有它参与本轮预算裁决</code></pre>
+              <figcaption>这也是第九篇坚持把替换账写进磁盘、第七篇 Fork 坚持克隆替换账的原因：跨轮、续跑和分叉都必须算出同一串字节。</figcaption>
+            </figure>
+
+            <h3>3.2 缓存编辑与摘要 Fork</h3>
             <p>
-              第七篇讲 subagent 时，我们已经看过普通子代理会有自己的 system prompt、工具上下文、权限模式和消息链。
-              但 fork path 不是普通子代理。它的目标不是“换一个人格去做任务”，而是从父会话分出一条短尾巴，
-              让子任务尽量复用父查询已经写好的缓存前缀。
+              同样的思路也贯穿了压缩：缓存已经变冷时，按时间直接把旧工具输出清空成占位文本，省下重算成本；
+              缓存还热着时，则走 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L295-L390"><code>cachedMicrocompactPath()</code></a>，
+              保持本地旧消息原样，在发请求时附上 <code>cache_edits</code> 指令，并在
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1528-L1533"><code>paramsFromContext</code> 构造前一次性消费</a>，
+              避免同轮重试时把删除指令发重或漏发。到了真要做全量压缩时，写摘要的那一轮也默认走共享前缀 Fork，尽量蹭完父会话最后一把热缓存。
             </p>
 
+            <h2>四、缓存真掉了怎么办：用请求指纹抓现场</h2>
             <p>
-              这个设计在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L483-L541"><code>AgentTool.tsx</code></a>
-              里写得很直白：fork child 继承父级 system prompt，而不是使用 FORK_AGENT 自己的 system prompt；
-              <code>buildForkedMessages()</code> 会复制父 assistant message 和占位 tool results，再追加每个 child 自己的 directive。
-              到
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L603-L633">组装 <code>runAgent</code> 参数</a>
-              时，fork path 还会传父级工具数组、父级消息和 <code>useExactTools: true</code>。
-            </p>
-
-            <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L666-L695"><code>runAgent()</code></a>
-              继续沿着这个选择走：<code>useExactTools</code> 的 fork child 继承父级
-              <code>isNonInteractiveSession</code> 和 <code>thinkingConfig</code>。普通 subagent 则会关闭 thinking 来控输出成本。
-              如果把 fork child 当普通 subagent 处理，system、tools、thinking config 任意一个不一致，缓存前缀都可能从第一次不同处断掉。
-            </p>
-
-
-
-            <p>还要区分两条实现：上面解释的是 <code>AgentTool</code> 的 fork child；封面则聚焦内部 <code>runForkedAgent()</code> 的一次性摘要等旁路。两者都维护共享参数，但是否写 transcript、是否限制工具、是否设置 <code>skipCacheWrite</code> 由具体调用决定，不能把封面的策略推广到所有 subagent。</p>
-
-            <h2>四、Compact：缩短上下文时，也不能随手改旧前缀</h2>
-            <p>
-              上下文压缩看起来和 prompt cache 天然冲突：既然 compact 会改 messages，它不是必然让缓存失效吗？
-              Claude Code 的答案分两层。第一层是 full compact：它把旧会话总结成新的 compact 标记与摘要，
-              之后的请求自然进入一条新前缀。第二层是 microcompact / content replacement：
-              它们想缩短模型可见的工具结果，但尽量不让已经缓存过的旧前缀字节突然漂移。
-            </p>
-
-            <p>
-              full compact 也有 cache sharing。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L431-L458">compact 主流程</a>
-              读取 <code>tengu_compact_cache_prefix</code>，默认让 compact summary 的 fork 路径复用主会话 prompt cache。
-              这和前面的 fork path 是同一套思想：summary request 是短生命周期 side path，
-              它应该读取主会话稳定前缀，而不是把自己当成完全陌生的请求从头开始。
-            </p>
-
-            <p>
-              cached microcompact 更直接。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L292"><code>microcompactMessages()</code></a>
-              先处理时间触发：如果离上一条 assistant message 太久，源码认为服务端缓存可能已经过期，
-              这时直接走 content-clear 老工具结果，因为完整前缀反正要重写。只有在 main thread、feature 打开、模型支持、
-              缓存仍有意义时，才进入 cached microcompact。
-            </p>
-
-            <p>
-              cached path 的关键注释在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L295-L304"><code>cachedMicrocompactPath()</code></a>：
-              它不修改本地 message content；<code>cache_reference</code> 和 <code>cache_edits</code>
-              在 API 层添加；它追踪工具结果并排队 cache edits。
-              选出需要删除的引用时，
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L332-L390">源码会 queue <code>cache_edits</code></a>，
-              通知 cache break detection 之后可能出现预期下降，然后返回未改动的 messages。此时只是排队删除意图；实际收益要等 API 响应的 <code>cache_deleted_input_tokens</code>，再扣除前次累计值后才能报告。
-            </p>
-
-
-
-            <figure class="shape-example"><pre><code class="language-text">缓存编辑的简化状态变化：
-旧 tool_result：tool_use_id = T，cache_reference = T，正文不改
-本轮排队：cache_edits → delete(cache_reference = T)
-API 构造：加入并固定 edits 的消息位置；重试复用同一批 edits
-响应之后：累计 cache_deleted_input_tokens - 旧累计值 = 本次报告删除量
-
-本地 transcript 保留工具结果；排队删除不等于服务端已经删除。</code></pre><figcaption>公开快照展示的是删除引用与响应计数合同，不证明 provider 怎样重算或保留后续 KV 状态。</figcaption></figure>
-
-            <h3>4.1 cache_edits 不是“本地删消息”</h3>
-            <p>
-              <code>addCacheBreakpoints()</code> 里可以看到 cache editing 的真正入口。
-              它先把正常 message 转成 API param，再在启用 cached microcompact 时
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3112-L3159">去重并插入 <code>cache_edits</code> block</a>。
-              后面还会给处于缓存前缀内的 tool_result 加 <code>cache_reference</code>。
-              所以它保护的是 provider-side cached prefix 的可编辑路径，而不是把本地 transcript 改得更短。
-            </p>
-
-            <p>
-              这也是为什么它要把 pending edits 在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1528-L1533">定义 <code>paramsFromContext</code> 之前消费一次</a>。
-              <code>paramsFromContext</code> 可能被 logging、retry、fallback 多次调用；
-              如果每次调用都重新消费 pending edits，同一轮重试里的请求形状就会自己不一致。
-            </p>
-
-            <h2>五、Tool result replacement：变小，也要字节一致</h2>
-            <p>
-              工具输出太大时，Claude Code 会把大结果持久化到本地，只把 preview 放进模型视野。
-              但这里也不能“看心情替换”。一个旧 tool_result 第一轮没被替换，第二轮突然替换；
-              或者第一轮替换成某段 preview，第三轮重新从磁盘读出一段略有差异的 preview，
-              都会改变已经缓存过的前缀。
-            </p>
-
-            <p>
-              所以 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L405"><code>toolResultStorage.ts</code></a>
-              明确维护 <code>ContentReplacementState</code>。<code>seenIds</code> 记录哪些 tool result 已经过预算判断；
-              <code>replacements</code> 记录已经持久化并替换的 preview 字符串。
-              注释强调：被替换过的结果以后通过 Map lookup 重新应用，不做文件 I/O，保证 byte-identical。
-              fork 这类共享缓存前缀的路径还会 clone replacement state，让子任务和父任务做出同样选择。
-            </p>
-
-            <p>
-              预算执行时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L641-L667">候选结果先按历史决策分区</a>：
-              以前替换过的必须复用同一段 preview；以前见过但没替换的冻结，不允许后面再替换；
-              只有从未见过的 fresh 结果才参与新一轮预算选择。
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L739-L789"><code>enforceToolResultBudget()</code></a>
-              的注释把这个约束说得更直接：以前处理过的消息每轮只重新应用缓存 replacement，
-              新消息才做预算判断。
-            </p>
-
-
-
-            <figure class="shape-example"><pre><code class="language-text">替换决策示例（概念形状）：
-seenIds = {A, B}
-replacements = {B: "已保存结果的位置 + 同一段 preview"}
-
-下一轮：
-A 已见过但无 replacement → 保留原文，不重新决定
-B 已有 replacement → 复用同一个字符串，不重新读取文件
-C 从未见过 → 进入本轮预算选择
-
-resume 恢复决策；共享前缀的 fork 复制决策。</code></pre><figcaption>preview 是持久化后的确定文本，不是模型重新写出的摘要，也不是一个自动解引用的虚构 URI。</figcaption></figure>
-
-            <h3>5.1 resume 和 fork 都要带上替换历史</h3>
-            <p>
-              这和上一篇 resume 连在一起。替换历史如果恢复错了，旧 transcript 能读回来，
-              但下一轮 API request 会变成另一条前缀。源码在 <code>ContentReplacementState</code>
-              的生命周期注释里把 main thread、subagent、resumeAgentBackground 和 cache-sharing fork 都列出来；
-              目的不是为了本地文件管理好看，而是让“哪些 tool result 应该还是 preview”这件事跨 turn、resume、fork 都稳定。
-            </p>
-
-            <p>
-              并发执行时还有一个更细的时序问题：
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L802-L849">源码在 await 前后维护 <code>seenIds</code> 和 <code>replacements</code> 的原子性</a>。
-              如果并发读者看到某个 id 已经 seen，但 replacement 还没写入，它可能把这个结果误判成 frozen，
-              发送完整内容；而主线程发送的是 preview。两条路径对同一个历史前缀给出不同 wire content，结果就是 cache miss。
-            </p>
-
-            <h2>六、Cache break detection：别靠感觉判断命中</h2>
-            <p>
-              前面讲的都是“怎样避免 break”。但真正上线后，客户端还要回答另一个问题：
-              如果 cache read tokens 突然掉了，到底是 system prompt 改了、tools 变了、TTL 到了、headers 变了，
-              还是 provider 侧路由或 eviction？Claude Code 为此有一套 cache break detection。
-            </p>
-
-            <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L99"><code>PreviousState</code></a>
-              里保存 system hash、tools hash、cache_control hash、tool names、model、fast mode、global cache strategy、
-              beta headers、overage、cached microcompact、effort、extra body、上一轮 cache read tokens 和 pending changes。
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L133-L158"><code>getTrackingKey()</code></a>
-              又把 main thread、SDK、tracked agents 和 compact 分开；compact 会共享 <code>repl_main_thread</code>
-              的 tracking key，因为它共享同一套 cache-safe params。
-            </p>
-
-            <p>
-              API 请求前，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1460-L1485">query 装配调用 <code>recordPromptState()</code></a>。
-              注意它传的是已经 latch 后的 header 状态，并且排除了 <code>defer_loading</code> tools，
-              因为这些工具不会进入实际 prompt。也就是说 detection 不是拿“用户开了什么开关”做猜测，
-              而是记录“本次真的会影响 server-side cache key 的客户端可见形状”。
-            </p>
-
-            <p>
-              API 响应后，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L2382-L2392">源码用 response usage 调 <code>checkResponseForCacheBreak()</code></a>。
-              这个函数先比较上一轮和本轮的 <code>cache_read_input_tokens</code>，
-              首次调用没有比较基线；之后只有下降超过上一轮的 5%，且至少减少 2,000 tokens，才继续诊断。如果 cached microcompact 已设置预期删除标志，
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L470-L481">它把下降视为预期现象</a>。
-              真正疑似 break 时，才把 model、system、tools、cache_control、betas、effort、extra body
-              等变化整理成候选解释。下降阈值和同时观察到的字段变化并不证明因果；缓存时间、路由或驱逐仍可能需要服务端证据。
+              就算做了这么多防护，第 19 轮还是突然变慢了——到底是工具变了、系统提示词变了、测试头变了，还是单纯服务端缓存过期？
+              Claude Code 内置了一套缓存断层检测器
+              （<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L481"><code>promptCacheBreakDetection.ts</code></a>）。
             </p>
 
             <figure class="figure">
               <img
                 src="../assets/prompt-cache-break-detection.png"
-                alt="Prompt cache break detection 图，展示 PreviousState、cache_read tokens、expected deletion、suspected break 和原因清单"
+                alt="缓存断层检测：发请求前记录系统提示词、工具列表、缓存标记、请求头等状态哈希，响应回来后对比 cache_read_input_tokens，排除预期的缓存编辑删除后输出变化清单"
               />
-              <figcaption>Cache break detection 先排除预期的缓存删除，再把异常下降与请求变化对照；它提供排查线索，不是服务端缓存失效的因果证明。</figcaption>
+              <figcaption>它把客户端所有会影响缓存键的字段都留了指纹，响应一回来就能逐项对账排查。</figcaption>
             </figure>
 
-            <h2>七、把十篇串起来：这些机制都会改变下一次请求</h2>
             <p>
-              到这里，Claude Code 系列的第一轮路线就完整了。第一篇建立运行主线；
-              第二篇讲 Memory 怎样进入 prompt；第三篇讲运行时上下文怎样转换成模型请求；
-              第四、五篇讲工具怎样执行、权限怎样决定是否放行；第六篇讲命令、skills、MCP 怎样把能力引入本轮；
-              第七篇讲 subagent 和 fork；第八篇讲 hooks 的生命周期插槽；第九篇讲 transcript 和 resume；
-              第十篇把这些都收回到性能层。
+              每次发请求前，客户端调用 <code>recordPromptState()</code>，把系统提示词哈希、生效工具列表哈希（排除未发送的延迟工具）、
+              缓存标记哈希、请求头、模型、思考强度等全部记成一份指纹；
+              响应回来后，<code>checkResponseForCacheBreak()</code> 拿本轮的 <code>cache_read_input_tokens</code> 跟上一轮比对——
+              只有当跌幅超过 5% 且至少掉了 2,000 tokens，而且刚才没有排过预期的 <code>cache_edits</code> 删除时，
+              才把前后两份指纹里变了的字段拉出一张嫌疑清单供诊断。当然，如果清单里全都没变，那往往就指向服务端过期、驱逐或路由切换。
+            </p>
+
+            <h2>五、回头看全系列：十篇合在一起护同一件事</h2>
+            <p>
+              读完第十篇，回头再扫一遍前九篇，十个模块彼此咬合成一套完整的工程系统：
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>机制</th>
-                    <th>如果只看功能</th>
-                    <th>从 prompt cache 看</th>
+                    <th>回头看前九篇</th>
+                    <th>表面在解决什么</th>
+                    <th>落到请求前缀与运行纪律上</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td>memory layer</td>
-                    <td>保存长期规则。</td>
-                    <td>不是 transcript；它写入 user context 后会成为请求前缀的一部分。</td>
+                    <td>01 总览 &amp; 04 工具</td>
+                    <td>走通对话循环和本地动手</td>
+                    <td>把输入排队、工具分批、回执配对理顺成稳定主线。</td>
                   </tr>
                   <tr>
-                    <td>context management</td>
-                    <td>把长会话变短。</td>
-                    <td>决定哪些内容留在稳定前缀，哪些变成尾部或摘要。</td>
+                    <td>02 长期记忆</td>
+                    <td>跨会话记住 <code>pnpm test</code></td>
+                    <td>用内存缓存稳住 <code>messages[0]</code>，不在稳定轮次里反复改开头。</td>
                   </tr>
                   <tr>
-                    <td>tools / MCP</td>
-                    <td>给模型更多能力。</td>
-                    <td>工具 schema 和动态说明会改变 cache key，必须控制注入位置。</td>
+                    <td>03 上下文管理</td>
+                    <td>对话太长装不下</td>
+                    <td>先轻后重减压，热缓存优先用引用删除，迫不得已才重建新前缀。</td>
                   </tr>
                   <tr>
-                    <td>permissions / hooks</td>
-                    <td>拦截副作用。</td>
-                    <td>hooks 结果和运行时状态不能无意污染缓存前缀。</td>
+                    <td>05 权限 &amp; 08 Hooks</td>
+                    <td>管住副作用与扩展流程</td>
+                    <td>钩子输出和拒绝原因按规范入队，避免随意篡改历史前缀。</td>
                   </tr>
                   <tr>
-                    <td>subagent / fork</td>
-                    <td>把任务分出去。</td>
-                    <td>普通 subagent 隔离上下文；fork child 共享父级稳定前缀。</td>
+                    <td>06 能力 &amp; 07 子代理</td>
+                    <td>接入技能、MCP 与分工协作</td>
+                    <td>内置工具固定在前保前缀；需要共享背景的子任务靠 Fork 照抄父前缀。</td>
                   </tr>
                   <tr>
-                    <td>resume / replacement</td>
-                    <td>继续旧会话。</td>
-                    <td>恢复的不只是 messages，还要恢复会影响 wire prefix 的替换决策。</td>
-                  </tr>
-                  <tr>
-                    <td>compact / microcompact</td>
-                    <td>压缩上下文。</td>
-                    <td>full compact 建新前缀；cached microcompact 尽量编辑旧缓存而不改本地历史。</td>
+                    <td>09 记录与恢复</td>
+                    <td>关机重启接着干</td>
+                    <td>连同大结果替换账一起持久化，保证明天发出的字节和昨天一模一样。</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
-            <p>
-              所以，Claude Code 的 prompt cache 不是最后加上的性能小技巧，而是倒逼很多 runtime 设计变得精细的约束。
-              请求形状越稳定，长会话、fork、compact、resume 和工具输出替换才越像一套系统；
-              请求形状一漂，前面再多工程都可能在下一次 API 调用时重新付账。
-            </p>
+            <div class="note key-point">
+              <p>
+                <strong>全系列收尾的一句经验：</strong>
+                做长期运行的编程 Agent，模型能力决定上限，客户端工程决定它能不能又稳、又安全、又便宜地跑完五十轮。
+                把“给人看的界面、存硬盘的档案、发模型的请求”拆清楚，再用权限守住副作用、用前缀纪律守住缓存，整套系统就立住了。
+              </p>
+            </div>
+
+            <nav class="chapter-pager" aria-label="上下篇导航">
+              <a href="../transcript-resume/">
+                <span class="pager-label">上一篇 · 第九篇</span>
+                <span class="pager-title">← 关掉终端再回来，Claude Code 怎样把会话原样接上</span>
+              </a>
+              <a class="pager-next" href="../">
+                <span class="pager-label">系列完结</span>
+                <span class="pager-title">返回 Claude Code 源码阅读目录 →</span>
+              </a>
+            </nav>
 
             <h2 id="sources">参考源码与文档</h2>
             <ul class="source-list">
-              <li><a href="https://github.com/Rememorio/claude-code">Rememorio/claude-code 公开镜像</a></li>
-              <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic prompt caching</a></li>
-              <li><a href="https://code.claude.com/docs/en/overview">Claude Code overview</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L373">claude.ts：getCacheControl</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L376-L430">claude.ts：should1hCacheTTL</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230">claude.ts：global cache strategy and MCP tools</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1322-L1356">claude.ts：deferred tools and Chrome instructions</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1458">claude.ts：latched beta headers</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1518-L1720">claude.ts：paramsFromContext and cache edits</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3048-L3165">claude.ts：addCacheBreakpoints</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237">claude.ts：buildSystemPromptBlocks</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L483-L633">AgentTool.tsx：fork path cache-identical prefix</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L666-L695">runAgent.ts：useExactTools options</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L431-L458">compact.ts：promptCacheSharingEnabled</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L390">microCompact.ts：cached microcompact path</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L405">toolResultStorage.ts：ContentReplacementState</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L641-L789">toolResultStorage.ts：replacement partition and budget</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L158">promptCacheBreakDetection.ts：tracking state and keys</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L247-L430">promptCacheBreakDetection.ts：recordPromptState</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L437-L698">promptCacheBreakDetection.ts：checkResponseForCacheBreak</a></li>
+              <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic Prompt Caching 文档</a></li>
+              <li><a href="https://code.claude.com/docs/en/overview">Claude Code 官方概览</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L430">claude.ts：getCacheControl 与 1h TTL 资格缓存</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1689">claude.ts：全局缓存策略、增量补丁与粘滞请求头</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3048-L3237">claude.ts：addCacheBreakpoints 与系统提示词分块</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L483-L633">AgentTool.tsx：Fork 照抄父级前缀</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L390">microCompact.ts：时间清空与缓存编辑路径</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L849">toolResultStorage.ts：ContentReplacementState 冻结与原子性</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L698">promptCacheBreakDetection.ts：缓存断层记录与比对</a></li>
             </ul>
           </section>
         </article>
@@ -587,85 +325,8 @@ resume 恢复决策；共享前缀的 fork 复制决策。</code></pre><figcapti
       <a href="#top">回到顶部</a>
     </footer>
 
-    <script>
-      (() => {
-        const article = document.querySelector(".article-body");
-        const toc = document.querySelector("#toc");
-        if (!article || !toc) return;
-
-        document.querySelectorAll("table").forEach((table) => {
-          const headers = Array.from(table.querySelectorAll("thead th")).map((th) =>
-            th.textContent.trim()
-          );
-          table.querySelectorAll("tbody tr").forEach((row) => {
-            Array.from(row.children).forEach((cell, index) => {
-              if (headers[index]) cell.dataset.label = headers[index];
-            });
-          });
-        });
-
-        const headings = Array.from(article.querySelectorAll("h2, h3, h4"));
-        if (!headings.length) return;
-
-        const counts = new Map();
-        const slugify = (text) => {
-          const base = text
-            .toLowerCase()
-            .trim()
-            .replace(/[^\p{Letter}\p{Number}]+/gu, "-")
-            .replace(/^-+|-+$/g, "");
-          return base || "section";
-        };
-
-        const list = document.createElement("ol");
-        list.className = "toc-list";
-        const lastItems = new Map();
-
-        const childListFor = (item) => {
-          let child = item.querySelector(":scope > ol");
-          if (!child) {
-            child = document.createElement("ol");
-            child.className = "toc-sublist";
-            item.appendChild(child);
-          }
-          return child;
-        };
-
-        const parentListFor = (level) => {
-          if (level === 2) return list;
-          if (level === 3 && lastItems.get(2)) return childListFor(lastItems.get(2));
-          if (level === 4 && lastItems.get(3)) return childListFor(lastItems.get(3));
-          if (level === 4 && lastItems.get(2)) return childListFor(lastItems.get(2));
-          return list;
-        };
-
-        headings.forEach((heading) => {
-          if (!heading.id) {
-            const text = heading.textContent.trim();
-            const base = slugify(text);
-            const seen = counts.get(base) || 0;
-            counts.set(base, seen + 1);
-            heading.id = seen === 0 ? base : `${base}-${seen + 1}`;
-          }
-
-          const level = Number(heading.tagName.slice(1));
-          const item = document.createElement("li");
-          item.className = `toc-${heading.tagName.toLowerCase()}`;
-          const link = document.createElement("a");
-          link.href = `#${heading.id}`;
-          link.textContent = heading.textContent;
-          item.appendChild(link);
-          parentListFor(level).appendChild(item);
-          lastItems.set(level, item);
-          for (let deeper = level + 1; deeper <= 4; deeper += 1) {
-            lastItems.delete(deeper);
-          }
-        });
-
-        toc.appendChild(list);
-      })();
-    </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script src="../article.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>

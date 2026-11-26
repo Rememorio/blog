@@ -3,68 +3,27 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>How Claude Code isolates subagents and forked work | Rememorio Blog</title>
-    <meta name="description" content="A source-reading article on Claude Code subagents, AgentTool, worker tool pools, fork path, cache-stable child queries, and context isolation." />
+    <title>Delegating to a Subagent: Context Isolation and Prefix Reuse | Claude Code Source Notes (Part 7)</title>
+    <meta
+      name="description"
+      content="Follow a repo-wide caller lookup to see how Claude Code standard subagents build fresh prompts and narrowed tool pools, how Fork subagents copy the parent prefix byte-for-byte for cache reuse, and what subagent contexts isolate."
+    />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="How Claude Code isolates subagents and forked work | Rememorio Blog" />
-    <meta property="og:description" content="A source-reading article on Claude Code subagents, AgentTool, worker tool pools, fork path, cache-stable child queries, and context isolation." />
+    <meta property="og:title" content="Delegating to a Subagent: Context Isolation and Prefix Reuse" />
+    <meta
+      property="og:description"
+      content="Compare standard sync subagents, async workers, and Fork subagents across prompts, tool pools, isolation boundaries, and prompt-cache reuse."
+    />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/worker-tool-scope.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/claude-code/en/subagents-fork/" />
     <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/claude-code/zh/subagents-fork/" />
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/claude-code/en/subagents-fork/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/claude-code/" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
-    <style>
-      .article-body strong {
-        color: var(--navy);
-        font-weight: 900;
-      }
-
-      .note.route-note {
-        border-color: rgba(31, 119, 123, 0.32);
-        background: rgba(31, 119, 123, 0.1);
-      }
-
-      .note.route-note strong {
-        color: var(--rose);
-      }
-
-      .shape-example {
-        margin: 28px 0;
-      }
-
-      .shape-example pre {
-        margin-bottom: 8px;
-      }
-
-      .article-body pre code {
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-      }
-
-      .shape-example figcaption {
-        color: var(--muted);
-        font-size: 14px;
-        line-height: 1.55;
-      }
-
-      @media (max-width: 760px) {
-        .site-header .local-nav {
-          flex-wrap: wrap;
-          gap: 5px;
-          overflow-x: visible;
-          justify-content: center;
-        }
-
-        .site-header .local-nav a {
-          padding-inline: 6px;
-          font-size: 11px;
-        }
-      }
-    </style>
-  <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="stylesheet" href="../article.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -96,198 +55,224 @@
       <main class="article-main">
         <article class="article-card">
           <section class="article-hero">
-            <p class="eyebrow">Claude Code Source Notes · Part VII</p>
-            <h1>How Claude Code isolates subagents and forked work</h1>
-            <p class="lead">A subagent is not another chat window. Claude Code creates a separate <code>ToolUseContext</code> with its own prompt, tools, transcript, and query loop. A fork takes a different route: it deliberately copies the parent's request prefix so the child can reuse the prompt cache.</p>
+            <p class="eyebrow">Claude Code Source Notes · Part 7</p>
+            <h1>Delegating to a Subagent: Context Isolation and Prefix Reuse</h1>
+            <p class="lead">
+              Before editing <code>discount.ts</code> in the order-service repo, you want to find all thirty files across the codebase still calling the old interface.
+              Having the main session open every file itself would flood the primary context window with raw grep output.
+              So the main agent calls <code>AgentTool</code> to send out a helper—this chapter traces what that helper carries, what gets fenced off, and the two opposite paths Claude Code uses to run it.
+            </p>
             <div class="meta-line">
-              <span>Project: Claude Code</span>
-              <span>Topic: subagents and fork</span>
-              <span>Scope: public mirror and official docs</span>
+              <span>Series 7 / 10</span>
+              <span>Two tracks: Standard Subagent vs. Fork Subagent</span>
+              <span>Scope: 2026-03-31 public mirror snapshot</span>
             </div>
             <figure class="hero-image">
-              <img src="../assets/worker-tool-scope.png" alt="Normal workers rebuild and filter tools; conditional forks preserve parent definitions; both retain runtime permission checks" />
+              <img
+                src="../assets/worker-tool-scope.png"
+                alt="Standard subagents rebuild and narrow the tool pool; conditional Fork subagents keep full parent tool definitions for cache reuse; both run tool permission checks"
+              />
+              <figcaption>Both paths delegate work to a helper: standard subagents start fresh with narrowed tools, while Fork subagents mirror parent tool definitions verbatim to reuse the warm cache.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>This implementation analysis is limited to the <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">public mirror snapshot dated March 31, 2026</a>. The mirror is not an official Anthropic source repository and does not establish behavior in later product releases. Source links are pinned to that commit; official documentation supplies product concepts, while feature gates and missing modules are identified separately.</p>
+            <p>
+              Delegating a thirty-file lookup exposes two practical failure modes:
+              first, verbose search output or background UI updates from the helper can clutter the main conversation or scramble the active terminal view;
+              second, re-reading tens of thousands of tokens of background context from scratch for every delegated task burns both latency and budget.
+            </p>
 
-            <p>The <code>AgentTool</code> path starts when the model asks to delegate work. From the parent loop's point of view, this is still a tool call. If it is accepted, Claude Code selects an agent, decides which tools that agent may use, creates separate state, and runs a child query loop.</p>
-            <div class="note route-note">
-              <p><strong>Reading goal:</strong> distinguish a normal subagent from the fork path. The normal path rebuilds a focused prompt and tool list; the fork path keeps the parent's system prompt, tools, thinking settings, and message prefix as stable as possible.</p>
+            <p>
+              Claude Code solves those two problems with two opposite designs:
+              a <strong>standard subagent</strong> gets a dedicated role prompt, a trimmed tool pool, and a clean task brief, returning only its final answer to the parent;
+              a <strong>Fork subagent</strong> steps in when a subtask needs the entire live conversation context, copying the parent's system prompt, tools, and message prefix byte-for-byte to hit the warm prompt cache.
+            </p>
+
+            <div class="reading-contract">
+              <p>
+                <strong>What this chapter covers:</strong> How <code>AgentTool</code> routes among teammates, standard subagents, and forks;
+                why standard subagents strip down their tool pool while forks preserve the parent's exact tools and thinking config;
+                and which in-memory state a subagent context isolates versus shares.
+              </p>
             </div>
-            <figure class="shape-example">
-              <pre><code class="language-text">AgentTool input
-  -&gt; select agent definition
-  -&gt; assembleToolPool() / resolveAgentTools()
-  -&gt; createSubagentContext(parentContext, workerTools)
-  -&gt; runAgent() // its own query loop
-  -&gt; sidechain transcript + parent-visible result
 
-fork path
-  -&gt; reuse parent system/tools/messages prefix
-  -&gt; append fork-only suffix</code></pre>
-              <figcaption>Source shape: normal subagents create focused child state; forked subagents preserve the parent request prefix for prompt-cache reuse.</figcaption>
+            <div class="evidence-note">
+              <p>
+                <strong>Source scope:</strong> Product behavior follows the
+                <a href="https://code.claude.com/docs/en/sub-agents">Claude Code Sub-agents docs</a>.
+                This chapter covers in-process subagents and fork paths verified against the
+                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public mirror snapshot</a>.
+              </p>
+            </div>
+
+            <h2>1. Routing and Pre-Flight Checks Before Spawning</h2>
+            <p>
+              When the main agent issues an <code>Agent</code> tool call, it supplies a task description, concrete instructions, and optional flags for subagent type (<code>subagent_type</code>), background execution, or git worktree isolation.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L239-L356"><code>AgentTool.call()</code></a>
+              runs three routing checks first:
+            </p>
+
+            <ol>
+              <li><strong>Check for team teammates:</strong> When both a team name and member name are passed, dispatch enters the team teammate launch path.</li>
+              <li><strong>Resolve subagent type or fork:</strong> When <code>subagent_type</code> is set, the client looks up that agent definition and checks any <code>Agent(&lt;name&gt;)</code> deny rules. When omitted, it takes the Fork path if the fork flag is active (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/forkSubagent.ts#L18-L40"><code>isForkSubagentEnabled()</code></a>) inside an interactive main session, or falls back to the general-purpose subagent.</li>
+              <li><strong>Wait for required MCP servers:</strong> If the selected agent declares a required MCP server, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L365-L410">client</a> polls every 500 ms for up to 30 seconds until that server's tools register (exiting early with a <code>/mcp</code> hint if the server has already errored).</li>
+            </ol>
+
+            <h2>2. Track A: Standard Subagents—Fresh Prompt, Narrowed Tools</h2>
+            <p>
+              A search-focused subagent hunting down every caller of <code>discount.ts</code> only needs read and search capabilities, and it should stay flat without spawning nested grandchild agents.
+            </p>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L568-L578">standard subagent path</a>
+              rebuilds the tool pool under the worker's own permission mode (defaulting to <code>acceptEdits</code>), then trims it through
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/agentToolUtils.ts#L70-L225"><code>resolveAgentTools()</code></a>:
+              stripping tools disallowed in subagents, dropping tools incompatible with async mode, removing the <code>Agent</code> tool by default to prevent nesting, and applying the agent's <code>tools</code> allowlist and <code>disallowedTools</code> denylist.
+            </p>
+
+            <p>
+              At the same time, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L906-L932"><code>getAgentSystemPrompt()</code></a>
+              builds a dedicated system prompt and turns off extended thinking by default to save tokens. Once finished, all thirty file reads remain inside the subagent's sidechain transcript while only a tight list of callers returns to the main session.
+            </p>
+
+            <h2>3. Track B: Fork Subagents—Copying the Parent Prefix for Cache Reuse</h2>
+            <p>
+              Some subtasks need every detail the parent session just uncovered—for example, "using the discount formula we just analyzed, check whether the checkout page shares the same edge case."
+              Summarizing twenty thousand tokens into a fresh worker prompt risks dropping subtle context and forces the server to recompute a brand-new prefix from scratch.
+            </p>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L483-L633">Fork path</a>
+              goes in the exact opposite direction: it reuses the parent's rendered system prompt and message history, sets <code>useExactTools: true</code> to carry over the identical tool list,
+              and keeps the parent's <code>thinkingConfig</code> unchanged (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L666-L695"><code>runAgent.ts</code></a>).
+              The reason is strictly mechanical: changing even one byte in tool definitions or thinking parameters invalidates the parent's warm Prompt Cache prefix.
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-text">Simplified message payload sent by a Fork subagent:
+  [Parent's warm system prompt + exact same tool list + parent history]
+  + Parent assistant message containing the tool_use call
+  + Placeholder tool_result blocks for each tool_use (preserving valid pairing)
+  + Subtask-specific directive appended at the tail</code></pre>
+              <figcaption>Everything ahead of the branch point matches the parent byte-for-byte; only the final directive diverges.</figcaption>
             </figure>
 
-            <h2>1. AgentTool chooses a concrete execution path</h2>
-            <p>The input schema contains a task description and prompt, plus optional fields such as <code>subagent_type</code>, model, and background execution. When the related features are enabled, it may also accept a teammate name, team name, permission mode, isolation choice, and working directory. These fields decide how and where work runs; they do not create a free-form chat.</p>
+            <p>
+              Preserving the exact tool list introduces one quirk: the Fork subagent still sees the <code>Agent</code> tool schema.
+              To prevent recursive self-forking, the client adds a
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L318-L335">recursion guard at entry</a>:
+              whenever execution is already inside a Fork subagent, a nested fork attempt is rejected immediately.
+              Conditional forks, Skill-level <code>context: fork</code>, and CLI <code>--fork-session</code> each operate at their own layer and serve distinct workflows.
+            </p>
 
+            <h2>4. What Subagent Contexts Isolate—and What They Share</h2>
+            <p>
+              Both tracks call
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L253-L462"><code>createSubagentContext()</code></a>
+              to assemble the worker's execution environment. One boundary stands out in this file: <strong>it isolates in-memory runtime state and UI control, while the worker still shares the same OS process and local disk.</strong>
+            </p>
 
-            <p>A resolved team name, from parameters or context, plus <code>name</code> selects teammate spawning. Otherwise an explicit <code>subagent_type</code> wins; omitting it selects general-purpose when the fork gate is off, and the fork path when the gate is on. The ordinary type branch applies <code>allowedAgentTypes</code> and <code>Agent(name)</code> deny rules. Required MCP servers still pending are polled every 500 ms for up to 30 seconds, with early exit on a required-server failure. The final check looks for matching server names in advertised tool names. It does not execute those tools or prove that every action works.</p>
+            <figure class="figure">
+              <img
+                src="../assets/subagent-context-isolation.png"
+                alt="Subagent clones file-read cache and content replacement state, allocates fresh trigger sets, disconnects parent UI callbacks, retains shared task registration and attribution tracking, and switches to an isolated abort controller in async mode"
+              />
+              <figcaption>Context isolation stops workers from trampling parent UI and read caches; true disk isolation comes from permission rules or git worktrees.</figcaption>
+            </figure>
 
-            <h2>2. A normal subagent gets a rebuilt tool list</h2>
-            <p>The normal path does not copy the parent's tool array verbatim. It starts from the current permission state and MCP tools, selects the agent's permission mode, and calls <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L568-L578"><code>assembleToolPool()</code></a>. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/agentToolUtils.ts#L70-L225"><code>resolveAgentTools()</code></a> then removes tools forbidden to all agents, custom agents, or background agents, and applies the definition's <code>tools</code> and <code>disallowedTools</code> lists.</p>
-
-
-            <p>MCP tools skip the generic agent-category and async filters, but the definition's <code>tools</code> and <code>disallowedTools</code> lists and execution permissions still apply. Ordinary subagents lose the Agent tool; the main thread skips subagent filtering, while enabled in-process teammates have a separate exception for synchronous child tasks. The normal child also receives a system prompt generated from its selected agent definition, environment details, and enabled tools rather than a copy of the parent's rendered prompt.</p>
-
-            <h2>3. The fork path preserves the parent request prefix</h2>
-            <p>The fork path makes a different tradeoff. It inherits the parent's rendered system prompt and uses <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/forkSubagent.ts#L104-L173"><code>buildForkedMessages()</code></a> to clone the relevant assistant message, placeholder tool results, and a directive for the child. It also enables <code>useExactTools</code> and passes the parent's exact tool list.</p>
-
-
-            <p>This exactness matters because tool definitions and thinking configuration contribute to the prompt-cache key. Rebuilding tools with a different permission mode could invalidate the cache at the first changed schema. Fork children therefore inherit the parent's thinking configuration as well; this snapshot disables thinking by default for ordinary subagents to control output cost. The Agent tool remains in the exact schema list, but a runtime check rejects another fork when the current request is already a fork child, preventing recursive branching.</p>
-
-            <p>The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/forkSubagent.ts#L18-L40">fork feature gate</a> requires the <code>FORK_SUBAGENT</code> build feature and excludes coordinator mode and non-interactive sessions. When enabled, it also requests background execution for ordinary named agents, subject to background tasks being enabled. This route differs from a Skill's <code>context: fork</code> and the CLI's <code>--fork-session</code>.</p>
-            <figure class="shape-example"><pre><code class="language-text">parent history
-  + assistant(all tool_use blocks)
-  + user(tool_result placeholders for every tool_use, child directive)</code></pre><figcaption>Simplified message shape: forks share the parent messages and placeholder results; the final directive distinguishes each task. Placeholders do not prove execution.</figcaption></figure>
-            <h2>4. createSubagentContext separates selected state</h2>
-            <p><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L350-L462"><code>createSubagentContext()</code></a> clones file-read state and content-replacement decisions, creates fresh memory and dynamic-Skill trigger sets, and assigns a new agent id and tracking depth. The read cache remains writable by the child. By default, <code>setAppState</code> is a no-op and UI callbacks such as <code>setToolJSX</code> and <code>addNotification</code> are absent. Task registration still reaches the root store through <code>setAppStateForTasks</code>, and attribution updates remain shared. This is selected context isolation, not a process or filesystem sandbox.</p>
-            <figure class="figure"><img src="../assets/subagent-context-isolation.png" alt="Child read-cache and replacement-decision copies, fresh triggers, shared task registration and attribution, and explicit background cancellation overrides" /><figcaption>Read caches and trigger sets belong to the child; task registration and attribution still reach shared state. Authorized file writes remain real side effects.</figcaption></figure>
-
-            <p>In the actual <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L696-L714"><code>runAgent()</code></a> call, synchronous agents share <code>setAppState</code>, and both synchronous and background agents contribute to response metrics. The helper's default child abort controller propagates parent cancellation; background execution explicitly supplies an unlinked controller to survive the parent's ESC. Unless the caller overrides <code>getAppState</code> or opts into sharing the interactive controller, the helper sets <code>shouldAvoidPermissionPrompts: true</code>. Background permission behavior must therefore be read with the caller's overrides, not inferred from the helper default alone.</p>
-
-            <p>Worktree isolation is a separate option. When requested, AgentTool creates a worktree and runs with an overridden working directory. A normal agent rebuilds its system prompt inside that directory; a fork appends a notice to translate paths and reread potentially stale files while retaining the parent prefix. Completion cleanup checks whether the worktree has changes before removing it.</p>
-            <h2>5. runAgent operates a complete child query loop</h2>
-            <p><code>runAgent()</code> is an asynchronous generator, not a single provider request. It creates child state, runs <code>SubagentStart</code> hooks, registers declared frontmatter hooks for the agent lifecycle, maps Stop to SubagentStop, preloads declared Skills as meta user messages, connects agent-specific MCP servers, and then enters <code>query()</code>. Child messages are written to a sidechain transcript as the loop continues.</p>
-
-            <p>A synchronous agent yields progress records to the parent and eventually returns a tool result. A background agent registers a task and reports completion through a notification or task result. Both paths have their own agent id, transcript, and cleanup behavior; neither is hidden code still running inside the parent turn.</p>
-
-            <p>For example, after a parent submits “investigate the failing tests,” <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L686-L765"><code>status: async_launched</code></a> acknowledges a started task, not passing tests. A later notification or TaskOutput supplies its completed, failed, or stopped state. Placeholder tool results in a fork prefix only complete the message pairing; they do not prove that other tool calls succeeded.</p>
-            <h2>6. Compare normal, background, and forked work</h2>
-            <div class="table-wrap"><table><thead><tr><th>Path</th><th>System prompt</th><th>Tools</th><th>Result behavior</th></tr></thead><tbody>
-              <tr><td>Normal synchronous subagent</td><td>Generated from the selected agent definition.</td><td>Rebuilt and filtered for the worker.</td><td>Progress and the final result return to the waiting parent.</td></tr>
-              <tr><td>Normal background subagent</td><td>Generated from the selected agent definition.</td><td>Further restricted for background execution.</td><td>A task continues independently and notifies the parent when complete.</td></tr>
-              <tr><td>Fork child</td><td>Inherits the parent's rendered prompt.</td><td>Uses the exact parent tool definitions.</td><td>Runs a child-specific suffix while reusing the parent's cached prefix.</td></tr>
-              <tr><td>Worktree isolation</td><td>Rebuilt for the directory, or a fork notice is appended.</td><td>Agent tool rules still apply.</td><td>File changes happen in a separate worktree; cleanup depends on remaining changes.</td></tr>
-            </tbody></table></div>
-
-            <p>A useful mental model is a child runtime with explicit inputs and outputs. Claude Code selects an agent, calculates its tools, chooses isolated or forked state, runs a separate query loop, records a transcript, and returns progress or a result to the parent.</p>
-
-            <h2 id="sources">Sources</h2>
-            <p>The source-code claims in this article are based on the public mirror and the linked official documentation. Server-side scheduling is not inferred from client-side code.</p>
             <ul>
-                <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L81-L765">AgentTool input, routing, and launch</a></li>
-                <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/agentToolUtils.ts#L70-L225">Worker tool filtering</a></li>
-                <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L253-L626">Subagent context and fork execution</a></li>
-                <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L520-L859">Child hooks, Skills, query loop, and transcript</a></li>
-                <li><a href="https://code.claude.com/docs/en/sub-agents">Claude Code subagents docs</a></li>
-                <li><a href="https://code.claude.com/docs/en/hooks">Claude Code hooks docs</a></li>
+              <li><strong>Isolated per worker:</strong> The file-read cache (cloned so mutations stay local), large-output replacement state, nested memory and dynamic skill trigger sets, and an independent <code>agentId</code> paired with its own sidechain transcript file.</li>
+              <li><strong>Disconnected UI callbacks by default:</strong> Tool UI renderers, toast notifications, and streaming indicators are omitted so background helpers keep the main screen clean. In headless background runs with an independent abort controller, <code>shouldAvoidPermissionPrompts</code> turns on automatically so prompt-gated actions route to hooks or fail fast cleanly.</li>
+              <li><strong>Intentionally shared:</strong> Task registration stays in the global store (so background child processes spawned by a worker are tracked for cleanup), and file-attribution metrics still report upstream. Sync subagents share state updates and the parent's ESC abort signal; async background subagents allocate their own abort controller so pressing ESC in the main prompt leaves background workers alive.</li>
+            </ul>
+
+            <h2>5. Once Launched: Independent Query Loop and Sidechain Archive</h2>
+            <p>
+              With context ready, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L520-L805"><code>runAgent()</code></a>
+              runs like a compact Claude Code instance: it fires the <code>SubagentStart</code> hook, registers worker-specific hooks and preloaded skills, connects dedicated MCP servers,
+              writes initial messages to its sidechain log, and enters the exact same <code>query()</code> loop to carry out multi-step tool calls on its own.
+            </p>
+
+            <p>
+              A synchronous subagent streams progress updates to the parent UI as it runs and returns its final response directly.
+              An async subagent immediately returns a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L686-L765"><code>status: async_launched</code></a>
+              dispatch receipt confirming the worker has started, then delivers the finished result into the main session queue via a task notification once background work completes.
+            </p>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Subagent Mode</th>
+                    <th>Prompt &amp; Tool Pool</th>
+                    <th>Best Fit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Standard sync subagent</td>
+                    <td>Dedicated prompt + narrowed tool pool; thinking off by default.</td>
+                    <td>Immediate noisy lookups (scanning dozens of files for callers) while keeping the main context window clean.</td>
+                  </tr>
+                  <tr>
+                    <td>Standard async subagent</td>
+                    <td>Dedicated prompt + async-filtered tool pool; isolated abort controller.</td>
+                    <td>Longer background checks or research while the main session keeps working; results arrive by notification.</td>
+                  </tr>
+                  <tr>
+                    <td>Fork subagent</td>
+                    <td>Byte-for-byte copy of parent prompt, tools, thinking config, and prefix.</td>
+                    <td>Parallel investigations that depend on the full live context and maximize parent cache hits.</td>
+                  </tr>
+                  <tr>
+                    <td>Worktree isolation</td>
+                    <td>Dedicated git worktree checkout directory for the worker.</td>
+                    <td>Experimental edits and test runs that can be discarded cleanly without touching the main working directory.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="note key-point">
+              <p>
+                <strong>Takeaway:</strong> Subagents run the same <code>query()</code> loop inside a scoped environment.
+                Use a standard subagent to narrow tools and shield the main context window; use a Fork subagent to inherit full live context and reuse the warm prefix; add a git worktree when disk edits also need isolation.
+              </p>
+            </div>
+
+            <nav class="chapter-pager" aria-label="Chapter navigation">
+              <a href="../commands-skills-mcp/">
+                <span class="pager-label">Previous · Part 6</span>
+                <span class="pager-title">← How Slash Commands, Skills, and MCP Enter the Current Turn</span>
+              </a>
+              <a class="pager-next" href="../hooks-lifecycle/">
+                <span class="pager-label">Next · Part 8</span>
+                <span class="pager-title">How Hooks Intercept Prompts, Tools, and Turn Completion →</span>
+              </a>
+            </nav>
+
+            <h2 id="sources">Sources &amp; Docs</h2>
+            <ul class="source-list">
+              <li><a href="https://code.claude.com/docs/en/sub-agents">Claude Code Sub-agents Docs</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L81-L765">AgentTool.tsx: arguments, routing, MCP wait, and async dispatch</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/forkSubagent.ts#L18-L40">forkSubagent.ts: Fork enablement checks</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/agentToolUtils.ts#L70-L225">agentToolUtils.ts: resolveAgentTools</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L253-L462">forkedAgent.ts: createSubagentContext</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L520-L932">runAgent.ts: subagent lifecycle, sidechains, and system prompts</a></li>
             </ul>
           </section>
         </article>
       </main>
     </div>
-    <script>
-      (() => {
-        const article = document.querySelector(".article-body");
-        const toc = document.querySelector("#toc");
-        if (!article || !toc) return;
 
-        document.querySelectorAll("table").forEach((table) => {
-          const headers = Array.from(table.querySelectorAll("thead th")).map((th) =>
-            th.textContent.trim()
-          );
-          table.querySelectorAll("tbody tr").forEach((row) => {
-            Array.from(row.children).forEach((cell, index) => {
-              if (headers[index]) cell.dataset.label = headers[index];
-            });
-          });
-        });
+    <footer class="site-footer">
+      <p>Rememorio Blog</p>
+      <a href="#top">Back to top</a>
+    </footer>
 
-        const headings = Array.from(article.querySelectorAll("h2, h3, h4"));
-        if (!headings.length) return;
-
-        const counts = new Map();
-        const slugify = (text) => {
-          const base = text
-            .toLowerCase()
-            .trim()
-            .replace(/[^\p{Letter}\p{Number}]+/gu, "-")
-            .replace(/^-+|-+$/g, "");
-          return base || "section";
-        };
-
-        const list = document.createElement("ol");
-        list.className = "toc-list";
-        const links = [];
-        const lastItems = new Map();
-
-        const childListFor = (item) => {
-          let child = item.querySelector(":scope > ol");
-          if (!child) {
-            child = document.createElement("ol");
-            child.className = "toc-sublist";
-            item.appendChild(child);
-          }
-          return child;
-        };
-
-        const parentListFor = (level) => {
-          if (level === 2) return list;
-          if (level === 3 && lastItems.get(2)) return childListFor(lastItems.get(2));
-          if (level === 4 && lastItems.get(3)) return childListFor(lastItems.get(3));
-          if (level === 4 && lastItems.get(2)) return childListFor(lastItems.get(2));
-          return list;
-        };
-
-        headings.forEach((heading, index) => {
-          if (!heading.id) {
-            const text = heading.textContent.trim();
-            const base = slugify(text);
-            const seen = counts.get(base) || 0;
-            counts.set(base, seen + 1);
-            heading.id = seen === 0 ? base : `${base}-${seen + 1}`;
-          }
-
-          const level = Number(heading.tagName.slice(1));
-          const item = document.createElement("li");
-          const link = document.createElement("a");
-          link.href = `#${heading.id}`;
-          link.textContent = heading.textContent.trim();
-          link.className = `toc-link toc-level-${level}`;
-          if (index === 0) link.classList.add("active");
-          item.appendChild(link);
-          parentListFor(level).appendChild(item);
-          lastItems.set(level, item);
-          if (level <= 2) lastItems.delete(3);
-          if (level <= 3) lastItems.delete(4);
-          links.push(link);
-        });
-
-        toc.appendChild(list);
-
-        const activate = (id) => {
-          links.forEach((link) => {
-            link.classList.toggle("active", link.getAttribute("href") === `#${id}`);
-          });
-        };
-
-        const observer = new IntersectionObserver(
-          (entries) => {
-            const visible = entries
-              .filter((entry) => entry.isIntersecting)
-              .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-            if (visible[0]) activate(visible[0].target.id);
-          },
-          { rootMargin: "-20% 0px -72% 0px", threshold: 0 }
-        );
-
-        headings.forEach((heading) => observer.observe(heading));
-      })();
-    </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script src="../article.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>
