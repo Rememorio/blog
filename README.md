@@ -21,7 +21,7 @@ and GitHub Pages.
 | Model Internals | Bilingual five-part series connecting activations, J-space, silent and latent reasoning, persona representations, activation steering, reflection training, and alignment auditing to agent action, memory, and self-evolution. | [Gateway](https://rememorio.github.io/blog/model-internals/) / [中文目录](https://rememorio.github.io/blog/model-internals/zh/) / [English index](https://rememorio.github.io/blog/model-internals/en/) / [Overview 中文](https://rememorio.github.io/blog/model-internals/overview/zh/) / [Overview English](https://rememorio.github.io/blog/model-internals/overview/en/) / [J-space](https://rememorio.github.io/blog/model-internals/j-space/) / [Reasoning Observability](https://rememorio.github.io/blog/model-internals/reasoning-observability/) / [Persona and Self-Model](https://rememorio.github.io/blog/model-internals/persona-self-model/) / [Steering and Alignment](https://rememorio.github.io/blog/model-internals/steering-alignment/) |
 | Agent Framework Source Notes | Bilingual twelve-part source-reading series comparing runtime responsibilities across AgentScope, local and cloud worksites, MCP/A2A/AG-UI/ACP, ADK, Agno, archived AutoGen and current MAF, CrewAI, Eino, and tRPC-Agent-Go context, Memory, and Evolution. The overview retains Pi as a design comparison and links its independent series. | [Gateway](https://rememorio.github.io/blog/agent-framework/) / [中文](https://rememorio.github.io/blog/agent-framework/zh/) / [English](https://rememorio.github.io/blog/agent-framework/en/) |
 | Pi Agent Source Notes | Bilingual three-part source-reading route through [earendil-works/pi](https://github.com/earendil-works/pi): an extensible coding harness, sessions and context reconstruction, and tool discovery and data processing with Codemode and MCP. The same code change and test run connects all three chapters. | [Gateway](https://rememorio.github.io/blog/pi-agent/) / [中文](https://rememorio.github.io/blog/pi-agent/zh/) / [English](https://rememorio.github.io/blog/pi-agent/en/) |
-| Claude Code Source Notes | Bilingual source-reading series on the March 31, 2026 [Claude Code mirror snapshot](https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd), with official product contracts distinguished from snapshot behavior. | [Gateway](https://rememorio.github.io/blog/claude-code/) / [中文](https://rememorio.github.io/blog/claude-code/zh/) / [English](https://rememorio.github.io/blog/claude-code/en/) |
+| Claude Code Source Notes | Bilingual ten-part source-reading series on the March 31, 2026 [Claude Code mirror snapshot](https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd), tracing runtime flow, memory, context relief, tools, permissions, extensions, subagents, hooks, resume, and prompt caching alongside official product docs. | [Gateway](https://rememorio.github.io/blog/claude-code/) / [中文](https://rememorio.github.io/blog/claude-code/zh/) / [English](https://rememorio.github.io/blog/claude-code/en/) |
 | Codex Source Notes | Bilingual source-reading series on [openai/codex](https://github.com/openai/codex), from one governed turn to context, tools, memory, and Windows sandboxing. | [Gateway](https://rememorio.github.io/blog/codex/) / [中文](https://rememorio.github.io/blog/codex/zh/) / [English](https://rememorio.github.io/blog/codex/en/) |
 | OpenClaw Source Notes | Bilingual eight-part source-reading route through [openclaw/openclaw](https://github.com/openclaw/openclaw), from one inbound message to Gateway control, session ownership, context, capabilities, security, multi-agent work, and restart recovery. | [Gateway](https://rememorio.github.io/blog/openclaw/) / [中文](https://rememorio.github.io/blog/openclaw/zh/) / [English](https://rememorio.github.io/blog/openclaw/en/) |
 | DeepSeek Harness Source Notes | Bilingual seven-part source-reading route through [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness), from profile composition and one complete turn to Session v4, effect recovery, compaction budgets, unified child activations, and compatible persistent plugins. | [Gateway](https://rememorio.github.io/blog/deepseek-harness/) / [中文](https://rememorio.github.io/blog/deepseek-harness/zh/) / [English](https://rememorio.github.io/blog/deepseek-harness/en/) |
@@ -116,8 +116,8 @@ stay stable as new essays are added.
 └── LICENSE
 ```
 
-Every published page is an `index.html` file. Article URLs are therefore stable
-directory URLs such as `/codex/zh/tools/` rather than filename URLs.
+Every published page is an `index.html` file, giving every article a stable
+directory URL such as `/codex/zh/tools/`.
 
 ## Local Preview
 
@@ -129,13 +129,13 @@ python3 -m http.server 4173
 ```
 
 Then open [http://127.0.0.1:4173/](http://127.0.0.1:4173/). Use a local server
-rather than opening files directly when checking relative links, language
-gateways, canonical URLs, redirects, stylesheets, and images.
+when checking relative links, language gateways, canonical URLs, redirects,
+stylesheets, and images.
 
 ## Content Conventions
 
-Articles should read as finished technical essays, not source dumps. A good
-article in this repository:
+Articles should read as plain, finished technical essays. A good article in this
+repository:
 
 - starts with a practical problem before naming internal mechanisms;
 - states the evidence boundary early;
@@ -161,7 +161,7 @@ route order, overview image, and navigation graph.
 ## Figure Conventions
 
 Public figures are final PNG assets stored under the relevant article's
-`assets/` directory. They should explain mechanisms rather than decorate pages.
+`assets/` directory to explain concrete mechanisms.
 
 Figures should:
 
@@ -169,8 +169,8 @@ Figures should:
 - make ownership boundaries, lifecycles, or state ledgers visible;
 - keep labels short and readable at article width;
 - avoid misleading arrows, crowded callouts, and overlapping text;
-- include one integrated Rememorio treatment; established series should preserve
-  the in-scene Eyjafjalla guide rather than replacing it with a generic card;
+- include one integrated Rememorio treatment; established series preserve the
+  in-scene Eyjafjalla guide;
 - keep series overview or route-map figures aligned with the published chapter
   list, ordering, labels, and alt text;
 - be checked at both desktop and mobile widths before publication.
