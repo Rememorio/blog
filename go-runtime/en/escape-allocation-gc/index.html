@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Go Source Notes VII: Why Does One Request Land on the Heap?</title>
-    <meta name="description" content="Chapter VII of Go from Request to Production: trace Go compiler escape analysis, slice allocation, mallocgc, mcache, concurrent GC, write barriers, mark assists, GOGC, and GOMEMLIMIT through fetchd." />
+    <meta name="description" content="Chapter VII of Go from Request to Production traces escape analysis, slice preallocation, mallocgc, per-P mcache, concurrent GC, hybrid write barriers, mark assists, GOGC, and GOMEMLIMIT." />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Go Source Notes VII: Why Does One Request Land on the Heap?" />
-    <meta property="og:description" content="The heap is not a syntax choice. It follows from a lifetime proof, and its cost continues through size classes, GC goals, and mutator assists." />
+    <meta property="og:description" content="Heap placement follows lifetime proofs; allocation rate flows into per-P mcache, GC heap goals, and mutator mark assists." />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/request-memory-journey.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/en/escape-allocation-gc/" />
@@ -15,12 +15,22 @@
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/escape-allocation-gc/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/go-runtime/" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <style>
-      .article-body strong { color: var(--navy); font-weight: 900; }
-      .note.route-note { border-color: rgba(31, 119, 123, 0.32); background: rgba(31, 119, 123, 0.1); }
-      .note.route-note strong { color: var(--rose); }
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .reading-contract strong { color: var(--rose); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
       .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
       .source-caption { display: block; margin: -10px 0 24px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
       .article-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 24px; border-top: 1px solid var(--line); }
       .article-pager a { color: var(--teal); font-weight: 800; text-decoration: none; }
       @media (max-width: 760px) {
@@ -29,8 +39,6 @@
         .article-pager { flex-direction: column; }
       }
     </style>
-    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -44,61 +52,49 @@
       <main class="article-main"><article class="article-card">
         <section class="article-hero">
           <p class="eyebrow">Go from Request to Production · Chapter VII</p>
-          <h1 class="long-title">Why does one request land on the heap?</h1>
+          <h1 class="long-title">Why Does One Request Land on the Heap?</h1>
           <p class="lead">
-            A value used only inside one function needs a different lifetime from a value returned, handed to another goroutine, or
-            retained for later. The compiler uses that lifetime to choose stack or heap. “On the heap” is not itself a bug; the useful
-            questions are how often allocation happens, how much remains alive, and whether GC affects request latency.
+            A scratch value discarded at function return needs a very different lifetime from a result returned, sent over a channel, or stored for later.
+            The compiler chooses stack or heap from that lifetime proof. Focus on three numbers that actually move production latency: allocation rate, live heap size, and GC work charged to request goroutines.
           </p>
-          <div class="meta-line"><span>Source: pinned Go development snapshot</span><span>Route: escape graph → mallocgc / mcache → pacer / assist</span><span>Lab: memory_lab_test.go</span></div>
+          <div class="meta-line"><span>Source: Go development snapshot</span><span>Route: escape graph → mallocgc / mcache → pacer / assist</span><span>Lab: memory_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/request-memory-journey.png" alt="Memory journey: the compiler proves lifetimes, runtime allocates heap storage when required, preallocation can reduce copying, and allocation rate and live heap are measured separately" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note route-note"><p><strong>Reading goal:</strong> do not treat “heap” as a bad word. First separate three questions: why must an object outlive the current function, how many new objects does the program create each second, and how many remain alive when GC runs? The second half enters escape analysis, allocation, and concurrent GC source.</p></div>
+          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a clean separation between escape reasons, allocation rate, and live heap—followed by the exact source behind escape graphs, per-P <code>mcache</code>, hybrid write barriers, and GC mark assists.</p></div>
 
-          <p>
-            The language does not promise that a value lives on a stack or heap. Concrete decisions are pinned to the <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">fixed Go development-branch snapshot</a> (verified on September 20, 2026; not a stable release):
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go">escape.go</a>,
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go">malloc.go</a>,
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go">mgc.go</a>, and
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go">mgcpacer.go</a>.
-            Lifetime handling for pointers into slice elements is additionally checked against the <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b">October 22, 2026 master development snapshot</a>.
-            Metric and profile definitions come from the official <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a>,
-            <a href="https://pkg.go.dev/runtime/pprof">runtime/pprof</a>, and <a href="https://go.dev/doc/diagnostics">Diagnostics</a> documentation.
-          </p>
+          <div class="evidence-note">
+            <p>
+              <strong>Source baseline:</strong> verified against <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go snapshot <code>f043823a</code></a> in <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go">escape.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go">malloc.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go">mgc.go</a>, and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go">mgcpacer.go</a>; slice field-address handling uses <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b"><code>553df30b</code></a> (2026-10-22). Metrics and tuning docs: <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a> and the <a href="https://go.dev/doc/gc-guide">GC Guide</a>.
+            </p>
+          </div>
 
-          <h2>1. An Object on the Heap Is Not Automatically a Problem</h2>
+          <h2>1. Separate Three Memory Signals</h2>
           <p>
-            In <code>fetchd</code>, a local value used only for one calculation and discarded when the function returns can often live on
-            the goroutine's stack. A result that is returned, handed to another goroutine through a channel, or retained in a slice may
-            need to outlive the current call. Putting it on the heap preserves the correct lifetime; it is not a compiler failure.
+            In <code>fetchd</code>, a local struct discarded when the function returns stays cheaply on the goroutine's stack.
+            Once a value's address is returned, sent across a channel, or kept in a longer-lived slice, heap placement keeps its memory valid past the stack frame.
           </p>
           <p>
-            Three different measurements determine whether there is a problem: <strong>allocation rate</strong> is how quickly requests
-            create new objects; the <strong>live set</strong> is how much remains reachable when GC runs; and <strong>latency cost</strong>
-            is how much allocation or GC work lands on a request. Reducing allocation has a clear purpose only when one of those
-            measurements conflicts with the system's goals.
+            Watch three separate metrics in production: <strong>allocation rate</strong> (new bytes per second), <strong>live heap</strong> (bytes surviving each GC cycle), and <strong>latency cost</strong> (GC work charged directly to serving goroutines).
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Question</th><th>First evidence</th><th>What it cannot prove alone</th></tr></thead>
+            <thead><tr><th>Question</th><th>Check first</th><th>Verify alongside</th></tr></thead>
             <tbody>
-              <tr><td>Why is it on the heap?</td><td><code>-gcflags='-m=2'</code> plus the code that retains it</td><td>Whether optimization is worthwhile</td></tr>
-              <tr><td>How much does one path allocate?</td><td>Benchmark plus <code>-benchmem</code></td><td>Who survives in production</td></tr>
-              <tr><td>Who retains the heap?</td><td>Heap profile, in-use view</td><td>Historical allocation traffic</td></tr>
-              <tr><td>Who creates allocation traffic?</td><td>Allocs profile, cumulative view</td><td>The current live heap</td></tr>
-              <tr><td>Does GC affect latency?</td><td>Metrics, <code>gctrace</code>, execution trace</td><td>Where one object should live</td></tr>
+              <tr><td>Why did it escape?</td><td><code>-gcflags='-m=2'</code> and retaining references</td><td>Whether the function is on a hot path</td></tr>
+              <tr><td>How much does one path allocate?</td><td><code>Benchmark</code> + <code>-benchmem</code></td><td>Production retention distribution</td></tr>
+              <tr><td>Who keeps the heap large?</td><td>Heap profile (in-use view)</td><td>Transient allocation traffic</td></tr>
+              <tr><td>Who generates the most garbage?</td><td>Allocs profile (cumulative view)</td><td>Whether live heap grows over time</td></tr>
+              <tr><td>Is GC hurting P99?</td><td>Metrics, <code>gctrace</code>, execution trace</td><td>Which goroutines hit mark assist</td></tr>
             </tbody>
           </table></div>
 
-          <h2 id="escape">2. Ask “How Long Must It Live?” before Stack or Heap</h2>
+          <h2 id="escape">2. Escape Analysis Enforces Two Invariants</h2>
           <p>
-            The Go specification describes values, addresses, and observable behavior; it does not require a syntax form to live
-            on the stack or heap. The compiler's escape package states two invariants: <strong>pointers to stack objects cannot be
-            stored in the heap, and pointers cannot outlive the stack objects they reference.</strong> If the compiler can prove an
-            address stays within a frame's lifetime, even <code>new(T)</code> may stay on the stack. A plain local can instead move
-            to the heap when its address is returned, captured, or stored in a longer-lived object.
+            The compiler's escape pass enforces two rules written straight into its source comment:
+            <strong>pointers to stack objects can never be stored on the heap, and pointers can never outlive the stack object they point to.</strong>
+            When the compiler proves an address stays within its frame, even <code>new(T)</code> stays on the stack; when a plain local's address escapes, it allocates on the heap.
           </p>
 
           <pre><code class="language-go">//go:noinline
@@ -117,149 +113,79 @@ func escapingResult() *fetchResult {
 }</code></pre>
 
           <p>
-            “Returning a pointer is always slow” is not a stable rule either. Inlining, interprocedural propagation, and later
-            compiler versions can change the result. The lab uses <code>//go:noinline</code> to make its shape explicit, not as a
-            production recommendation. Read the report for the actual build, then verify allocation counts.
+            <code>//go:noinline</code> keeps the lab shapes stable here. In production builds, inspect real flows with <code>go test -run '^$' -gcflags='-m=2' ./...</code> and confirm impact with <code>-benchmem</code>.
           </p>
 
-          <h3>2.1 The Compiler Builds a Weighted Location Graph</h3>
+          <h3>2.1 How the weighted location graph finds escapes</h3>
           <p>
-            Escape analysis maps variables and implicit allocations to locations, then turns assignments into directed edges.
-            An edge's weight is dereference count minus address count: <code>p = &amp;q</code> is -1,
-            <code>p = q</code> is 0, and <code>p = *q</code> is +1. It then walks paths that could violate the two invariants.
-            If an address reaches the heap or another location that may outlive it, its location requires heap allocation.
-            Interprocedural flows are summarized as parameter tags for static call sites.
+            Escape analysis turns variables and implicit allocations into graph locations and assignments into weighted edges (dereferences minus address-takes: <code>p = &amp;q</code> is -1, <code>p = q</code> is 0, <code>p = *q</code> is +1).
+            Any path where a stack address reaches the heap or a longer-lived variable marks that location as heap-allocated; interprocedural summaries propagate through parameter tags.
+            Because the graph is conservative and merges struct fields and slice elements, “escapes to heap” simply means the compiler lacked a frame-safety proof.
           </p>
 
           <figure class="figure"><img src="../assets/escape-analysis-graph.png" alt="Conceptual compiler escape analysis: address-taking, copying, and dereferencing give assignment edges different weights, pointer lifetimes are checked through the graph, and the compiler reports escapes" /></figure>
-          <span class="source-caption">Invariants, weights, and algorithm: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L20-L90">escape.go</a>; batch entry: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L144-L195">Batch</a>.</span>
+          <span class="source-caption">Invariants, weights, and batch entry: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L20-L90">escape.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L144-L195">Batch</a>.</span>
 
+          <h3>2.2 Preallocating slices cuts repeated backing-array copies</h3>
           <p>
-            The graph is a conservative approximation. The source explicitly says it generally lacks full flow, path, and context
-            sensitivity, and does not distinguish separate struct fields or slice elements. “Escapes to heap” means the compiler
-            lacks a sufficient proof for the current frame. It does not mean the object leaks or that GC is currently under pressure.
+            Appending 64 results to a nil slice in <code>fetchd</code> triggers multiple <code>growslice</code> allocations and element copies. Sizing the slice up front from a trusted bound allocates once:
           </p>
 
-          <p>
-            A closure does not always need a capture record. After deciding which variables are captured by value, the compiler uses <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L303-L410"><code>rewriteClosureVarsWithLiterals</code></a> to initialize known constants as locals inside the closure function. If no captures remain, later compilation can use the function directly. For example, the outer variable in <code>n := 42; return func() int { return n }</code> can disappear. This is conditional: address-taken, reassigned, or unproven values do not qualify, and already-inlined closures skip the transformation. It does not make all closures allocation-free.
-          </p>
-
-          <h3>2.2 Read <code>-m=2</code> as a Flow Report</h3>
-          <p>
-            Across the full <code>fetchd</code> build report,
-            <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/memory_lab_test.go">memory_lab_test.go</a>
-            includes <code>&amp;fetchResult{...} escapes to heap</code> and an escaping backing array for
-            <code>make([]fetchResult, 0, count)</code> when the capacity is dynamic. The real handler's batch collector also reports
-            <code>append escapes to heap</code>. The point is not to count the word “heap.” Explain who keeps each value reachable and how long it must live:
-            a pointer leaves the function, a returned slice still references its backing array, and append may publish a replacement array.
-          </p>
-
-          <pre><code class="language-bash">cd go-runtime/examples/fetchd
-go test -run '^$' -gcflags='-m=2' ./...</code></pre>
-
-          <p>
-            Interface boxing, closure capture, and logging arguments may add more reports. Some matter in a hot path; some are
-            initialization noise. Filter by the relevant call chain and align the report with <code>allocs/op</code>. If analysis
-            is conservative but a robust benchmark observes zero allocations, inspect inlining, constant folding, and dead-code
-            elimination before declaring either result contradictory.
-          </p>
-
-          <h3>2.3 Slice Preallocation Avoids Backing-Array Migrations</h3>
-          <p>
-            A slice header is a pointer, length, and capacity. Preallocation does not “move the header to the heap”; it lets a
-            known upper bound obtain enough backing storage once. Repeated appends past capacity call <code>growslice</code>,
-            allocate a larger array, and copy old elements. The growth policy is a current runtime implementation detail, not a
-            business invariant that capacity always doubles.
-          </p>
-
-          <pre><code class="language-go">// growth path
+          <pre><code class="language-go">// Incremental growth: repeated array migrations
 var results []fetchResult
 for i := 0; i &lt; count; i++ {
     results = append(results, fetchResult{N: i})
 }
 
-// one backing allocation for a known upper bound
+// One backing array from a credible upper bound
 results := make([]fetchResult, 0, count)
 for i := 0; i &lt; count; i++ {
     results = append(results, fetchResult{N: i})
 }</code></pre>
 
           <p>
-            With a toolchain built from the September 20, 2026 snapshot, 64 results measured <strong>7 allocs/op and about 9.1 KiB/op</strong> for incremental growth,
-            versus <strong>1 alloc/op and about 4.8 KiB/op</strong> with preallocation. The escaping pointer path used 1 alloc/op and
-            64 B/op; the checksum-only value path used 0 alloc/op. Those numbers describe this shape, not a cross-platform constant.
-            Excess preallocation can enlarge the live heap, so use a trustworthy bound rather than “as large as possible.”
+            Running <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/memory_lab_test.go">memory_lab_test.go</a> on snapshot <code>f043823a</code> for 64 results measures <strong>7 allocs/op (~9.1 KiB/op)</strong> for incremental growth vs. <strong>1 alloc/op (~4.8 KiB/op)</strong> preallocated; returning a pointer takes 1 alloc/op (64 B), while the value-only checksum takes 0 allocs/op. Always bound preallocation against trusted limits so untrusted input cannot trigger giant upfront allocations.
           </p>
 
-          <h4>An Element Field's Address Keeps the Backing Storage Alive</h4>
-          <p>
-            Even when the slice header stays inside a function, its caller can retain a pointer into an element. The <code>*int64</code> below points to a field in the result array, whose storage must remain valid after the function returns:
-          </p>
-          <pre><code class="language-go">//go:noinline
-func firstResultBytes() *int64 {
-    var results []fetchResult
-    results = append(results, fetchResult{Bytes: 42})
-    return &amp;results[0].Bytes
-}</code></pre>
-          <p>
-            A separate compiler pass <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L7-L70">optimizes slice backing stores</a>: when a local slice exclusively references its storage, some appends can use stack space first, with <code>move2heap</code> moving the storage to the heap when the slice is published.
-            Exclusivity matters because existing element pointers do not change when the slice header changes. For an address expression, the current implementation follows struct fields and embedded-array indexes back to the referenced storage. It treats <code>&amp;s[i]</code>, <code>&amp;s[i].field</code>, and <code>&amp;s[i].field[j]</code> when that field is an array as uses that break exclusivity, ending this optimization for that slice.
-            Dereferencing a pointer field or indexing through another slice requires following the separate object they reference.
-          </p>
-          <p>
-            <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L337-L368">This handling fixes a missed field-address case in the earlier check for direct <code>&amp;s[i]</code></a>.
-            The official <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/test/fixedbugs/issue81612.go#L14-L125">regression test</a> covers branches, element fields, and embedded arrays, then creates additional stack activity after the pointer is returned to verify that the value survives.
-            When reading optimization reports, count returned field pointers among the references retaining the backing array; capacity, preallocation, and the header's location alone cannot determine that storage's lifetime.
-          </p>
+          <details>
+            <summary>Under the hood: constant closure rewriting and slice element field addresses</summary>
+            <ul>
+              <li>
+                <strong>Eliminating constant closure captures:</strong> when a closure captures a compile-time constant by value (like <code>n := 42; return func() int { return n }</code>), <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L303-L410"><code>rewriteClosureVarsWithLiterals</code></a> initializes it as a local inside the closure; with zero captures remaining, the call uses a static function value.
+              </li>
+              <li>
+                <strong>Field pointers retain the slice backing array:</strong> a separate <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L7-L70">slice backing-store pass</a> can stage an exclusively owned slice on the stack and move it via <code>move2heap</code> on publication. Returning <code>&amp;results[0].Bytes</code> or an embedded array element <code>&amp;s[i].field[j]</code> breaks exclusivity; <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L337-L368">snapshot <code>553df30b</code></a> traces struct fields and array indices back to the slice so those addresses force heap allocation. Regression test: <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/test/fixedbugs/issue81612.go#L14-L125">issue81612.go</a>.
+              </li>
+            </ul>
+          </details>
 
-          <h2 id="allocator">3. <code>mallocgc</code> Routes by Size and Pointer Shape</h2>
-          <pre><code class="language-text">Keep following the same batch of 64 results:
-append runs out of capacity → request a larger backing array → copy old results
-without preallocation, this lab allocates seven times
-each request eventually enters the allocator
-the accumulated new memory reaches the next GC heap goal sooner</code></pre>
+          <h2 id="allocator">3. <code>mallocgc</code> and the Per-P <code>mcache</code> Fast Path</h2>
+          <pre><code class="language-text">Follow the same 64-result batch:
+unpreallocated append triggers 7 backing-array allocations
+  → each enters mallocgc
+  → routed by size: zero / tiny noscan / small per-P mcache / large mheap
+  → cumulative bytes push closer to the next GC heap goal</code></pre>
           <p>
-            Separate two layers: <code>growslice</code> explains why the application needs another block, while <code>mallocgc</code>
-            explains where the runtime obtains it. Raising <code>GOGC</code> may delay the next collection, but it does not erase those
-            seven backing-array requests. Reducing allocations and changing collection frequency are different actions.
+            <code>growslice</code> decides why the application asks for more memory; <code>mallocgc</code> decides where the runtime finds it. Raising <code>GOGC</code> spaces out collections while leaving those seven array copies intact.
           </p>
           <p>
-            The pinned runtime first short-circuits a zero-sized request to shared <code>zerobase</code>. On the regular path, small objects
-            are roughly at most 32 KiB. Pointer-free objects below 16 B may enter the tiny allocator, packing multiple values into
-            one 16 B block. Other small objects split by size class and scan/noscan shape; large objects allocate directly from heap
-            pages. Pointer-bearing objects also need correct bitmap and zeroing state so the collector knows which words to scan.
+            <code>mallocgc</code> splits requests by size and pointer shape: zero-size requests return shared <code>zerobase</code>; pointer-free objects under 16 B pack into 16 B <code>tiny</code> blocks; small objects up to ~32 KiB draw from the current P's lock-free <code>mcache</code> partitioned by size class and scan/noscan; large objects allocate whole pages directly from <code>mheap</code>.
           </p>
 
           <figure class="figure"><img src="../assets/mallocgc-allocation-path.png" alt="A mallocgc allocation workbench: zero-size requests return zerobase directly; nonzero requests split into tiny pointer-free objects, other small objects, and large objects; per-P mcache refills spans from mcentral when exhausted, large objects use mheap pages, and GC assist credit applies only to the nonzero path" /></figure>
-          <span class="source-caption">Assist credit in the diagram is deducted for nonzero allocations during concurrent marking. A zero-size request returns <code>zerobase</code> first and skips this step.</span>
+          <span class="source-caption">Zero-size requests return <code>zerobase</code> immediately; nonzero allocations deduct GC assist credit during concurrent marking. Source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go#L1043-L1171">mallocgc</a>.</span>
 
           <pre><code class="language-go">if size == 0 {
     return unsafe.Pointer(&amp;zerobase)
 }
 if gcBlackenEnabled != 0 {
     deductAssistCredit(size)
-}
-// simplified fallback; specialized helpers also account for assists</code></pre>
-          <span class="source-caption">Entry and routing: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go#L1043-L1171">mallocgc</a>. This excerpt shows only the zero-size case and generic assist check; it omits earlier returns through specialized entry points.</span>
+}</code></pre>
 
+          <h3>3.1 Why small allocations stay fast: lock-free <code>mcache</code> slots</h3>
           <p>
-            The pinned snapshot has removed the size-specialized malloc experiment switch. Builds outside Plan 9 and without the relevant sanitizers route sizes covered by the tables through <code>mallocNoScanTable</code>, <code>mallocScanTable</code>, or the specialized tiny function. Other sizes and restricted builds retain generic paths. This does not bypass GC: the <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc_stubs.go#L100-L178">template</a> used to generate specialized functions still deducts assist credit when necessary. Both entry families obtain storage from the current P's cache and spans.
-          </p>
-
-          <p>
-            Size classes make fixed-sized slots cheap to manage, while introducing internal fragmentation of
-            <code>elemsize - requested size</code>. Tiny packing has another tradeoff: if any object in a 16 B block remains
-            reachable, the entire block stays live, so this applies only to noscan objects. Applications control object shape,
-            batch size, and when caches are returned or discarded—not runtime spans directly.
-          </p>
-
-          <h3>3.1 The Fast Path Is the Current P's <code>mcache</code> and <code>mspan</code></h3>
-          <p>
-            <code>nextFreeFast</code> counts trailing zero bits in the current span's <code>allocCache</code> to locate its first set bit, which represents a free slot, advances
-            <code>freeindex</code>, and computes the slot address. It does not visit the global heap for every object.
-            When a cached span fills, <code>mcache.nextFree</code> calls <code>refill</code>. Refill returns the full span to the
-            central list and obtains a span with space from <code>mcentral.cacheSpan</code>. The source requires a non-preemptible
-            context because the cache belongs to the current P, and the goroutine could resume on another P after preemption.
+            Each P holds a private <code>mcache</code> of pre-carved <code>mspan</code>s. <code>nextFreeFast</code> finds the next free slot with one <code>TrailingZeros64</code> instruction on <code>allocCache</code> and returns the address with zero locks.
+            Only when a span fills up does <code>mcache.nextFree</code> call <code>refill</code> to swap spans with <code>mcentral</code> (running non-preemptibly so the goroutine stays on the same P's cache).
           </p>
 
           <pre><code class="language-go">func nextFreeFast(s *mspan) gclinkptr {
@@ -272,41 +198,30 @@ if gcBlackenEnabled != 0 {
 }</code></pre>
           <span class="source-caption"><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go#L977-L1048">nextFreeFast and mcache.nextFree</a>; <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mcache.go#L160-L206">mcache.refill</a>.</span>
 
-          <p>
-            “Small allocation is fast” describes the common fast path, not a zero-cost system. Refill can entail sweeping and a GC
-            trigger check; zeroing and sanitizers add work; most importantly, cumulative allocation advances the heap goal. A
-            nanosecond-scale allocation repeated at high QPS can still turn substantial CPU into marking and sweeping.
-          </p>
+          <details>
+            <summary>Under the hood: size-specialized malloc tables and tiny-block retention</summary>
+            <p>
+              Standard builds route common small sizes directly through <code>mallocNoScanTable</code>, <code>mallocScanTable</code>, or the specialized tiny path—trimming dispatch overhead while still charging GC assist credit inside the <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc_stubs.go#L100-L178">generated stubs</a>.
+              Tiny blocks share one 16 B lifetime: as long as any packed item remains reachable, the whole 16 B block stays live, which is why only pointer-free values qualify.
+            </p>
+          </details>
 
-          <h2 id="gc">4. GC Performs Concurrent Marking between Two Brief Stops</h2>
+          <h2 id="gc">4. Concurrent GC, Hybrid Write Barriers, and Mark Assists</h2>
           <p>
-            First picture GC as an inventory of results that somebody still holds. Starting from roots such as goroutine stacks and
-            globals, an object reachable by following pointers must stay; one unreachable from every root may be swept. Source uses
-            colors for progress: white means not yet confirmed, grey means found but its outgoing pointers still need inspection, and
-            black means fully inspected. These are states in one marking cycle, not permanent properties of an object.
+            Picture GC as an inventory from roots (goroutine stacks and globals): reachable objects stay; unreachable objects get swept.
+            The tricolor abstraction tracks one cycle's progress: <strong>white</strong> (unvisited), <strong>grey</strong> (found, outgoing pointers queued), and <strong>black</strong> (fully scanned).
           </p>
           <p>
-            The runtime's own overview is explicit. It completes sweep termination under a brief stop, enters <code>_GCmark</code>,
-            prepares root jobs, enables the write barrier and mark workers, then resumes mutators for concurrent marking.
-            Once the mark-completion condition holds, another stop enters <code>_GCmarktermination</code> for final work and
-            accounting. The runtime returns to <code>_GCoff</code>, disables the barrier, and sweeps concurrently.
+            Concurrent marking sits between two brief STW pauses: the first switches to <code>_GCmark</code>, enables the write barrier, and wakes background mark workers; mutators run concurrently while marking proceeds; once marking finishes, a second short STW enters <code>_GCmarktermination</code> for accounting, switches back to <code>_GCoff</code>, disables the write barrier, and hands sweeping to background workers.
           </p>
 
           <figure class="figure"><img src="../assets/concurrent-gc-pacer.png" alt="Concurrent GC cycle: concurrent marking runs between two brief pauses with background marking, write barriers, and allocation assists; concurrent sweeping follows, while GOGC and GOMEMLIMIT influence the heap goal" /></figure>
+          <span class="source-caption">Cycle overview: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go#L22-L79">mgc.go</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go#L733-L861">gcStart</a>.</span>
 
+          <h3>4.1 The hybrid write barrier protects concurrent pointer updates</h3>
           <p>
-            “Go GC is concurrent” and “Go GC has STW” are both incomplete. Examine pauses, concurrent CPU, assist charged to the
-            request, and changes in live heap together. Pause quantiles alone can miss tail latency from request goroutines doing
-            GC work; GC CPU alone can mislabel an application allocation spike as a collector regression.
-          </p>
-          <span class="source-caption">Phases and full cycle: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go#L22-L79">mgc.go overview</a>; <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go#L733-L861">gcStart</a>.</span>
-
-          <h3>4.1 The Hybrid Write Barrier Keeps White Objects Visible</h3>
-          <p>
-            Applications still mutate heap pointers during concurrent marking. Go's hybrid write barrier shades the old object in
-            a slot before publishing the replacement. While the current goroutine's stack is grey, it also shades the new pointer.
-            A mutator therefore cannot hide the only reference by moving it among heap and scanned or unscanned stacks. The compiler
-            can omit barriers for writes to the current frame, while heap publication obeys the pre-publication rule.
+            While mutators update heap pointers during concurrent marking, Go's hybrid write barrier shades the <strong>old pointer</strong> overwritten in the slot and—while the current goroutine's stack is still grey—shades the <strong>new pointer</strong> too.
+            That prevents moving the sole reference to a white object out of sight of the marker. Pointer-free buffers like <code>[]byte</code> skip scanning completely, so dense pointer-free structures directly cut GC CPU.
           </p>
 
           <pre><code class="language-text">writePointer(slot, ptr):
@@ -314,66 +229,44 @@ if gcBlackenEnabled != 0 {
     if current stack is grey:
         shade(ptr)
     *slot = ptr</code></pre>
-          <span class="source-caption">Algorithm, correctness argument, and omission rules: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mbarrier.go#L19-L121">runtime/mbarrier.go</a>.</span>
+          <span class="source-caption">Algorithm and omission rules: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mbarrier.go#L19-L121">runtime/mbarrier.go</a>.</span>
 
+          <h3>4.2 Fast allocation triggers mutator mark assists</h3>
           <p>
-            This helps explain why pointer-rich objects and pointer-free buffers have different scanning costs. Do not smuggle a
-            pointer into <code>uintptr</code> to “avoid scanning”; that breaks reachability and lifetime rules. Improve scan volume
-            with compact structures, smaller accidental object graphs, and timely removal of references from requests, sessions, and caches.
+            Background mark workers target roughly 25% CPU. When request goroutines allocate faster than background marking keeps up, <code>mallocgc</code> deducts assist credit via <code>deductAssistCredit</code>.
+            Once a goroutine's balance goes negative, <code>gcAssistAlloc</code> borrows global background credit if available; otherwise the <strong>serving goroutine pauses application work to scan heap objects itself</strong> until its debt clears.
+            That explains why P99 can spike even when STW pauses stay sub-millisecond: check execution traces for <code>GC Assist</code> bands.
           </p>
 
-          <h3>4.2 If Allocation Outruns Marking, the User Goroutine Assists</h3>
-          <p>
-            Concurrent marking is not a free background service. While GC is active, <code>mallocgc</code> deducts assist credit in
-            proportion to allocation size. When a goroutine's debt becomes negative, <code>gcAssistAlloc</code> first tries to use
-            global background scan credit; if that is insufficient, it scans object graph work directly. This connects the producer
-            of allocation pressure to part of the marking bill and helps marking finish before the heap goal.
-          </p>
-
-          <pre><code class="language-text">allocation
+          <pre><code class="language-text">request goroutine allocates
   → deductAssistCredit(size)
-  → assist debt below zero
-  → steal background scan credit or gcAssistAlloc1
-  → goroutine pays marking work before continuing</code></pre>
+  → balance drops below zero
+  → steal background credit or run gcAssistAlloc1
+  → pay marking work before resuming business code</code></pre>
           <span class="source-caption"><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcmark.go#L485-L586">gcAssistAlloc</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcmark.go#L711-L806">gcAssistAlloc1</a>.</span>
 
+          <h3>4.3 <code>GOGC</code> and <code>GOMEMLIMIT</code> guard two different boundaries</h3>
           <p>
-            GC assists on allocation-heavy goroutines in an execution trace are more actionable than “GC occasionally jitters.”
-            First reduce avoidable allocation bytes on the request path; only then tune <code>GOGC</code>. Otherwise the tuning
-            changes when the bill is paid without changing the bill.
-          </p>
-
-          <h3>4.3 <code>GOGC</code> and <code>GOMEMLIMIT</code> Constrain Different Things</h3>
-          <p>
-            <code>GOGC</code> bases allowed heap growth on the previous live heap plus stack and global root scanning size. Before minimum-goal adjustments, the formula is <code>live heap + (live heap + roots) × GOGC / 100</code>; even the default 100 does not universally mean “double the heap.”
-            <code>GOMEMLIMIT</code> supplies a soft runtime-memory limit from which the controller derives another heap goal with headroom. A smaller memory-limit goal takes priority; otherwise, minimum sweep distance and marking runway can adjust the result. A simple <code>min</code> of two numbers is therefore only an approximation.
-            See the <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go#L1288-L1305">percentage-goal calculation</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go#L1000-L1048">heapGoalInternal</a>.
+            <code>GOGC</code> sets a proportional heap target from live heap plus root scan size (roughly <code>live heap + (live heap + roots) × GOGC / 100</code>, default 100).
+            <code>GOMEMLIMIT</code> sets a soft ceiling on Go-managed runtime memory, speeding up collections as usage approaches that ceiling.
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Control</th><th>Main tradeoff</th><th>Wrong interpretation</th></tr></thead>
+            <thead><tr><th>Control</th><th>Tradeoff</th><th>Pitfall to avoid</th></tr></thead>
             <tbody>
-              <tr><td>Lower GOGC</td><td>Smaller heap, more GC CPU</td><td>Automatically lowers business allocations</td></tr>
-              <tr><td>Higher GOGC</td><td>Larger heap, usually fewer cycles</td><td>Removes memory-limit risk</td></tr>
-              <tr><td>GOMEMLIMIT</td><td>More collection pressure to defend a soft target</td><td>A hard heap cap or exact container limit</td></tr>
-              <tr><td>Both</td><td>Proportional and environmental goals compete</td><td>GOGC stops mattering once a limit is set</td></tr>
+              <tr><td>Lower <code>GOGC</code></td><td>Smaller heap, higher GC CPU</td><td>Expecting it to shrink application allocation rate</td></tr>
+              <tr><td>Higher <code>GOGC</code></td><td>Larger heap, fewer GC cycles</td><td>Ignoring burst OOM headroom</td></tr>
+              <tr><td><code>GOMEMLIMIT</code></td><td>Defends a soft memory ceiling</td><td>Setting it equal to the container cap with zero headroom for C/mmap/OS</td></tr>
+              <tr><td>Both combined</td><td>The tighter goal governs</td><td>Assuming <code>GOGC</code> stops acting once a limit exists</td></tr>
             </tbody>
           </table></div>
 
-          <p>
-            A soft limit is not an OOM guarantee. Non-Go memory, mappings, cgo, kernel page cache, and container accounting can use
-            different scopes. Under an extreme limit the runtime must also avoid GC thrashing that starves the application.
-            Production settings need load tests across container headroom, live set, peak traffic, CPU budget, and tail latency.
-          </p>
-          <span class="source-caption">Pacer goals, 25% background utilization, and memory-limit headroom: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go#L22-L92">mgcpacer.go</a>; configuration semantics: <a href="https://pkg.go.dev/runtime/debug#SetGCPercent">SetGCPercent</a> and <a href="https://pkg.go.dev/runtime/debug#SetMemoryLimit">SetMemoryLimit</a>.</span>
+          <span class="source-caption">Pacer goals and headroom: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go#L22-L92">mgcpacer.go overview</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go#L1000-L1048">heapGoalInternal</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go#L1288-L1305">percentage goal</a>; APIs: <a href="https://pkg.go.dev/runtime/debug#SetGCPercent">SetGCPercent</a>, <a href="https://pkg.go.dev/runtime/debug#SetMemoryLimit">SetMemoryLimit</a>.</span>
 
-          <h2 id="evidence">5. Observe Allocation Rate Separately from Live Heap</h2>
+          <h2 id="evidence">5. Measure Allocation Rate Separately from Live Heap</h2>
           <p>
-            The lab reads <code>/gc/heap/allocs:bytes</code>, <code>/gc/heap/allocs:objects</code>,
-            <code>/gc/heap/live:bytes</code>, and <code>/gc/cycles/total:gc-cycles</code> through
-            <code>runtime/metrics</code>. The first two are cumulative allocation, live bytes are the objects confirmed live by the
-            previous GC, and cycles describe collection cadence. Their definitions and sampling points differ; allocs minus live is
-            not a precise reclaimed-byte counter.
+            <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/memory_lab_test.go">memory_lab_test.go</a>
+            reads cumulative allocations (<code>/gc/heap/allocs:bytes</code>, <code>/gc/heap/allocs:objects</code>), previous-cycle live heap (<code>/gc/heap/live:bytes</code>), and cycle counts (<code>/gc/cycles/total:gc-cycles</code>) through <code>runtime/metrics</code>.
           </p>
 
           <pre><code class="language-go">samples := []metrics.Sample{
@@ -385,14 +278,14 @@ if gcBlackenEnabled != 0 {
 metrics.Read(samples)</code></pre>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Tool</th><th>Best question</th><th>Limitation when used alone</th></tr></thead>
+            <thead><tr><th>Tool</th><th>Best for</th><th>Keep in mind</th></tr></thead>
             <tbody>
-              <tr><td><code>go test -benchmem</code></td><td>B/op and allocs/op for a controlled path</td><td>Not the production traffic distribution</td></tr>
-              <tr><td>Heap profile</td><td>Who still retains memory at the sample</td><td>Default view is in-use, not all history</td></tr>
-              <tr><td>Allocs profile</td><td>Who cumulatively created allocation traffic</td><td>High cumulative volume is not a leak</td></tr>
-              <tr><td><code>runtime/metrics</code></td><td>Service trends and alerts</td><td>Read metric description and kind first</td></tr>
-              <tr><td><code>GODEBUG=gctrace=1</code></td><td>Per-process GC cycle summaries</td><td>Temporary diagnosis, not tracing</td></tr>
-              <tr><td>Execution trace</td><td>Assist, STW, and goroutine timing</td><td>Bound the collection window</td></tr>
+              <tr><td><code>go test -benchmem</code></td><td><code>B/op</code> and <code>allocs/op</code> on a focused path</td><td>Match production payload shapes</td></tr>
+              <tr><td>Heap profile</td><td>Who retains live memory right now</td><td>Defaults to in-use view</td></tr>
+              <tr><td>Allocs profile</td><td>Who generated cumulative allocation traffic</td><td>Compare against live heap to spot leaks</td></tr>
+              <tr><td><code>runtime/metrics</code></td><td>Service dashboards and alerts</td><td>Take window deltas for cumulative counters</td></tr>
+              <tr><td><code>GODEBUG=gctrace=1</code></td><td>Per-cycle pause, live size, and GC CPU %</td><td>Great for load tests and live debugging</td></tr>
+              <tr><td>Execution trace</td><td>Exact STW, mark assist, and goroutine overlap</td><td>Capture short 5–10 s windows</td></tr>
             </tbody>
           </table></div>
 
@@ -403,26 +296,24 @@ go test ./...
 go test -race ./...
 go vet ./...</code></pre>
 
-          <h2>6. A Memory Checklist for <code>fetchd</code></h2>
+          <h2>6. Eight Memory Rules Back in <code>fetchd</code></h2>
           <ol>
-            <li><strong>Write down who retains a value and when it is released.</strong> Keep request temporaries inside the handler; put truly asynchronous data in an explicit session or process structure and remove its references at completion.</li>
-            <li><strong>Use reports to explain flows and benchmarks to judge value.</strong> <code>-m=2</code> is not a performance ranking.</li>
-            <li><strong>Preallocate from a credible bound.</strong> Avoid repeated backing-array migration without trusting unbounded input.</li>
-            <li><strong>Reducing bytes may matter more than reducing object count alone.</strong> Measure both alongside CPU and latency.</li>
-            <li><strong>Separate allocation rate from live heap.</strong> The former creates collection work; the latter sets the graph that must remain scanned.</li>
-            <li><strong>Put mark assist in the request latency model.</strong> GC CPU does not belong only to background workers.</li>
-            <li><strong>Load-test GOGC and GOMEMLIMIT headroom.</strong> Record container RSS, runtime memory, GC CPU, and tail latency together.</li>
-            <li><strong>Do not depend on allocator internals.</strong> Size classes, tiny packing, and specialized malloc can change with versions and experiments.</li>
+            <li><strong>Define object lifetimes up front.</strong> Keep scratch values inside the handler; clear references on long-lived caches when items expire.</li>
+            <li><strong>Explain flows with <code>-m=2</code>, prioritize fixes with <code>-benchmem</code>.</strong></li>
+            <li><strong>Preallocate slices from credible bounds</strong> to cut <code>growslice</code> copies without trusting unbounded input.</li>
+            <li><strong>Track both bytes/op and allocs/op.</strong> Trimming large copies often beats micro-optimizing single allocations.</li>
+            <li><strong>Dashboard allocation rate and live heap side by side.</strong> Rate drives GC CPU; live heap sets the memory floor.</li>
+            <li><strong>Include <code>GC Assist</code> in P99 investigations</strong> via short execution traces.</li>
+            <li><strong>Load-test <code>GOGC</code> and <code>GOMEMLIMIT</code> with real headroom</strong> for container RSS, cgo, and traffic spikes.</li>
+            <li><strong>Keep code independent of allocator internals</strong> such as size classes, tiny packing, and specialized stubs.</li>
           </ol>
 
           <p>
-            The reusable conclusion is: <strong>escape analysis decides whether an object can safely stay in a frame; allocation
-            rate determines how much collection work the application creates; live heap determines the object graph the collector
-            must continue to maintain.</strong> The final chapter returns this request to the network: connection reuse, HTTP/2
-            concurrency, and a joint diagnosis with httptrace, pprof, trace, metrics, and race.
+            Summary: <strong>escape analysis follows lifetimes, allocation rate drives collection work, and live heap sets the scan floor.</strong>
+            <a href="../transport-http2-diagnostics/">Chapter VIII</a> sends our request back out over the network—connection pooling, HTTP/2 stream flow control, and joint production diagnosis.
           </p>
 
-          <h2 id="sources">Source and documentation map</h2>
+          <h2 id="sources">Source and Documentation Map</h2>
           <ul class="source-list">
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L20-L90">Go compiler escape analysis invariants and location graph</a></li>
             <li><a href="https://go.dev/doc/gc-guide">A Guide to the Go Garbage Collector</a></li>
@@ -438,7 +329,7 @@ go vet ./...</code></pre>
             <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/memory_lab_test.go">fetchd memory lab</a></li>
           </ul>
 
-          <nav class="article-pager" aria-label="Article navigation"><a href="../context-cancellation/">← Chapter VI: context termination</a><a href="../transport-http2-diagnostics/">Chapter VIII: connections and diagnosis →</a></nav>
+          <nav class="article-pager" aria-label="Article navigation"><a href="../context-cancellation/">← Chapter VI: Context Termination</a><a href="../transport-http2-diagnostics/">Chapter VIII: Connections &amp; Diagnosis →</a></nav>
         </section>
       </article></main>
     </div>
@@ -457,7 +348,7 @@ go vet ./...</code></pre>
         const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 }); headings.forEach((heading) => observer.observe(heading));
       })();
     </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>

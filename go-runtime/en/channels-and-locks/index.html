@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Go Source Notes IV: When Should We Use Channels or Locks?</title>
-    <meta name="description" content="Chapter IV of Go from Request to Production follows fetchd's result channel through Go development-branch hchan, chansend, chanrecv, sudog, selectgo, sync.Mutex, runtime semaphores, and starvation handoff." />
+    <meta name="description" content="Chapter IV of Go from Request to Production traces fetchd's result channel through hchan, chansend, chanrecv, sudog, selectgo, sync.Mutex, runtime semaphores, and starvation handoff." />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Go Source Notes IV: When Should We Use Channels or Locks?" />
-    <meta property="og:description" content="Channels transfer values and block senders when receivers fall behind; locks protect one shared state. The source shows how each mechanism waits, wakes, and orders memory." />
+    <meta property="og:description" content="Channels pass values and push backpressure to senders; locks guard shared state in place. Trace how both park, wake, and order memory." />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/channel-or-lock-overview.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/en/channels-and-locks/" />
@@ -15,12 +15,22 @@
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/channels-and-locks/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/go-runtime/" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <style>
-      .article-body strong { color: var(--navy); font-weight: 900; }
-      .note.route-note { border-color: rgba(31, 119, 123, 0.32); background: rgba(31, 119, 123, 0.1); }
-      .note.route-note strong { color: var(--rose); }
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .reading-contract strong { color: var(--rose); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
       .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
       .source-caption { display: block; margin: -10px 0 24px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
       .article-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 24px; border-top: 1px solid var(--line); }
       .article-pager a { color: var(--teal); font-weight: 800; text-decoration: none; }
       @media (max-width: 760px) {
@@ -29,8 +39,6 @@
         .article-pager { flex-direction: column; }
       }
     </style>
-    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -46,69 +54,59 @@
           <p class="eyebrow">Go from Request to Production · Chapter IV</p>
           <h1 class="long-title">When Should We Use <code>Channels</code> or Locks?</h1>
           <p class="lead">
-            A worker finishes a page and hands its result to an aggregator; that resembles passing a package, so a channel is natural.
-            Every worker increments the same success count; that resembles taking turns updating one counter, so a lock is more direct.
-            We choose by whether another goroutine takes over the data and whether the sender may still mutate it, then see how each tool makes goroutines wait and continue.
+            A worker finishes fetching a URL and hands its result to the aggregator—passing a parcel fits a <code>channel</code>.
+            Every worker increments the same success counter—taking turns on shared memory fits a <code>sync.Mutex</code>.
+            Pick the primitive from the coordination protocol first, then trace how Go parks, wakes, and synchronizes both.
           </p>
-          <div class="meta-line"><span>Source: Go development branch</span><span>Path: chansend → sudog → selectgo / Mutex → sema</span><span>Lab: concurrency_lab_test.go</span></div>
+          <div class="meta-line"><span>Source: Go development snapshot</span><span>Path: chansend → sudog → selectgo / Mutex → sema</span><span>Lab: concurrency_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/channel-or-lock-overview.png" alt="A workshop comparing value handoff with shared-state protection: a channel copies element values and a send waits when the buffer is full with no receiver; sync.Mutex protects changes to shared state inside a critical section" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note route-note"><p><strong>Reading goal:</strong> do not begin by asking which tool is faster. If data must be handed to another goroutine, think of a channel first. If several pieces of code must update one shared state, think of a lock first. The second half explains the source paths for blocking, wake-up, and memory ordering.</p></div>
+          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a direct rule for picking channels vs. locks based on ownership and backpressure, followed by the real runtime paths behind <code>hchan</code>, <code>sudog</code>, <code>selectgo</code>, and <code>sync.Mutex</code>.</p></div>
 
-          <p>
-            At the language level, begin with the synchronization guarantees in the <a href="https://go.dev/ref/mem">Go Memory Model</a>. Source details are pinned to <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">a fixed Go development snapshot</a>:
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go">runtime/chan.go</a>,
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go">runtime/select.go</a>,
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/sync/mutex.go">internal/sync/mutex.go</a>, and
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go">runtime/sema.go</a>.
-            This is a fixed snapshot of the official master development branch, not a released stable version. Queue shapes, state bits, the 1 ms threshold, and direct handoff describe that gc runtime; application code must not treat them as fixed constants.
-          </p>
+          <div class="evidence-note">
+            <p>
+              <strong>Source baseline:</strong> memory-ordering guarantees come from the <a href="https://go.dev/ref/mem">Go Memory Model</a>; implementation details are verified against <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go snapshot <code>f043823a</code></a> in <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go">runtime/chan.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go">runtime/select.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/sync/mutex.go">internal/sync/mutex.go</a>, and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go">runtime/sema.go</a>.
+            </p>
+          </div>
 
-          <h2>1. Start with Two Different Concurrency Problems</h2>
+          <h2>1. Two Different Concurrency Shapes</h2>
           <p>
-            In <code>fetchd</code>, a worker finishes fetching a page and hands one <code>fetchResult</code> to the aggregator. This is a
-            <strong>transfer of work</strong>: the sender gives away a value and the receiver continues processing it, so a channel is natural.
-            A different requirement asks every worker to increment one shared success count. Every worker updates the same memory, so a
-            <code>Mutex</code> around the read-modify-write operation is usually more direct.
+            In <code>fetchd</code>, each worker hands one <code>fetchResult</code> to the aggregator to encode as JSON.
+            That is a <strong>one-way handoff of work</strong>, so a channel expresses sender, receiver, and queue capacity cleanly.
+            When multiple workers increment a shared counter or update an in-memory map, they mutate <strong>the same state in place</strong>, where a <code>sync.Mutex</code> around the short read-modify-write is direct and clear.
           </p>
           <p>
-            Ask who may mutate the data before and after a send, who should wait when the system is busy, who signals completion, and how receivers know production has ended.
-            Those questions define the concurrency protocol; channel and lock syntax merely implement it.
+            Ask four protocol questions before picking syntax: who may write the data after handoff, who waits under backpressure, who signals completion, and how receivers know production ended?
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Problem shape</th><th>Prefer</th><th>Makes explicit</th><th>Common failure</th></tr></thead>
+            <thead><tr><th>Coordination shape</th><th>First choice</th><th>What it makes explicit</th><th>Common pitfall</th></tr></thead>
             <tbody>
-              <tr><td>Transfer work or a result to another goroutine</td><td><code>channel</code></td><td>Sender and receiver roles, queueing, capacity, closure</td><td>Blocked send, leak, duplicate close</td></tr>
-              <tr><td>Choose one of several events and support cancellation</td><td><code>select</code> + channel/context</td><td>Ready set and exit path</td><td>Never-ready case, incorrect default</td></tr>
-              <tr><td>Maintain one map/counter/cache in a short critical section</td><td><code>sync.Mutex</code></td><td>Who may access shared state</td><td>Long hold time, lock order, copied Mutex</td></tr>
-              <tr><td>Lock-free read or one atomic state variable</td><td><code>sync/atomic</code></td><td>Atomic operations on one location</td><td>Splitting a multi-field invariant</td></tr>
+              <tr><td>Hand off jobs or results to another goroutine</td><td><code>channel</code></td><td>Sender/receiver roles, buffer cap, closure broadcast</td><td>Blocked send with no receiver, double close panic</td></tr>
+              <tr><td>Wait on multiple events plus cancellation</td><td><code>select</code> + channel/context</td><td>Ready set and exit path</td><td>Never-ready branch, busy-looping <code>default</code></td></tr>
+              <tr><td>Guard a shared map, counter, or cache</td><td><code>sync.Mutex</code></td><td>Exclusive access during a short critical section</td><td>Holding a lock across I/O, lock-order deadlock, copying Mutex</td></tr>
+              <tr><td>Single-variable lock-free counter or flag</td><td><code>sync/atomic</code></td><td>Atomic update on one word</td><td>Splitting a multi-field invariant</td></tr>
             </tbody>
           </table></div>
 
           <p>
-            The table expands those questions into four common shapes. A channel contains a lock internally; a contended Mutex can park a goroutine. The distinction is not “lock-free versus blocking,” but the protocol exposed to the application.
-            Building a command channel solely to protect a map also creates a dedicated goroutine, request/reply messages, and shutdown rules. Rebuilding a work queue behind a Mutex hides when producers wait, how much may queue, and who processes dequeued items in fields and conditions.
+            Channels hold an internal lock, and contended Mutexes park goroutines just like channels.
+            The difference is the contract exposed to callers: wrapping a map behind a command channel invents an extra goroutine, reply messages, and shutdown plumbing, while faking a bounded work queue with a Mutex buries queueing and backpressure inside condition variables.
           </p>
 
-          <h2>2. <code>hchan</code> Holds Both a Buffer and Waiters</h2>
+          <h2>2. <code>hchan</code> Combines a Ring Buffer with Wait Queues</h2>
           <pre><code class="language-text">One fetchd result handoff:
-the handler creates a result channel with capacity N
-  → each worker owns its local fetchResult
-  → send copies directly to a waiting receiver when possible
-  → otherwise it copies into a free buffer slot
-  → only when neither path works does the sender wait
-  → after N receives, the handler owns the batch it encodes</code></pre>
+the handler creates a channel of capacity N
+  → each worker fills its own fetchResult
+  → waiting receiver present: copy straight into receiver memory
+  → otherwise free buffer slot: copy into the ring buffer
+  → neither available: enqueue sender on sendq and park
+  → handler collects N values and encodes JSON</code></pre>
           <p>
-            <code>make(chan fetchResult, n)</code> eventually creates a <code>runtime.hchan</code>. It is more than “a queue”: <code>qcount/dataqsiz</code> describe the ring buffer,
-            <code>sendx/recvx</code> are write/read positions, <code>sendq/recvq</code> hold blocked senders and receivers, <code>closed</code> records closure, and <code>lock</code> protects those fields and related sudogs.
-          </p>
-          <p>
-            Read those fields in four groups: how many buffer slots are occupied; where the next read and write occur; who is waiting
-            without a match; and whether the channel is closed plus what protects that state. “The worker stops mutating after send” is an application
-            rule, not a restriction imposed by the channel. A slice, map, or pointer field still copies only its descriptor and may share underlying data.
+            <code>make(chan fetchResult, n)</code> allocates a <code>runtime.hchan</code>. Group its fields into four roles:
+            ring buffer storage and occupancy (<code>buf</code>, <code>dataqsiz</code>, <code>qcount</code>), write/read cursors (<code>sendx</code>, <code>recvx</code>), waiting senders and receivers (<code>sendq</code>, <code>recvq</code>), and closure flag plus internal lock (<code>closed</code>, <code>lock</code>).
           </p>
 
           <pre><code class="language-go">type hchan struct {
@@ -124,17 +122,18 @@ the handler creates a result channel with capacity N
     sendq    waitq
     lock     mutex
 }</code></pre>
-          <span class="source-caption">Field excerpt (timer and test-bubble fields omitted): <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L34-L60">hchan and waitq</a>.</span>
+          <span class="source-caption">Field excerpt: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L34-L60">hchan and waitq</a>.</span>
 
-          <h3>2.1 <code>makechan</code> Allocation Depends on Element Pointers</h3>
-          <p>
-            When elements contain no GC pointers, <code>hchan</code> and its buffer can share one allocation. Pointer-bearing elements use a header plus a separately typed buffer; an unbuffered channel or zero-sized element only needs the header allocation.
-            This optimizes layout and scanning without changing send/receive semantics. Once constructed, <code>dataqsiz</code> is immutable during channel operations.
-          </p>
+          <details>
+            <summary>Under the hood: how <code>makechan</code> allocates pointer-free vs. pointer-bearing buffers</summary>
+            <p>
+              When element values contain no GC pointers, <code>makechan</code> allocates <code>hchan</code> and its ring buffer in one contiguous block. Pointer-bearing elements allocate the header and a typed scannable buffer separately; unbuffered or zero-sized channels allocate only the header. Once created, <code>dataqsiz</code> stays fixed. See <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L72-L125">makechan</a>.
+            </p>
+          </details>
 
-          <h3 id="chansend">2.2 The Four Paths Through <code>chansend</code></h3>
+          <h3 id="chansend">2.1 The four paths through <code>chansend</code></h3>
           <p>
-            Compiled <code>c &lt;- x</code> enters <code>chansend1</code>, which calls <code>chansend</code> with <code>block=true</code>. A nil channel parks forever. A non-nil channel, under its lock, checks closure, a waiting receiver, and buffer space before it queues the sender.
+            Compiled <code>c &lt;- x</code> enters <code>chansend</code> in blocking mode. Sending to a nil channel parks forever; a non-nil channel locks <code>c.lock</code> and routes through four branches in order:
           </p>
 
           <figure class="figure"><img src="../assets/chansend-four-paths.png" alt="A sorting machine for blocking sends on a non-nil channel: panic if closed, copy directly to a waiting receiver and make it ready, copy into available buffer space, or enqueue a sudog in sendq and park. A nil channel waits forever, and woken tasks still need scheduling" /></figure>
@@ -158,22 +157,14 @@ if c.qcount &lt; c.dataqsiz {
 }</code></pre>
           <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L164-L302">runtime.chansend</a>.</span>
 
-          <h4>A waiting receiver bypasses the buffer</h4>
           <p>
-            Even on a buffered channel, a non-empty <code>recvq</code> lets <code>send</code> use <code>sendDirect</code> to copy the element into the receiver's destination, then unlock and <code>goready</code> that G.
-            The buffer is queueing space for unmatched values, not a mandatory mailbox slot for every value.
+            Notice branch two: even on a buffered channel, when a receiver already sits in <code>recvq</code>, <code>send</code> calls <code>sendDirect</code> to copy the value straight into the receiver's variable, skips the ring buffer, drops the lock, and calls <code>goready</code>.
+            The buffer holds unmatched values only. Both copy paths transfer the element bytes shallowly, obeying Chapter II's value rules.
           </p>
 
-          <h4>A send copies the element, not its reachable object graph</h4>
+          <h3>2.2 How a full channel parks the sender with a <code>sudog</code></h3>
           <p>
-            The buffered path's <code>typedmemmove(c.elemtype, qp, ep)</code> and the direct path both copy the channel element.
-            A value-only <code>fetchResult</code> gets independent fields. If an element contains a slice, map, or pointer, the descriptor or pointer is copied while the underlying object may remain shared—the practical result of Chapter II's value semantics during a send.
-          </p>
-
-          <h3>2.3 How a Full Channel Turns a Sender into a Waiting G</h3>
-          <p>
-            With no receiver and no buffer slot, <code>chansend</code> acquires a <code>sudog</code>, associates the element address, current G, and channel, enqueues it in <code>sendq</code>, then calls
-            <code>gopark(chanparkcommit, &amp;c.lock, waitReasonChanSend, ...)</code>. The park commit releases the channel lock at a safe state transition, allowing the M/P to execute another G.
+            When no receiver waits and the buffer is full, <code>chansend</code> acquires a <code>sudog</code> wait ticket linking the goroutine, element pointer, and channel, enqueues it in <code>sendq</code>, and calls <code>gopark</code> so the OS thread M moves on to another G.
           </p>
 
           <pre><code class="language-go">gp := getg()
@@ -186,17 +177,15 @@ c.sendq.enqueue(mysg)
 gp.parkingOnChan.Store(true)
 gopark(chanparkcommit, unsafe.Pointer(&amp;c.lock),
     waitReasonChanSend, traceBlockChanSend, 2)</code></pre>
-          <span class="source-caption">Blocked send: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L249-L302">sudog, sendq, and gopark</a>; wait queue: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L850-L897">waitq enqueue/dequeue</a>.</span>
+          <span class="source-caption">Blocked send: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L249-L302">sudog, sendq, and gopark</a>; wait queue: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L850-L897">waitq</a>.</span>
 
           <p>
-            A <code>sudog</code> is one record of a G waiting on one synchronization object, not the goroutine itself. One G executes one instruction stream, yet a select may give it one sudog per channel.
-            Wake-up only changes waiting back to runnable; as Chapter III showed, scheduling still lies between ready and resumed.
+            <code>sudog</code> exists because one goroutine entering a multi-case <code>select</code> must wait on several channels simultaneously: it still has one <code>runtime.g</code>, paired with one <code>sudog</code> ticket per wait queue.
           </p>
 
-          <h3>2.4 <code>chanrecv</code> Is Symmetric, with a Full-Buffer Exchange</h3>
+          <h3>2.3 Full-buffer exchange in <code>chanrecv</code> and closure broadcasts</h3>
           <p>
-            Under the lock, receive handles closed+empty and then checks <code>sendq</code>. With a waiting sender, an unbuffered channel copies directly from the sender stack. A full buffered channel takes the old value at <code>recvx</code>, writes the blocked sender's value into that same slot, advances the ring, and wakes the sender.
-            The queue remains full, but its oldest element was delivered and the blocked send completed.
+            <code>chanrecv</code> mirrors sending with one extra shortcut: when a buffered channel is full and a blocked sender waits in <code>sendq</code>, the receiver takes the oldest slot at <code>recvx</code>, writes the waiting sender's element straight into that slot, advances the ring index, and wakes the sender.
           </p>
 
           <pre><code class="language-go">// Buffered channel is full; qp is both queue head and next tail.
@@ -208,82 +197,58 @@ c.sendx = c.recvx
 goready(sg.g, skip+1)</code></pre>
           <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L508-L685">chanrecv</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L688-L739">recv</a>.</span>
 
-          <h4>Capacity decides when senders wait; it is not a casual speed knob</h4>
           <p>
-            <code>fetchd</code> uses <code>make(chan fetchResult, len(targets))</code>. Every worker can deposit one result even if the handler has not started collecting, preventing an abandoned receive path from stranding workers after request cancellation.
-            The tradeoff is up to one batch of queued results when aggregation slows. Capacity zero enforces rendezvous; a small capacity returns pressure early; a larger one absorbs a burst while increasing memory, queue age, and discard cost.
+            <strong>Capacity is a backpressure budget:</strong> <code>fetchd</code> sizes <code>results</code> to <code>len(targets)</code> so every worker can finish its single send even if the handler exits early. Zero capacity enforces direct rendezvous; oversized buffers hide slow consumers while inflating memory and queue age.
+          </p>
+          <p>
+            <strong><code>close</code> broadcasts completion:</strong> <code>closechan</code> flips <code>closed</code>, wakes every waiting receiver with a zero value and <code>ok=false</code>, wakes every waiting sender to panic, and calls <code>goready</code> after releasing <code>c.lock</code>. Buffered items drain normally before zero values appear.
+            Always close from the side that knows every producer has exited—with multiple senders, join on a <code>WaitGroup</code> first, then close once.
           </p>
 
-          <h3>2.5 <code>close</code> Broadcasts a State Change; It Does Not Free the Channel</h3>
-          <p>
-            <code>closechan</code> sets <code>closed</code>, dequeues all receivers so they wake with a zero value and <code>ok=false</code>, then dequeues all senders so they wake and panic. The runtime drops the channel lock before calling <code>goready</code>, avoiding another G's state transition while holding that lock.
-            Buffered values remain receivable; only closed+empty produces the zero value.
-          </p>
-
-          <p>
-            The code that knows every producer has finished should usually close the channel; receivers should not guess whether producers remain. With multiple senders, have one coordinator wait for a <code>WaitGroup</code> to confirm that every send has finished, then close. <code>sync.Once</code> only prevents duplicate close; it cannot stop a still-running sender from sending on the closed channel. Recover is not coordination either.
-          </p>
-
-          <h2 id="selectgo">3. <code>selectgo</code> Is a Three-Pass Protocol</h2>
+          <h2 id="selectgo">3. <code>selectgo</code> Runs a Three-Pass Protocol</h2>
           <pre><code class="language-go">select {
 case results &lt;- result:
 case &lt;-ctx.Done():
     return
 }</code></pre>
           <p>
-            A multi-case select does not start multiple goroutines or execute every ready case. The runtime generates a randomized <code>pollorder</code>, then a stable <code>lockorder</code> sorted by <code>hchan</code> address so every select locks its channels in a consistent order.
-          </p>
-          <p>
-            For this application code, the runtime answers only three questions: can either case proceed now; if neither can, how can
-            one worker register both waits; and after one case wins, how are the losing wait tickets removed? The three passes below
-            implement those three answers.
+            A multi-case <code>select</code> runs inside the current goroutine. It builds a randomized <code>pollorder</code> to avoid source-order bias and a deterministic <code>lockorder</code> sorted by <code>hchan</code> address to prevent lock-order deadlocks, then executes three passes:
           </p>
 
           <figure class="figure"><img src="../assets/selectgo-three-pass.png" alt="The selectgo workshop checks readiness in randomized order and returns directly for a ready case or an available default; only when neither exists does it register multiple sudog tickets and park. After waking and being scheduled again, it removes the other wait tickets" /></figure>
 
-          <h3>Pass 1: poll for an already-ready case</h3>
-          <p>
-            A receive case checks for a waiting sender, buffered data, and closure; a send case checks closure, a waiting receiver, and buffer space. The first match executes.
-            Randomized poll order reduces source-order bias, but it is not cross-goroutine FIFO, a fairness SLA, or priority. If result delivery and <code>ctx.Done()</code> are both ready, the send can still win; moving the cancellation case first does not give it priority. A non-blocking select with default unlocks and chooses default when no case is ready.
-          </p>
-
-          <h3>Passes 2/3: one G joins several queues, then removes losers</h3>
-          <p>
-            With nothing ready, the runtime acquires one sudog per non-nil channel, links them into <code>gp.waiting</code> in lock order, enqueues each on sendq or recvq, and calls <code>gopark</code>.
-            When one channel wins the wake race, <code>selectDone</code> prevents another case from waking the same G again. After resuming, pass three relocks, removes the losing sudogs from their queues, releases every record, and returns the winner index.
-          </p>
+          <ol>
+            <li><strong>Pass 1 (poll ready cases):</strong> inspect channels in randomized <code>pollorder</code> and run the first ready branch immediately. If nothing is ready and a <code>default</code> exists, unlock and take <code>default</code>. Note that listing <code>&lt;-ctx.Done()</code> first grants zero priority when both branches are already ready.</li>
+            <li><strong>Pass 2 (enqueue wait tickets and park):</strong> acquire one <code>sudog</code> per non-nil channel, link them onto <code>gp.waiting</code> in <code>lockorder</code>, enqueue each on <code>sendq</code> or <code>recvq</code>, and call <code>gopark</code>.</li>
+            <li><strong>Pass 3 (clean up losers):</strong> once one channel wins the wake race via <code>selectDone</code>, the resumed goroutine relocks, removes every losing <code>sudog</code> from the other queues, frees the tickets, and returns the winning case index.</li>
+          </ol>
 
           <pre><code class="language-go">// pass 1: poll ready cases in permuted order
-for _, casei := range pollorder { /* recv/send/buffer/closed */ }
+for _, casei := range pollorder { /* recv / send / buffer / closed */ }
 
-// pass 2: enqueue one sudog for every participating channel
+// pass 2: enqueue one sudog per participating channel
 sg := acquireSudog()
-c := cas.c
 sg.g = gp
 sg.isSelect = true
-sg.c.set(c)
-c.recvq.enqueue(sg) // or sendq
+sg.c.set(cas.c)
+cas.c.recvq.enqueue(sg) // or sendq
 gopark(selparkcommit, nil, waitReasonSelect, traceBlockSelect, 1)
 
 // pass 3: remove every unsuccessful sudog
-c.recvq.dequeueSudoG(sglist) // or sendq
+c.recvq.dequeueSudoG(sglist)
 releaseSudog(sglist)</code></pre>
-          <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go#L122-L307">preparation and pass 1</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go#L309-L405">passes 2/3</a>.</span>
+          <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go#L122-L307">setup and pass 1</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go#L309-L405">passes 2 and 3</a>.</span>
 
-          <h2 id="mutex">4. The <code>sync.Mutex</code> Fast Path Is One CAS</h2>
+          <h2 id="mutex">4. <code>sync.Mutex</code>: One CAS Uncontended, Runtime Semaphore Under Contention</h2>
           <pre><code class="language-go">mu.Lock()
 counts["completed"]++
 mu.Unlock()</code></pre>
           <p>
-            The public <code>sync.Mutex</code> delegates to <code>internal/sync.Mutex</code>, whose core is <code>state int32</code> plus <code>sema uint32</code>.
-            Uncontended <code>Lock</code> uses CAS to change state from zero to <code>mutexLocked</code> and returns, so short low-contention critical sections never enter a runtime wait table.
-          </p>
-          <p>
-            These three lines promise that only one worker at a time performs the read-increment-write operation. CAS, state, and the
-            semaphore are simply the uncontended and contended implementation paths that preserve that promise.
+            Public <code>sync.Mutex</code> delegates to <code>internal/sync.Mutex</code>, built from two integers: <code>state int32</code> and <code>sema uint32</code>.
+            When uncontended, <code>Lock</code> swaps <code>state</code> from 0 to <code>mutexLocked</code> with a single atomic CAS and returns immediately; <code>Unlock</code> subtracts <code>mutexLocked</code> atomically.
           </p>
 
-          <figure class="figure"><img src="../assets/mutex-fast-slow-handoff.png" alt="A Mutex workshop: successful CAS enters the critical section; the slow path may spin when allowed and registers a wait if the lock remains unavailable. Normal mode wakes a competitor; starvation mode attempts ticket handoff and calls goyield only when permitted. The 1ms threshold is a heuristic, not a wait-time limit" /></figure>
+          <figure class="figure"><img src="../assets/mutex-fast-slow-handoff.png" alt="A Mutex workshop: successful CAS enters the critical section; the slow path may spin when allowed and registers a wait if the lock remains unavailable. Normal mode wakes a competitor; starvation mode attempts ticket handoff and calls goyield only when permitted. The 1ms threshold is an implementation heuristic" /></figure>
 
           <pre><code class="language-go">func (m *Mutex) Lock() {
     if atomic.CompareAndSwapInt32(&amp;m.state, 0, mutexLocked) {
@@ -300,57 +265,52 @@ func (m *Mutex) Unlock() {
 }</code></pre>
           <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/sync/mutex.go#L17-L71">Mutex state and Lock</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/sync/mutex.go#L184-L233">Unlock</a>.</span>
 
-          <h3><code>state</code> encodes locked, woken, starving, and waiter count</h3>
+          <h3>4.1 Slow path, runtime semaphores, and starvation handoff</h3>
           <p>
-            The low three bits mean locked, woken, and starving; high bits count waiters. <code>lockSlow</code> may briefly active-spin. If it still cannot acquire, it registers a waiter with CAS and calls
-            <code>runtime_SemacquireMutex(&amp;m.sema, queueLifo, ...)</code>. A waiter that has already slept may requeue at the front so running newcomers cannot repeatedly overtake it.
+            The bottom three bits of <code>state</code> encode locked, woken, and starving; the upper bits count queued waiters.
+            When the fast CAS fails, <code>lockSlow</code> may briefly active-spin, then records a waiter in <code>state</code> and sleeps via <code>runtime_SemacquireMutex(&amp;m.sema, ...)</code>.
+          </p>
+          <p>
+            <strong>Normal mode maximizes throughput; starvation mode protects tail latency.</strong>
+            In normal mode, a woken waiter competes with newly arriving goroutines already hot on CPU.
+            Once any waiter waits longer than 1 ms (<code>starvationThresholdNs = 1e6</code>), the Mutex switches to starvation mode: <code>Unlock</code> hands ownership directly to the front waiter via <code>Semrelease(handoff=true)</code> while newcomers queue behind. When the queue empties or wait time drops back below 1 ms, it returns to normal mode.
           </p>
 
-          <h3>4.1 The Runtime Semaphore Supplies Lossless Sleep/Wakeup</h3>
-          <p>
-            The comment in <code>runtime/sema.go</code> explicitly says not to think of it as an application semaphore. It is a sleep/wakeup mechanism for primitives such as Mutex, pairing every sleep with one wake even when a racing wake happens first.
-            An address hashes into one of 251 <code>semaRoot</code>s; sudogs for one address form a queue, while distinct addresses are organized in a treap.
-          </p>
-
-          <pre><code class="language-go">if cansemacquire(addr) { return }
+          <details>
+            <summary>Under the hood: lossless sleep/wakeup in <code>runtime/sema.go</code> and <code>goyield</code> conditions</summary>
+            <p>
+              <code>runtime/sema.go</code> pairs every sleep with a wake even if the wake races ahead of sleep: the counter absorbs the early wake so <code>semacquire1</code> returns without parking. Addresses hash across 251 <code>semaRoot</code> shards, with distinct addresses stored in a treap and waiters for one address chained in a queue.
+            </p>
+            <pre><code class="language-go">if cansemacquire(addr) { return }
 s := acquireSudog()
 root := semtable.rootFor(addr)
 root.nwait.Add(1)
-if cansemacquire(addr) { /* consume wake without sleeping */ }
+if cansemacquire(addr) { /* consume racing wake without parking */ }
 root.queue(addr, s, lifo)
 goparkunlock(&amp;root.lock, reason, traceBlockSync, 4+skipframes)</code></pre>
-          <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go#L5-L18">semaphore design goal</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go#L146-L201">semacquire1</a>.</span>
+            <p>
+              During starvation handoff, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go#L259-L288"><code>goyield</code> runs only when the ticket transferred, the current M holds no runtime locks, and execution is off g0</a>, letting the waiter inherit the P's time slice. See <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go#L5-L18">design comment</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go#L146-L201">semacquire1</a>.
+            </p>
+          </details>
 
-          <h4>Normal mode favors throughput; starvation mode bounds pathological tails</h4>
+          <h2>5. Happens-Before Edges in the Go Memory Model</h2>
           <p>
-            Normal mode queues FIFO, but a woken waiter does not own the Mutex and competes with newly arriving Gs already on CPU. After a waiter exceeds the internal
-            <code>starvationThresholdNs = 1e6</code>, it requests starvation mode. Unlock uses <code>Semrelease(handoff=true)</code> to try to transfer a semaphore ticket to the dequeued waiter, then makes it runnable. It calls <code>goyield</code> <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go#L259-L288">only if the ticket was acquired, the current M holds no runtime locks, and execution is not on g0</a>. Under those conditions the waiter inherits the P's time slice; wake-up alone does not promise immediate execution.
+            Correctness relies on explicit synchronization edges defined by the memory model:
           </p>
-
-          <p>
-            The Mutex leaves starvation mode when the waiter is last or waited less than the threshold, because direct handoff has lower throughput. That 1 ms value is a verified-snapshot implementation heuristic that may change by release or platform; it does not promise that <code>Lock</code> waits at most 1 ms.
-          </p>
-
-          <h2>5. Both Establish Happens-Before, but Along Different Edges</h2>
           <div class="table-wrap"><table>
-            <thead><tr><th>Synchronization</th><th>Memory-model guarantee</th><th>Common misreading</th></tr></thead>
+            <thead><tr><th>Synchronization</th><th>Memory-model guarantee</th><th>Boundary to remember</th></tr></thead>
             <tbody>
-              <tr><td>Channel send → completion of matching receive</td><td>Send is synchronized before receive completion</td><td>It covers the matched communication, not arbitrary racing shared objects</td></tr>
-              <tr><td><code>close(c)</code> → receive returning zero because closed</td><td>Close is synchronized before that receive</td><td>Closure does not mean every sender has stopped</td></tr>
-              <tr><td>kth receive on capacity C → completion of kth+C send</td><td>Buffer capacity can model a counting semaphore</td><td>A buffered send completing does not mean a consumer processed it</td></tr>
-              <tr><td>nth <code>Unlock</code> → later mth <code>Lock</code> return</td><td>Critical-section writes are visible to the later holder</td><td>An unsuccessful <code>TryLock</code> has no synchronizing effect</td></tr>
+              <tr><td>Channel send → matching receive completes</td><td>Writes before send are visible after receive</td><td>Applies to the transferred item; sender must stop writing</td></tr>
+              <tr><td><code>close(c)</code> → receive returning zero on close</td><td>Writes before close are visible after that receive</td><td>Confirm every sender exited before closing</td></tr>
+              <tr><td>kth receive on capacity C → (k+C)th send completes</td><td>Buffer capacity acts as a counting semaphore edge</td><td>Buffered send finishing leaves consumer work ahead</td></tr>
+              <tr><td>nth <code>Unlock</code> → later mth <code>Lock</code> returns</td><td>Critical-section writes are visible to the next holder</td><td>Failed <code>TryLock</code> creates no synchronization edge</td></tr>
             </tbody>
           </table></div>
 
-          <p>
-            Correctness rests on these edges, not on the machine “usually flushing caches in time.” Channels and Mutexes cannot repair concurrent accesses that bypass their protocol.
-            <code>go test -race</code> is dynamic evidence: it finds races reached by that run, while uncovered paths still require design review.
-          </p>
-
-          <h2 id="evidence">6. Make Backpressure, Cancellation, and Contention Observable</h2>
+          <h2 id="evidence">6. Measure Backpressure and Contention Deterministically</h2>
           <p>
             <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/concurrency_lab_test.go">concurrency_lab_test.go</a>
-            uses <code>testing/synctest</code> to create an isolated bubble. After a one-slot channel receives its first value, <code>synctest.Wait</code> confirms that every other G is durably blocked, so the test can assert that the second send has not completed. After one receive and another Wait, the send must have resumed—without Sleep or a fragile “10 ms should be enough” guess.
+            uses <code>testing/synctest</code> to test backpressure with zero sleeps: after filling a 1-slot buffer, <code>synctest.Wait</code> waits until all other goroutines in the bubble are durably blocked so the test asserts the second send is paused; one receive plus another <code>Wait</code> confirms resumption.
           </p>
 
           <pre><code class="language-go">synctest.Test(t, func(t *testing.T) {
@@ -358,7 +318,7 @@ goparkunlock(&amp;root.lock, reason, traceBlockSync, 4+skipframes)</code></pre>
     secondSendCompleted := false
     go func() {
         results &lt;- 1
-        results &lt;- 2 // durably blocked while the buffer is full
+        results &lt;- 2 // durably blocked while buffer is full
         secondSendCompleted = true
     }()
 
@@ -369,7 +329,6 @@ goparkunlock(&amp;root.lock, reason, traceBlockSync, 4+skipframes)</code></pre>
     if !secondSendCompleted { t.Fatal("sender did not resume") }
 })</code></pre>
 
-          <h3>Experiment commands and what each result proves</h3>
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
 go test ./...
 go test -race ./...
@@ -381,31 +340,31 @@ go tool pprof -top mutex.out
 go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Evidence</th><th>Answers</th><th>Cannot answer alone</th></tr></thead>
+            <thead><tr><th>Tool</th><th>Best for</th><th>Pair with</th></tr></thead>
             <tbody>
-              <tr><td><code>synctest</code></td><td>Who is durably blocked in a controlled event order</td><td>Contention cost on a real machine</td></tr>
-              <tr><td>Block profile</td><td>Where channel/select blocking accumulated</td><td>Who held a critical section</td></tr>
-              <tr><td>Mutex profile</td><td>Which unlock paths caused lock wait</td><td>Uncontended fast-path cost</td></tr>
-              <tr><td>Execution trace</td><td>Temporal relation among park, unblock, runnable, and running</td><td>Long-term low-overhead trends</td></tr>
-              <tr><td>Race detector</td><td>Unsynchronized accesses reached by this execution</td><td>That an uncovered path is race-free</td></tr>
-              <tr><td>Benchmark</td><td>Cost of one fixed workload in this environment</td><td>Whether channels or Mutexes are “universally better”</td></tr>
+              <tr><td><code>synctest</code></td><td>Deterministic proof of blocking and wake order</td><td>Real-hardware contention benchmarks</td></tr>
+              <tr><td>Block profile</td><td>Where channel and select waits accumulate</td><td>Mutex profile for lock holders</td></tr>
+              <tr><td>Mutex profile</td><td>Which <code>Unlock</code> paths delayed waiters most</td><td>Benchmarks for uncontended overhead</td></tr>
+              <tr><td>Execution trace</td><td>Exact park, unblock, runnable, and run timelines</td><td>Metrics for long-term monitoring</td></tr>
+              <tr><td><code>-race</code></td><td>Unsynchronized accesses hit during the test run</td><td>Protocol review for untested branches</td></tr>
+              <tr><td>Benchmark</td><td>Cost of one fixed workload on this machine</td><td>Production contention profiles</td></tr>
             </tbody>
           </table></div>
 
-          <h2>7. Engineering Rules for <code>fetchd</code></h2>
+          <h2>7. Seven Rules Back in <code>fetchd</code></h2>
           <ol>
-            <li><strong>Use channels to hand work to the next step.</strong> A <code>fetchResult</code> moves one way from worker to aggregator; the worker stops mutating it after send, and send completion means only that the value reached the receiver or buffer. Aggregation, encoding, and response completion still need their own completion signals.</li>
-            <li><strong>Use Mutex for one short-lived shared state.</strong> Keep a counter, map, or cache invariant in one critical section instead of inventing an actor protocol for an increment.</li>
-            <li><strong>Treat capacity as a budget.</strong> Specify permitted items, bytes, and age; a buffer is not an infinite warehouse that repairs a slow consumer.</li>
-            <li><strong>Every potentially blocking send needs an exit story.</strong> The receiver outlives it, the select observes <code>ctx.Done()</code>, or bounded capacity covers every result.</li>
-            <li><strong>The side that knows all senders have exited closes.</strong> Receivers consume closure; they do not guess when the last sender is done.</li>
-            <li><strong>Do not hold a lock across network I/O, channel send, or unknown callback.</strong> Those turn a short critical section into cross-component waiting and magnify lock-order risk.</li>
-            <li><strong>Find waiting with profiles before reading the matching source.</strong> Optimize hold time, unnecessary wakeups, or backpressure—not the primitive by slogan.</li>
+            <li><strong>Pass results over channels.</strong> Once a worker sends <code>fetchResult</code>, it stops mutating it; if downstream persistence needs confirmation, signal back explicitly.</li>
+            <li><strong>Guard shared state with a Mutex.</strong> Keep counters, maps, and caches inside a short critical section.</li>
+            <li><strong>Budget channel capacity explicitly.</strong> Decide how many items and bytes may queue before producers slow down.</li>
+            <li><strong>Give every blocking send an exit path.</strong> Either the receiver outlives the sender, <code>select</code> watches <code>ctx.Done()</code>, or the buffer covers every bounded item.</li>
+            <li><strong>Close from the side that knows all senders finished.</strong> With multiple senders, wait on a <code>WaitGroup</code> first, then close once.</li>
+            <li><strong>Keep critical sections free of network I/O, channel waits, and unknown callbacks.</strong> Do slow work outside the lock.</li>
+            <li><strong>Profile waits before swapping primitives.</strong> Shorten lock hold times, eliminate wake storms, and tune backpressure first.</li>
           </ol>
 
           <p>
-            The transferable result is: <strong>a channel combines value copying, queueing, and wake-up into a communication protocol; a Mutex puts access to one state inside a critical section. Both rely on runtime park/ready. Choose by whether data moves to another goroutine, who may still mutate it, and happens-before—not a performance slogan.</strong>
-            The next chapter follows <code>fetchResult</code>'s error field to show how a two-word interface produces typed nil, then compares generic dictionaries with reflection cost.
+            Take away one practical rule: <strong>channels bundle value transfer, queueing, and wake-ups into a handoff protocol; Mutexes keep in-place state mutations inside a critical section.</strong>
+            <a href="../abstraction-boundaries/">Chapter V</a> follows <code>fetchResult</code>'s error field into interfaces, typed nil, generic dictionaries, and reflection boundaries.
           </p>
 
           <h2 id="sources">Sources and Documentation</h2>
@@ -423,7 +382,7 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
             <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/concurrency_lab_test.go">fetchd concurrency lab</a></li>
           </ul>
 
-          <nav class="article-pager" aria-label="Article pagination"><a href="../goroutine-scheduler/">← Chapter III: Goroutine scheduling</a><a href="../abstraction-boundaries/">Chapter V: abstraction boundaries →</a></nav>
+          <nav class="article-pager" aria-label="Article pagination"><a href="../goroutine-scheduler/">← Chapter III: Goroutine Scheduling</a><a href="../abstraction-boundaries/">Chapter V: Abstraction Boundaries →</a></nav>
         </section>
       </article></main>
     </div>
@@ -442,7 +401,7 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
         const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 }); headings.forEach((heading) => observer.observe(heading));
       })();
     </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>

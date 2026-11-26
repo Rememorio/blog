@@ -6,11 +6,11 @@
     <title>Go 源码阅读（二）：赋值复制了什么，slice 又共享了什么</title>
     <meta
       name="description"
-      content="Go 从请求到生产现场系列第二篇：从 fetchd 的 URL slice、result channel 与 JSON 聚合出发，沿 Go 开发分支固定快照解释值复制、别名、append 扩容、channel 元素复制、map、interface 与 range 变量。"
+      content="Go 从请求到生产现场系列第二篇：从 fetchd 的 URL 切片、结果 channel 与 JSON 聚合出发，沿固定源码快照讲清值复制、底层共享、append 扩容、channel 复制、map、interface 与 range 变量。"
     />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Go 源码阅读（二）：赋值复制了什么，slice 又共享了什么" />
-    <meta property="og:description" content="Go 总在复制值；真正需要追问的是，被复制的值里是否还装着指向共享数据的引用。" />
+    <meta property="og:description" content="Go 每次赋值和传参都在复制值；真正需要核对的是，复制出来的值里是否还装着指向共享数据的指针。" />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/value-semantics-overview.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/zh/value-semantics/" />
@@ -18,15 +18,22 @@
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/value-semantics/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/go-runtime/" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <style>
-      .article-body strong { color: var(--navy); font-weight: 900; }
-      .note.route-note { border-color: rgba(31, 119, 123, 0.32); background: rgba(31, 119, 123, 0.1); }
-      .note.route-note strong { color: var(--rose); }
-      .shape-example { margin: 28px 0; }
-      .shape-example pre { margin-bottom: 8px; }
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .reading-contract strong { color: var(--rose); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
       .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
-      .shape-example figcaption, .source-caption { color: var(--muted); font-size: 14px; line-height: 1.55; }
-      .source-caption { display: block; margin: -10px 0 24px; }
+      .source-caption { display: block; margin: -10px 0 24px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
       .article-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 24px; border-top: 1px solid var(--line); }
       .article-pager a { color: var(--teal); font-weight: 800; text-decoration: none; }
       @media (max-width: 760px) {
@@ -35,8 +42,6 @@
         .article-pager { flex-direction: column; }
       }
     </style>
-    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -63,27 +68,26 @@
             <p class="eyebrow">Go 从请求到生产现场 · 第二篇</p>
             <h1 class="long-title">赋值复制了什么，<code>slice</code> 又共享了什么</h1>
             <p class="lead">
-              “Go 只有值传递”没错，却常常什么也没解释：两个 slice 为什么能改到同一批元素，<code>append</code> 后为什么又突然互不影响，
-              channel 发送结构体后到底隔离了什么？答案不是再造一套“引用类型”术语，而是逐层辨认<strong>被复制的值长什么样，它内部是否仍携带引用</strong>。
+              “Go 只有值传递”这句话没错，却回答不了线上最常见的疑惑：两个 <code>slice</code> 为什么会改到同一批元素，
+              <code>append</code> 之后为什么突然互不影响，把结构体发进 channel 又到底隔离了哪些字段？
+              把问题拆成两步就清楚了：<strong>看清直接复制了哪几个字段，再顺着里面的指针找有没有共享的底层数据。</strong>
             </p>
-            <div class="meta-line"><span>源码：Go 开发分支固定快照</span><span>路径：language spec → runtime.slice → runtime.chan</span><span>实验：fetchd/value_semantics_test.go</span></div>
+            <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：语言规范 → runtime.slice → runtime.chan</span><span>实验：fetchd/value_semantics_test.go</span></div>
             <figure class="hero-image"><img src="../assets/value-semantics-overview.png" alt="标量值复制后各自独立；两个切片描述符仍指向同一个底层数组；map 和 channel 共享状态，interface 是否共享取决于动态值" /></figure>
           </section>
 
           <section class="article-body">
-            <div class="note route-note">
-              <p><strong>阅读目标：</strong>不需要先知道 slice 的内部结构。读完后，看到赋值、传参、返回值或 channel 发送，你应该会先问两句：这一步复制了什么？复制品里面还有没有指向同一份底层数据的东西？</p>
+            <div class="reading-contract">
+              <p><strong>这篇帮你搞清什么：</strong>看到赋值、传参、返回或 channel 发送，养成一个两步检查习惯——先看变量本身复制了什么，再看复制品里面有没有指向同一块底层存储的指针。</p>
             </div>
 
-            <p>
-              本文先用可运行代码建立直觉，再用三层证据确认它：语言语义以 <a href="https://go.dev/ref/spec#Representation_of_values">Go 语言规范的 Representation of values</a>、
-              <a href="https://go.dev/ref/spec#Slice_types">Slice types</a> 和 <a href="https://go.dev/ref/spec#For_statements">for 语句</a>为准；
-              实现固定到 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 开发分支固定快照</a>（核实于 2026-09-20）；range 尾部空白变量的求值修复另据 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/types2/range.go#L25-L57">2026-10-22 开发快照</a>。可观察行为由仓库中的
-              <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/value_semantics_test.go">值语义测试</a>覆盖。
-              runtime 布局是解释当前实现的证据，不是让业务用 <code>unsafe</code> 依赖内部字段的承诺。
-            </p>
+            <div class="evidence-note">
+              <p>
+                <strong>源码基线：</strong>语义以 <a href="https://go.dev/ref/spec#Representation_of_values">值的表示</a>、<a href="https://go.dev/ref/spec#Slice_types">Slice 类型</a> 与 <a href="https://go.dev/ref/spec#For_statements">for 语句</a> 规范为准；实现核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 快照 <code>f043823a</code></a>（2026-09-19）及 range 尾部空白变量修复 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/types2/range.go#L25-L57"><code>553df30b</code></a>（2026-10-22）；测试见 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/value_semantics_test.go">value_semantics_test.go</a>。
+              </p>
+            </div>
 
-            <h2>一、先看一个“复制了却还会互相影响”的例子</h2>
+            <h2>一、先看一个“复制了却还会互相改到”的例子</h2>
             <pre><code class="language-go">a := []int{10, 20}
 b := a
 b[0] = 99
@@ -91,44 +95,36 @@ b[0] = 99
 fmt.Println(a) // [99 20]
 fmt.Println(b) // [99 20]</code></pre>
             <p>
-              <code>b := a</code> 确实发生了复制，但复制的是一张很小的“说明卡”：数据从哪里开始、当前有多长、最多能用多大。
-              两张说明卡起初都指向同一排元素，所以通过任意一张卡改第一个元素，另一边也能看到。<strong>复制说明卡，不等于复制说明卡指向的整间仓库。</strong>
+              <code>b := a</code> 确实做了完整复制，它复制的是切片的一张小说明卡：数据从哪儿开始、现在有几个元素、最多能放几个。
+              两张说明卡一开始写着同一个仓库地址，所以顺着 <code>b[0]</code> 改货架上的第一个元素，<code>a[0]</code> 看到的就是改完后的值。
             </p>
             <p>
-              这就是“Go 只有值传递”真正有用的读法：赋值、函数传参、返回值和 channel 发送都在传递<strong>值</strong>，但“值”不一定包含整棵对象图。
-              规范明确区分了两类表示：布尔、数值、数组、结构体这样的值包含其数据的完整副本；指针、函数、slice、map、channel 的非 nil 值含有对底层数据的引用。
-              interface 则取决于它装入的动态值。
+              Go 的赋值、函数传参、返回值和 channel 发送全部按值传递。
+              语言规范把值的内部构成说得很清楚：布尔、数值、数组、结构体直接装着自己的数据；非 nil 的指针、函数、slice、map、channel 里面装着通往底层数据的引用；interface 则取决于它此刻装入的具体值。
             </p>
 
             <div class="table-wrap">
               <table>
-                <thead><tr><th>表达式的静态形状</th><th>赋值直接复制</th><th>复制后可能共享</th><th>第一检查点</th></tr></thead>
+                <thead><tr><th>类型</th><th>赋值直接复制</th><th>复制后可能共享</th><th>排查第一步</th></tr></thead>
                 <tbody>
-                  <tr><td><code>int</code>、<code>bool</code></td><td>数值本身</td><td>无</td><td>无需追别名</td></tr>
-                  <tr><td>数组、结构体</td><td>整个数组/结构体值</td><td>字段内部携带的引用</td><td>递归查看字段</td></tr>
-                  <tr><td><code>string</code></td><td>字符串值</td><td>不可修改的字节序列</td><td>切片与转换是否分配</td></tr>
-                  <tr><td><code>slice</code></td><td>指针、长度、容量</td><td>backing array</td><td>范围与容量</td></tr>
-                  <tr><td><code>map</code>、<code>channel</code></td><td>指向 runtime 状态的值</td><td>同一张表/同一个 channel</td><td>谁能修改、怎样同步</td></tr>
-                  <tr><td><code>interface</code></td><td>动态类型与动态数据</td><td>取决于动态值</td><td>类型和值都要看</td></tr>
+                  <tr><td><code>int</code>、<code>bool</code></td><td>数值本身</td><td>无</td><td>两边完全独立</td></tr>
+                  <tr><td>数组、结构体</td><td>整个数组或结构体字节</td><td>字段内部自带的引用</td><td>逐字段往里看</td></tr>
+                  <tr><td><code>string</code></td><td>指针与长度</td><td>不可修改的底层字节</td><td>关注切片截留与字节转换</td></tr>
+                  <tr><td><code>slice</code></td><td>数组指针、长度、容量</td><td>底层数组</td><td>核对范围、容量和修改权限</td></tr>
+                  <tr><td><code>map</code>、<code>channel</code></td><td>指向 runtime 结构的指针</td><td>同一张哈希表或同一个 channel</td><td>确认由谁写、用什么同步</td></tr>
+                  <tr><td><code>interface</code></td><td>动态类型与动态数据</td><td>取决于装进去的具体值</td><td>类型和数据两部分一起看</td></tr>
                 </tbody>
               </table>
             </div>
 
             <p>
-              表格只是把刚才的两问压缩起来。“结构体被完整复制”也不是深拷贝承诺。若 <code>struct</code> 含 <code>[]byte</code> 字段，结构体值和 slice 头都被复制，
-              两个 slice 头仍可能指向同一个数组。分析应逐层展开，而不是按最外层类型贴“值/引用”标签。
+              记住一个排查习惯：看到结构体传值，要顺手检查里面的字段。如果一个结构体里夹着 <code>[]byte</code>，
+              复制结构体就会把切片说明卡也抄一份，两份说明卡依然指着同一段字节。沿着字段一层层往下展开，比给外层类型贴标签准确得多。
             </p>
-            <div class="note route-note">
-              <p>
-                <strong>先只记一个判断法：</strong>变量本身会被复制；但变量里如果保存着“去哪里找数据”的信息，复制品仍可能找到同一份数据。
-                接下来让这个判断法依次经过 <code>fetchd</code> 的 slice、<code>append</code> 和结果 channel，再回头看 runtime 名字。
-              </p>
-            </div>
 
-            <h2>二、回到 <code>fetchd</code>：一次请求里发生了哪些复制</h2>
+            <h2>二、回到 <code>fetchd</code>：一次请求里发生了四次值交接</h2>
             <p>
-              第一篇的 handler 只有几十行，却同时出现四次典型交接：query 返回 URL slice；range 把每个字符串值交给 goroutine；
-              worker 把 <code>fetchResult</code> 发进 channel；聚合器再 append 到结果 slice。
+              第一篇里 <code>fetchd</code> 的 handler 只有十几行，却连续出现四种典型交接：取出 URL 切片、把字符串交给 worker、把 <code>fetchResult</code> 发进 channel、再把结果 <code>append</code> 到汇总切片。
             </p>
 
             <pre><code class="language-go">targets := r.URL.Query()["url"]
@@ -144,14 +140,14 @@ for range targets {
 }</code></pre>
 
             <p>
-              这里不是“一条引用一路传到底”。<code>targets</code> 是一个 slice 值；每轮 <code>target</code> 是一个 string 值；
-              goroutine 调用参数再得到 string 值；channel 复制一个 <code>fetchResult</code> 值；<code>append</code> 把收到的元素写入 batch 的 backing array。
-              每一步都复制值，但隔离程度由值的内部表示决定。
+              每一步都在复制值：<code>targets</code> 拿到切片说明卡；每轮循环的 <code>target</code> 和传给 <code>h.fetch</code> 的参数各自拿到字符串头；
+              channel 把一份完整的 <code>fetchResult</code> 抄进环形缓冲；<code>append</code> 再把收到的值写进 <code>batch</code> 的底层数组。
+              因为 <code>fetchResult</code> 的字段只有字符串和整数，发送后两边互不干扰；换上可变切片字段，情况马上就变。
             </p>
 
-            <h2 id="slice">三、slice：复制三元组，共享 backing array</h2>
+            <h2 id="slice">三、<code>slice</code>：复制三字段，共享底层数组</h2>
             <p>
-              规范把 slice 描述为底层数组一个连续区段的 descriptor，具有长度和容量。当前 runtime 的内部结构把这件事直接写成三字段：
+              规范把 slice 定义为底层数组连续区段的描述符。当前 runtime 里，这张说明卡只有三个字段：
             </p>
 
             <pre><code class="language-go">// src/runtime/slice.go
@@ -160,35 +156,36 @@ type slice struct {
     len   int
     cap   int
 }</code></pre>
-            <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/slice.go#L16-L20">runtime.slice</a>。这是 runtime 内部布局，不是公共 API。</span>
+            <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/slice.go#L16-L20">runtime.slice</a>（内部实现结构）。</span>
 
             <p>
-              执行 <code>b := a</code> 时，<code>b</code> 得到自己的三元组；修改 <code>b</code> 的长度不会改变 <code>a.len</code>。
-              但两个 <code>array</code> 字段起初相同，所以索引写会穿过各自的头，落到同一块数组。
+              写下 <code>copyOfHeader := original</code> 后，两边各有各的 <code>len</code> 和 <code>cap</code>，起初却共用同一个 <code>array</code> 地址。
+              通过任意一边按索引写元素，都会落到同一块数组；哪怕在空余容量内 <code>append</code>，新写进去的元素也落在原数组后面的空位里。
             </p>
 
             <pre><code class="language-go">original := make([]string, 2, 4)
 copyOfHeader := original
 
-copyOfHeader[0] = "changed"          // original[0] 也变了
+copyOfHeader[0] = "changed"          // original[0] 同步变成 "changed"
 copyOfHeader = append(copyOfHeader, "gamma")
 
-len(original) == 2                   // 每个头有自己的 len
-original[:3][2] == "gamma"           // 但 append 仍写入共享数组</code></pre>
+len(original) == 2                   // 两张说明卡各自维护 len
+original[:3][2] == "gamma"           // append 写进了共享底层数组的第 3 格</code></pre>
 
             <figure class="figure"><img src="../assets/slice-append-ownership.png" alt="slice 追加的两条路径：容量足够时切片头继续指向原数组；容量不足时 growslice 复制旧元素到新数组，两种情况都要接住返回的新切片头" /></figure>
 
-            <h3><code>append</code> 为什么必须接住返回值</h3>
+            <h3>为什么 <code>append</code> 必须把返回值接回来</h3>
             <p>
-              <code>append</code> 返回一个新的 slice 值。若旧容量足够，新值仍指向旧数组；若 <code>newLen &gt; oldCap</code>，编译器生成的路径会进入
-              <code>runtime.growslice</code>。因此调用方必须写 <code>s = append(s, x)</code>：即使底层没换，长度也只存在返回的新头里；若扩容，更必须接住新指针。
+              <code>append</code> 总会返回一个新的切片头。容量够用时，新头里的 <code>len</code> 变大了，原变量里的 <code>len</code> 还停在旧值；
+              容量不够（<code>newLen &gt; oldCap</code>）时，代码进入 <code>runtime.growslice</code> 另开一块更大的数组并搬移旧数据，新指针只存在于返回值里。
+              所以调用方每次都要写 <code>s = append(s, x)</code>，把新的指针、长度和容量一起接住。
             </p>
 
-            <h3>沿 <code>growslice</code> 看一次扩容</h3>
+            <h3>顺着 <code>growslice</code> 看一次扩容</h3>
             <pre><code class="language-go">func growslice(oldPtr unsafe.Pointer, newLen, oldCap, num int, et *_type) slice {
     oldLen := newLen - num
     newcap := nextslicecap(newLen, oldCap)
-    // 按元素尺寸计算 capmem，并检查溢出
+    // 按元素大小计算 capmem 并做溢出检查
     p := mallocgc(capmem, et, true)
     memmove(p, oldPtr, lenmem)
     return slice{p, newLen, newcap}
@@ -196,24 +193,23 @@ original[:3][2] == "gamma"           // 但 append 仍写入共享数组</code><
             <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/slice.go#L178-L286">growslice</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/slice.go#L325-L357">nextslicecap</a>。</span>
 
             <p>
-              真源码还会区分元素是否包含指针、执行 race/msan/asan 检查、做写屏障和分配器尺寸取整。<code>nextslicecap</code> 对较小 slice 倾向翻倍，
-              对较大 slice 平滑过渡到约 1.25 倍；但最终容量还受元素大小和 size class 影响。<strong>增长公式只是当前实现细节，Go 语言不保证这个倍数。</strong>
+              真实源码还会区分元素是否含指针、执行写屏障，并按分配器的尺寸分档向上对齐。
+              <code>nextslicecap</code> 对小切片倾向翻倍，切片变大后平滑降到约 1.25 倍，最终容量还要配合分配器分档取整；业务代码只需把它当成动态增长，别把具体倍数写进假设。
             </p>
 
-            <h3>别名 bug 通常来自共享修改规则没说清</h3>
+            <h3>切片传参把修改边界说清</h3>
             <p>
-              函数接收 <code>[]T</code> 时得到的是头的副本。它可以改共享范围内的元素；它对局部 slice 重新切片或 append，并不会自动更新调用方的头。
-              若 API 需要一份不受调用方后续修改影响的数据，应明确 clone：<code>copied := append([]T(nil), input...)</code> 或 <code>slices.Clone(input)</code>；若只在调用期间读取，应约定谁能改、被调用方能否在返回后继续保存它。
+              函数收下 <code>[]T</code> 参数时，拿到的是说明卡副本：它改得了共享范围内的元素，但自己在函数内 <code>append</code> 或重新切片，调用方手里的旧头看不到长度变化。
+              需要彻底断开与调用方的共享关系时，用 <code>slices.Clone(input)</code> 或 <code>append([]T(nil), input...)</code> 显式拷贝一份；只在调用期间只读使用，就在接口说明里写明“不保留引用”。
             </p>
 
-            <h2>四、继续追踪三种常见的共享情况</h2>
-            <h3 id="channel">4.1 channel 发送复制元素，不承诺深拷贝</h3>
+            <h2>四、再看三种常见的数据共享场景</h2>
+            <h3 id="channel">4.1 channel 发送只复制元素值，不会自动深拷贝</h3>
             <p>
-              <code>results &lt;- result</code> 发送的是一个 <code>fetchResult</code> 值。对有空位的 buffered channel，
-              <code>chansend</code> 找到环形缓冲的目标槽位后，用 <code>typedmemmove</code> 把元素复制进去：
+              在 <code>fetchd</code> 里，<code>results &lt;- result</code> 会把一份 <code>fetchResult</code> 复制到 channel 缓冲槽（或直接抄给等待中的接收者）。
+              假设以后往结构体里加了一个 <code>Body []byte</code>，发送后继续改原来的 <code>body</code>，接收方拿到的内容就会跟着变：
             </p>
-            <pre><code class="language-go">// 假设以后给结果加一个 []byte 字段
-type payloadResult struct{ Body []byte }
+            <pre><code class="language-go">type payloadResult struct{ Body []byte }
 payloads := make(chan payloadResult, 1)
 
 body := []byte("ok")
@@ -223,8 +219,8 @@ body[0] = 'N'
 got := &lt;-payloads
 fmt.Println(string(got.Body)) // "Nk"</code></pre>
             <p>
-              channel 已经复制了 <code>payloadResult</code>，其中的 slice 说明卡也被复制；但两张卡仍指向同一段字节。
-              所以发送之后继续改 <code>body</code>，接收方仍能看到。下面的源码只是在解释这次“复制元素值”怎样落到缓冲区。
+              原因和刚才的切片赋值完全一样：channel 的 <code>typedmemmove</code> 把结构体和里面的切片说明卡抄进了缓冲区，两张说明卡仍然指向同一段字节。
+              “发出去之后，发送方就不再碰这块字节”需要靠代码约定和评审来守住。
             </p>
 
             <pre><code class="language-go">if c.qcount &lt; c.dataqsiz {
@@ -235,27 +231,18 @@ fmt.Println(string(got.Body)) // "Nk"</code></pre>
     unlock(&amp;c.lock)
     return true
 }</code></pre>
-            <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L221-L241">runtime.chansend 的缓冲路径</a>。无缓冲直接交接会走 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L374-L395">sendDirect</a> 的屏障与 <code>memmove</code>。</span>
+            <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L221-L241">runtime.chansend 缓冲路径</a>；直接交接路径见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L374-L395">sendDirect</a>。</span>
 
             <figure class="figure"><img src="../assets/channel-value-copy.png" alt="无等待接收者且缓冲区有空位时，typedmemmove 把含 Body 字节切片的元素复制到缓冲槽，两份描述符仍指向同一个底层数组；直接交接另有路径" /></figure>
 
+            <h3>4.2 <code>map</code> 与 <code>interface</code>：赋值之后顺着动态内容往下查</h3>
             <p>
-              当前 <code>fetchResult</code> 的字段是 string、int、int64。发送后再给发送方的 <code>result.Status</code> 赋值，不会改掉缓冲里的副本。
-              但若以后加入 <code>Body []byte</code>，channel 只会复制结构体和 slice 头；发送后继续修改 <code>Body</code> 的元素，就可能与接收方并发访问同一数组。
-              如果团队约定“发送后发送方不再修改”，那是代码双方遵守的规则，不是 runtime 自动深拷贝。
+              <strong><code>map</code> 赋值指向同一张哈希表。</strong>执行 <code>second := first</code> 只复制指向底层表的指针，两边增删改键互相立即可见。
+              多 goroutine 读写同一张普通 map 时，需要加锁、收归单个协程独占，或在发布后保持只读。
             </p>
-
-            <h3>4.2 map 与 interface：复制值后还要看动态状态</h3>
-            <h4>map 赋值共享同一张表</h4>
             <p>
-              规范说 map 值是对实现特定数据结构的引用。<code>second := first</code> 复制 map 值，两者仍指向同一张映射；
-              用其中一个更新键，另一个会观察到。复制 map 变量既不快照，也不提供并发安全。跨 goroutine 共享普通 map 时仍需 mutex、只允许一个 goroutine 修改，或发布后保持不可变。
-            </p>
-
-            <h4>interface 的 nil 必须同时看类型与数据</h4>
-            <p>
-              当前快照的 runtime 把非空 interface 表示为 <code>tab + data</code>，空 interface 表示为 <code>_type + data</code>。
-              这解释了 typed nil：把 <code>(*fetchResult)(nil)</code> 装进 <code>any</code> 后，data 可以是 nil，但动态类型仍是 <code>*fetchResult</code>，所以 interface 整体不等于 nil。
+              <strong><code>interface</code> 判空要同时看类型和数据。</strong>在 runtime 里，带方法的接口 <code>iface</code> 存着 <code>tab + data</code>，空接口 <code>eface</code> 存着 <code>_type + data</code>。
+              把一个值为 nil 的 <code>*fetchResult</code> 指针装进 <code>any</code> 时，<code>data</code> 是空指针，动态类型栏却填着 <code>*fetchResult</code>，所以整个接口和 <code>nil</code> 比较会得到 <code>false</code>。
             </p>
 
             <pre><code class="language-go">type iface struct {
@@ -266,59 +253,57 @@ fmt.Println(string(got.Body)) // "Nk"</code></pre>
 type eface struct {
     _type *_type
     data  unsafe.Pointer
-}</code></pre>
-            <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L184-L195">runtime.iface 与 runtime.eface</a>。业务判断应使用语言级类型断言，而不是读取此布局。</span>
+}
 
-            <pre><code class="language-go">var pointer *fetchResult
+var pointer *fetchResult
 var value any = pointer
+value == nil                      // false：动态类型栏非空
+typed, ok := value.(*fetchResult) // ok == true 且 typed == nil</code></pre>
+            <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L184-L195">runtime.iface 与 runtime.eface</a>。业务判断统一使用类型断言。</span>
 
-value == nil                  // false：动态类型存在
-typed, ok := value.(*fetchResult)
-ok &amp;&amp; typed == nil            // true</code></pre>
-
-            <h3>4.3 Go 1.22+ 的 range 变量：旧陷阱已变，别名问题没消失</h3>
+            <h3>4.3 Go 1.22+ 的 <code>range</code> 变量：每轮新建变量，共享数据照旧</h3>
             <p>
-              <code>fetchd</code> 在 <code>for _, target := range targets</code> 中启动 goroutine。自 Go 1.22 起，range clause 用 <code>:=</code>
-              声明的迭代变量每轮各有一个新变量；模块声明 <code>go 1.26.0</code>，所以闭包捕获时会得到不同的 <code>target</code>，无需再写历史上的 <code>target := target</code> 补丁。
-              这里实际使用的是 <code>go h.fetch(ctx, target, results)</code>：参数在 go 语句执行时就已求值并复制，并不依靠闭包捕获循环变量。
+              <code>fetchd</code> 在 <code>for _, target := range targets</code> 里启动 worker。从 Go 1.22 起，用 <code>:=</code> 声明的循环变量每一轮都会生成独立变量；
+              <code>fetchd</code> 的 <code>go.mod</code> 声明了 <code>go 1.26.0</code>，哪怕写闭包捕获 <code>target</code>，每轮也会拿到各自的值。
+              另外，<code>go h.fetch(ctx, target, results)</code> 会在执行 <code>go</code> 语句当场求值并复制参数，直接把当轮的字符串交出去。
             </p>
-
-            <p>这些规则取决于模块或文件的语言版本，不能只看所安装的 Go。<a href="../version-evolution/#loops">第九篇的双版本实验</a>把 <code>:=</code>、<code>=</code> 和内部共享引用放在一起验证。</p>
+            <p>
+              模块实际采用哪套循环规则由 <code>go.mod</code> 或文件版本决定，详情见<a href="../version-evolution/#loops">第九篇的双版本对照实验</a>。
+            </p>
 
             <figure class="figure"><img src="../assets/range-variable-iterations.png" alt="语言版本至少为 Go 1.22 时，range 用 := 声明的变量在每轮独立，三个闭包分别保留 1、2、3；用 = 仍复用已有变量，引用数据仍可能共享" /></figure>
 
             <p>
-              还要注意两件事。第一，若迭代变量在循环外预先声明，再用 <code>=</code> 赋值，仍然复用已有变量。第二，每轮变量新建不等于深拷贝动态数据：
-              range 一个 <code>[][]byte</code> 时，每轮 slice 变量各自独立，仍可能指向重叠数组。语言修复的是变量捕获语义，不会自动决定谁可以修改底层数组。
+              两处细节仍要留意：如果循环变量在外部提前声明、循环头用 <code>=</code> 赋值，各轮照样共用同一个变量；
+              遍历 <code>[][]byte</code> 时，每轮新建的是独立的切片说明卡，指向重叠底层数组的数据依然共享。
             </p>
 
-            <h4>省略元素变量时，range 可能只需要长度</h4>
-            <p>
-              在追踪“每轮复制哪个值”之前，还要确定循环是否读取元素。<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/doc/go_spec.html#L6792-L6801">规范的两条规则</a>要一起看：尾部迭代变量为 <code>_</code> 时等价于省略它；至多一个迭代变量且 <code>x</code> 或 <code>len(x)</code> 为常量时，循环开始前跳过 range 表达式的求值。
-              因而下面只需要固定的数组长度，索引依次为 0、1、2，元素没有被复制出来：
-            </p>
-            <pre><code class="language-go">var p *[3]int
+            <details>
+              <summary>展开看边界案例：省略元素变量时，<code>range *p</code> 为什么可能不解引用 nil 指针</summary>
+              <p>
+                <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/doc/go_spec.html#L6792-L6801">Go 语言规范</a>规定：range 尾部写 <code>_</code> 等价于省略元素变量；如果迭代变量最多一个，且 <code>len(x)</code> 是编译期常量，循环开始前会跳过对表达式 <code>x</code> 的求值。因此下面只需数组常量长度 3，不会触发元素复制：
+              </p>
+              <pre><code class="language-go">var p *[3]int
 for i, _ := range *p {
     fmt.Println(i)
 }</code></pre>
-            <p>
-              这个例子也暴露了工具链的实现边界：Go 1.27.3 执行时会因 nil 指针求值而 panic；2026-10-22 开发快照构建的工具链输出 0、1、2。
-              新的 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/types2/range.go#L25-L57">类型检查路径</a>把尾部 <code>_</code> 计为省略，官方 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/test/fixedbugs/issue81697.go#L7-L21">回归测试</a>还覆盖了加括号和使用 <code>=</code> 的写法。
-              这是已有求值规则的实现修复；若第二个变量实际接收元素，或者表达式含有必须求值的函数调用，就要继续追踪读取与副作用。
-            </p>
+              <p>
+                Go 1.27.3 对这段代码会因求值 <code>*p</code> 而 panic；2026-10-22 开发快照（<code>553df30b</code>）修复了类型检查，把尾部 <code>_</code> 当作省略处理，顺利输出 0、1、2。对应修改见 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/types2/range.go#L25-L57">types2/range.go</a> 与回归测试 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/test/fixedbugs/issue81697.go#L7-L21">issue81697.go</a>。
+              </p>
+            </details>
 
-            <h2 id="experiments">五、把“复制”变成可运行实验</h2>
-            <p>仓库测试把容易混在一起的现象拆成六个独立断言：</p>
+            <h2 id="experiments">五、用六个可运行测试把现象拆开</h2>
+            <p>仓库里的 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/value_semantics_test.go">value_semantics_test.go</a> 把六种容易混在一起的行为写成独立测试：</p>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>测试</th><th>固定条件</th><th>证明</th><th>不证明</th></tr></thead>
+                <thead><tr><th>测试名</th><th>控制条件</th><th>验证结果</th></tr></thead>
                 <tbody>
-                  <tr><td><code>TestSliceHeaderCopySharesBackingArray</code></td><td>预留 cap</td><td>头独立、数组共享</td><td>所有 append 都共享</td></tr>
-                  <tr><td><code>TestAppendMaySplitBackingArray</code></td><td>cap 已满</td><td>扩容后数组可分裂</td><td>固定增长倍数</td></tr>
-                  <tr><td><code>TestChannelSendCopiesElementValue</code></td><td>buffered channel</td><td>结构体复制、slice 字段浅共享</td><td>发送后发送方自动停止修改</td></tr>
-                  <tr><td><code>TestMapAssignmentSharesState</code></td><td>同一 map 值</td><td>更新共享</td><td>并发更新安全</td></tr>
-                  <tr><td><code>TestInterfaceHoldingTypedNilIsNotNil</code></td><td>typed nil pointer</td><td>类型存在时 interface 非 nil</td><td>任意反射布局稳定</td></tr>
-                  <tr><td><code>TestRangeVariablesArePerIteration</code></td><td>Go 1.26、<code>:=</code></td><td>每轮变量地址不同</td><td>值内部没有别名</td></tr>
+                  <tr><td><code>TestSliceHeaderCopySharesBackingArray</code></td><td>预留空余容量</td><td>切片头独立，底层数组共享</td></tr>
+                  <tr><td><code>TestAppendMaySplitBackingArray</code></td><td>容量已满</td><td>扩容后分配新数组，旧头与新头分家</td></tr>
+                  <tr><td><code>TestChannelSendCopiesElementValue</code></td><td>带缓冲 channel</td><td>结构体值复制，内嵌切片浅共享</td></tr>
+                  <tr><td><code>TestMapAssignmentSharesState</code></td><td>同一 map 赋值</td><td>两侧读写同一张表</td></tr>
+                  <tr><td><code>TestInterfaceHoldingTypedNilIsNotNil</code></td><td>带类型的 nil 指针</td><td>装入接口后接口整体非 nil</td></tr>
+                  <tr><td><code>TestRangeVariablesArePerIteration</code></td><td>Go 1.26 模块 + <code>:=</code></td><td>每轮迭代变量地址各不相同</td></tr>
                 </tbody>
               </table>
             </div>
@@ -329,23 +314,22 @@ go test -race ./...
 go vet ./...</code></pre>
 
             <p>
-              race 通过不等于共享修改方式一定正确；这里的测试按顺序制造共享。若把 slice 元素的读写放到不同 goroutine 且没有 happens-before，
-              race detector 才会报告数据竞争。测试的价值是把“复制字节”和“共享状态”分开观察。
+              这组测试都在单协程里顺序触发别名现象，用来把“复制了哪几个字节”和“共享了哪块存储”分开看清；
+              如果把同一份底层数组的读写分散到两个并发 goroutine 又缺少同步，<code>go test -race</code> 就会马上报警。
             </p>
 
-            <h2>六、从值语义推导 API 设计规则</h2>
+            <h2>六、落到日常代码的五条习惯</h2>
             <ol>
-              <li><strong>参数要说明是否会被保留。</strong>只在调用期间读取就不要保存；需要在返回后继续使用就 clone，并把成本写进 API。</li>
-              <li><strong>返回 slice/map 要说明可变性。</strong>直接暴露内部集合会让调用方能够修改同一份数据；必要时返回副本或只读操作。</li>
-              <li><strong>channel 消息按递归字段审计。</strong>结构体传值不等于字段深拷贝；可变 slice、map、pointer 都需要协议。</li>
-              <li><strong>总是接住 append。</strong>不要依赖容量碰巧足够，也不要依赖某个 runtime 增长倍数。</li>
-              <li><strong>升级 Go 时按模块语义读 range。</strong>先看 <code>go.mod</code> 与 <code>:=</code>/<code>=</code>，再判断闭包捕获。</li>
+              <li><strong>写清参数会不会被留存。</strong>只读不存就别偷偷挂到结构体里；需要返回后继续持有就显式 <code>slices.Clone</code>。</li>
+              <li><strong>明确返回切片和 map 的可变性。</strong>把内部集合直接交出去会让调用方改坏内部状态，必要时返回副本。</li>
+              <li><strong>审查发进 channel 的每个嵌套字段。</strong>发结构体时顺手看里面有没有 <code>[]byte</code>、<code>map</code> 或指针，定好“发送后原侧停写”的纪律。</li>
+              <li><strong>永远接住 <code>append</code> 的返回值。</strong>始终写 <code>s = append(s, x)</code>，不赌剩余容量，也不写死扩容倍数。</li>
+              <li><strong>排查循环变量先看 <code>go.mod</code> 和赋值符号。</strong>确认模块语言版本以及循环里用的是 <code>:=</code> 还是 <code>=</code>。</li>
             </ol>
 
             <p>
-              这一篇最终只留下一个问题模板：<strong>此处复制的直接值是什么？它内部有哪些引用？这些引用指到哪里？谁能改，活多久，用什么同步？</strong>
-              <a href="../goroutine-scheduler/">第三篇现已发布</a>：把相同方法用到 goroutine；不把 goroutine 说成“轻量线程”，而是沿 <code>newproc → runq → schedule → execute</code>
-              看它何时 runnable、真正跑在哪里，以及生产里的 runnable latency 从何而来。
+              带着一套四连问离开这一篇：<strong>这里直接复制了什么值？里面还带着哪些指针？它们指向哪块存储？谁能改、活多久、靠什么同步？</strong>
+              <a href="../goroutine-scheduler/">第三篇</a>把这套追踪方法带到 <code>go h.fetch</code> 上，沿 <code>newproc → runq → schedule → execute</code> 看懂 goroutine 到底跑在哪里，以及线上排队延迟从哪儿冒出来。
             </p>
 
             <h2 id="sources">参考源码与文档</h2>
@@ -373,34 +357,19 @@ go vet ./...</code></pre>
 
     <script>
       (() => {
-        const article = document.querySelector(".article-body");
-        const toc = document.querySelector("#toc");
-        if (!article || !toc) return;
-        document.querySelectorAll("table").forEach((table) => {
-          const headers = Array.from(table.querySelectorAll("thead th")).map((th) => th.textContent.trim());
-          table.querySelectorAll("tbody tr").forEach((row) => Array.from(row.children).forEach((cell, index) => { if (headers[index]) cell.dataset.label = headers[index]; }));
-        });
-        const headings = Array.from(article.querySelectorAll("h2, h3, h4"));
-        if (!headings.length) return;
-        const counts = new Map();
-        const slugify = (value) => value.toLowerCase().trim().replace(/[^\p{Letter}\p{Number}]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
-        const list = document.createElement("ol"); list.className = "toc-list";
-        const links = []; const lastItems = new Map();
+        const article = document.querySelector(".article-body"); const toc = document.querySelector("#toc"); if (!article || !toc) return;
+        document.querySelectorAll("table").forEach((table) => { const headers = Array.from(table.querySelectorAll("thead th")).map((th) => th.textContent.trim()); table.querySelectorAll("tbody tr").forEach((row) => Array.from(row.children).forEach((cell, index) => { if (headers[index]) cell.dataset.label = headers[index]; })); });
+        const headings = Array.from(article.querySelectorAll("h2, h3, h4")); if (!headings.length) return;
+        const counts = new Map(); const slugify = (value) => value.toLowerCase().trim().replace(/[^\p{Letter}\p{Number}]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
+        const list = document.createElement("ol"); list.className = "toc-list"; const links = []; const lastItems = new Map();
         const childListFor = (item) => { let child = item.querySelector(":scope > ol"); if (!child) { child = document.createElement("ol"); child.className = "toc-sublist"; item.appendChild(child); } return child; };
         const parentListFor = (level) => { if (level === 2) return list; if (level === 3 && lastItems.get(2)) return childListFor(lastItems.get(2)); if (level === 4 && lastItems.get(3)) return childListFor(lastItems.get(3)); if (level === 4 && lastItems.get(2)) return childListFor(lastItems.get(2)); return list; };
-        headings.forEach((heading, index) => {
-          if (!heading.id) { const base = slugify(heading.textContent.trim()); const seen = counts.get(base) || 0; counts.set(base, seen + 1); heading.id = seen === 0 ? base : `${base}-${seen + 1}`; }
-          const level = Number(heading.tagName.slice(1)); const item = document.createElement("li"); const link = document.createElement("a");
-          link.href = `#${heading.id}`; link.textContent = heading.textContent.trim(); link.className = `toc-link toc-level-${level}`; if (index === 0) link.classList.add("active");
-          item.appendChild(link); parentListFor(level).appendChild(item); lastItems.set(level, item); if (level <= 2) lastItems.delete(3); if (level <= 3) lastItems.delete(4); links.push(link);
-        });
-        toc.appendChild(list);
-        const activate = (id) => links.forEach((link) => link.classList.toggle("active", link.getAttribute("href") === `#${id}`));
-        const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 });
-        headings.forEach((heading) => observer.observe(heading));
+        headings.forEach((heading, index) => { if (!heading.id) { const base = slugify(heading.textContent.trim()); const seen = counts.get(base) || 0; counts.set(base, seen + 1); heading.id = seen === 0 ? base : `${base}-${seen + 1}`; } const level = Number(heading.tagName.slice(1)); const item = document.createElement("li"); const link = document.createElement("a"); link.href = `#${heading.id}`; link.textContent = heading.textContent.trim(); link.className = `toc-link toc-level-${level}`; if (index === 0) link.classList.add("active"); item.appendChild(link); parentListFor(level).appendChild(item); lastItems.set(level, item); if (level <= 2) lastItems.delete(3); if (level <= 3) lastItems.delete(4); links.push(link); });
+        toc.appendChild(list); const activate = (id) => links.forEach((link) => link.classList.toggle("active", link.getAttribute("href") === `#${id}`));
+        const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 }); headings.forEach((heading) => observer.observe(heading));
       })();
     </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>

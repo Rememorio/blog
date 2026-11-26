@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Go 源码阅读（六）：context 取消之后，goroutine 结束了吗</title>
-    <meta name="description" content="Go 从请求到生产现场系列第六篇：沿 fetchd 阅读 Go 开发分支固定快照的 cancelCtx、propagateCancel、Cause、timerCtx、AfterFunc、WithoutCancel、HTTP request context 与 Server.Shutdown。" />
+    <meta name="description" content="Go 从请求到生产现场系列第六篇：沿 fetchd 阅读 cancelCtx、propagateCancel、Cause、timerCtx、AfterFunc、WithoutCancel、HTTP 请求取消与 Server.Shutdown。" />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Go 源码阅读（六）：context 取消之后，goroutine 结束了吗" />
-    <meta property="og:description" content="取消只关闭信号；cleanup、join 与 graceful shutdown 是另外三份必须显式完成的工作。" />
+    <meta property="og:description" content="cancel() 只拉响停止信号；资源清理、等待全部退出与优雅关闭服务是另外三件必须显式做完的事。" />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/cancellation-is-not-completion.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/zh/context-cancellation/" />
@@ -15,12 +15,22 @@
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/context-cancellation/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/go-runtime/" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <style>
-      .article-body strong { color: var(--navy); font-weight: 900; }
-      .note.route-note { border-color: rgba(31, 119, 123, 0.32); background: rgba(31, 119, 123, 0.1); }
-      .note.route-note strong { color: var(--rose); }
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .reading-contract strong { color: var(--rose); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
       .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
       .source-caption { display: block; margin: -10px 0 24px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
       .article-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 24px; border-top: 1px solid var(--line); }
       .article-pager a { color: var(--teal); font-weight: 800; text-decoration: none; }
       @media (max-width: 760px) {
@@ -29,8 +39,6 @@
         .article-pager { flex-direction: column; }
       }
     </style>
-    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -46,52 +54,49 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第六篇</p>
           <h1 class="long-title"><code>context</code> 取消之后，goroutine 结束了吗</h1>
           <p class="lead">
-            <code>cancel()</code> 像亮起一盏“请停止”的灯：它不会瞬间杀死 worker，也不会等 worker 收好工具再离开。
-            程序还要让 worker 看见信号、主动返回、清理资源，并由创建者确认全部结束。本篇会把这四步讲成一条完整的结束协议。
+            调 <code>cancel()</code> 就像在工地拉响下班铃：铃响了，工人手上的活还没放下，工具还没收好，也没走到门口签退。
+            让一个并发任务干净收尾，需要把发信号、主动返回、资源清理和等待全部退场这四步连成一条完整协议。
           </p>
-          <div class="meta-line"><span>源码：Go 开发分支固定快照</span><span>路径：cancelCtx → timerCtx / AfterFunc → Request.Context → Shutdown</span><span>实验：context_lab_test.go</span></div>
-          <figure class="hero-image"><img src="../assets/cancellation-is-not-completion.png" alt="Go context 取消不是完成：Done 关闭后 worker 才开始 cleanup，显式 Wait 或 join 确认所有 worker 结束，Cause 保留取消原因" /></figure>
+          <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：cancelCtx → timerCtx / AfterFunc → Request.Context → Shutdown</span><span>实验：context_lab_test.go</span></div>
+          <figure class="hero-image"><img src="../assets/cancellation-is-not-completion.png" alt="Go context 取消与完成分离：Done 关闭后 worker 开始 cleanup，显式 Wait 或 join 确认所有 worker 退出，Cause 保留取消原因" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note route-note"><p><strong>阅读目标：</strong>先记住一句话：<code>cancel()</code> 只是发出“请停止”的信号，不会瞬间杀死 goroutine，也不会替你等待它结束。读完前半篇，你应能把结束过程分成发信号、worker 观察并返回、清理资源、等待全部结束四步。</p></div>
+          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>把取消过程拆成发信号、worker 响应返回、清理资源和创建者等待四步；再沿着源码读清 <code>cancelCtx</code> 传播树、<code>timerCtx</code>、<code>AfterFunc</code>、<code>WithoutCancel</code> 和 <code>Server.Shutdown</code> 的真实边界。</p></div>
 
-          <p>
-            前半篇先讲调用者必须遵守的结束协议；传播细节再固定到 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 开发分支固定快照</a> 的
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go">context/context.go</a> 和
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go">net/http/server.go</a>；API 契约来自
-            <a href="https://pkg.go.dev/context">context 文档</a> 与 <a href="https://pkg.go.dev/net/http#Server.Shutdown">Server.Shutdown 文档</a>。
-            该提交是开发分支快照，不代表稳定版承诺。字段布局、fallback goroutine 与 Shutdown 的 polling 是当前实现；取消传播、Done/Cause/Err 与 Shutdown 公共语义才是调用者契约。
-          </p>
+          <div class="evidence-note">
+            <p>
+              <strong>源码基线：</strong>实现核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 快照 <code>f043823a</code></a> 的 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go">context/context.go</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go">net/http/server.go</a>；公开语义见 <a href="https://pkg.go.dev/context">context 文档</a> 与 <a href="https://pkg.go.dev/net/http#Server.Shutdown">Server.Shutdown 文档</a>。
+            </p>
+          </div>
 
-          <h2>一、按下取消键后，程序还要做三件事</h2>
+          <h2>一、拉响取消铃后，还有三步要自己做完</h2>
           <p>
-            想象 <code>fetchd</code> 同时抓取两个网站，1.5 秒 deadline 到了。context 会关闭 <code>Done()</code>，像广播室亮起“停止”灯；
-            但两个 worker 可能正在计算、等待网络，或者准备把结果发进 channel。它们必须在自己的阻塞点或 <code>select</code> 里看见这盏灯，然后主动返回。
+            想象 <code>fetchd</code> 正在同时抓两个网站，1.5 秒预算到期。context 立刻关闭 <code>Done()</code> 发出广播，
+            但两个 worker 此刻正忙着等网络、算字节或往 channel 发结果。它们必须在阻塞点或 <code>select</code> 里察觉关闭信号后主动返回，
+            在 <code>defer</code> 里关掉响应体和定时器，最后由启动它们的 handler 通过 <code>WaitGroup</code> 或结果通道确认全部退场。
           </p>
           <p>
-            worker 返回前还可能要关闭 response body、停止 timer 或释放临时资源。最后，创建这些 worker 的 handler 还要确认它们都已退出，才能安全结束。
-            所以完整顺序不是“cancel = done”，而是<strong>发信号 → 各自停止 → 各自清理 → 创建者等待</strong>。
+            完整收尾链条是<strong>发信号 → 各自退出 → 各自清理 → 创建者等齐</strong>。
           </p>
           <div class="table-wrap"><table>
-            <thead><tr><th>阶段</th><th>谁负责</th><th>完成信号</th><th>常见误读</th></tr></thead>
+            <thead><tr><th>步骤</th><th>由谁完成</th><th>完成的标志</th><th>常见遗漏</th></tr></thead>
             <tbody>
-              <tr><td>发布取消</td><td>parent、deadline 或显式 cancel</td><td><code>Done()</code> closed</td><td>以为 worker 已停止</td></tr>
-              <tr><td>观察并退出工作</td><td>每个 worker / blocking API</td><td>函数返回或 goroutine done</td><td>只在循环外检查一次 ctx</td></tr>
-              <tr><td>cleanup</td><td>打开资源的代码</td><td>Body/Conn/timer/临时资源关闭</td><td>把 cleanup 交给 cancel 自动完成</td></tr>
-              <tr><td>join</td><td>启动 goroutine 的代码</td><td><code>WaitGroup</code>、errgroup 或 done channel</td><td>把 <code>cancel()</code> 当成 Wait</td></tr>
+              <tr><td>发出取消信号</td><td>父节点、截止时间或 <code>cancel()</code></td><td><code>Done()</code> 关闭</td><td>误以为 worker 瞬间消失</td></tr>
+              <tr><td>察觉并中止工作</td><td>每个 worker 与阻塞调用</td><td>函数返回</td><td>只在循环外检查一次 <code>ctx</code></td></tr>
+              <tr><td>清理打开的资源</td><td>持有 Body/Conn/Timer 的代码</td><td>资源全部 <code>Close</code> / <code>Stop</code></td><td>指望 cancel 自动替你关连接</td></tr>
+              <tr><td>确认全部结束</td><td>启动 goroutine 的创建者</td><td><code>WaitGroup</code> / <code>errgroup</code> / done 通道返回</td><td>把调完 <code>cancel()</code> 当作等完</td></tr>
             </tbody>
           </table></div>
 
           <p>
-            表格把这四步对应到具体负责人。context 是控制面，不是任务管理器。它用一个只读 channel 广播“不要再开始/继续无意义工作”，却不知道 goroutine 在做什么，也没有 goroutine handle 可以等待。
-            谁创建 goroutine，谁就必须同时设计它的停止点与 join 点。<code>fetchd</code> 的 handler 若提前返回，而 worker 仍尝试向无人接收的结果 channel 发送，泄漏仍会发生；第四篇用有界 buffer 解决了一种形状，但通用答案仍是取消 + 可退出 send + join。
+            <code>Context</code> 只管向下广播“别再继续干了”，手里既没有 goroutine 句柄，也不知道谁打开了什么连接。
+            谁写了 <code>go</code>，谁就要同时写好停止点和汇合点。
           </p>
 
-          <h2>二、<code>Context</code> 是树状查询接口，不是数据背包</h2>
+          <h2>二、<code>Context</code> 只有四个方法</h2>
           <p>
-            <code>Context</code> 只有 <code>Deadline</code>、<code>Done</code>、<code>Err</code> 与 <code>Value</code> 四个方法。derived context 指向 parent，取消沿树向下传播；Value 沿 parent 向上查找。
-            文档要求不要把 Context 存进 struct，不要传 nil，也不要用 Value 代替普通参数。Value 只适合跨 API 的 request-scoped 数据，例如 trace ID，而不是 timeout、logger 配置或可选开关的万能容器。
+            取消信号沿父子链向下传播，<code>Value</code> 则沿父链向上查找。<code>Context</code> 专用于调用链生命周期和跨边界的请求级信息（例如 trace ID），随函数首参传递，不要存进长期结构体，也别拿 <code>Value</code> 塞可选业务参数。
           </p>
 
           <pre><code class="language-go">type Context interface {
@@ -102,24 +107,19 @@
 }</code></pre>
 
           <p>
-            关闭 channel 是广播：任意数量 waiter 都能观察同一个事件；也因为只是关闭，没有把具体错误塞进 channel，所以接收者再调用 <code>Err()</code> 或 <code>Cause()</code> 取原因。
-            <code>Done()</code> 允许返回 nil，表示永不取消；把 nil channel 放进 select 会永久禁用该 case，Background/TODO 与 <code>WithoutCancel</code> 正是这种行为。
+            关闭 channel 天然是“一对多广播”，任意数量的协程都能同时醒来，再调用 <code>Err()</code> 或 <code>Cause(ctx)</code> 读原因。
+            像 <code>Background()</code>、<code>TODO()</code> 和 <code>WithoutCancel</code> 这种永不取消的上下文，<code>Done()</code> 直接返回 <code>nil</code>，放进 <code>select</code> 会永久静默该分支。
           </p>
 
-          <h2 id="cancelctx">三、<code>cancelCtx</code> 把发布与子树管理放在一起</h2>
+          <h2 id="cancelctx">三、<code>cancelCtx</code> 怎样把取消一路传给子树</h2>
           <pre><code class="language-text">fetchd 的 1.5 秒预算到期：
-context 第一次记下 Err / Cause，并关闭 Done
-  → worker 在网络调用或 select 中看见信号
-  → worker 关闭自己拥有的 response body 后返回
-  → handler 收齐结果或 Wait
-  → 此时才能证明所有 worker 已结束</code></pre>
+context 首次记下 Err / Cause，关闭 Done
+  → worker 在网络调用或 select 里看到信号
+  → worker 关掉响应体后退出
+  → handler 收齐结果或 wg.Wait()
+  → 所有子任务确认退场</code></pre>
           <p>
-            下面的 <code>propagateCancel</code> 只解释停止信号怎样到达 child；它不替 worker 清理资源，也不提供 join。
-            先把 <code>cancelCtx</code> 当成一棵“发布停止通知”的树，再读 children、timer 与回调这些实现分支。
-          </p>
-          <p>
-            <code>cancelCtx</code> 嵌入 parent Context。<code>done</code> 用 <code>atomic.Value</code> 延迟创建 channel；从未调用 Done 的 context 无需分配 channel。<code>err</code> 也用 atomic load 服务高频检查，children map 与 cause 由 mutex 保护。
-            <code>Err()</code> 读到非 nil error 后，通常还要等 Done 关闭，确保错误与取消信号一致。若 Done 是初始化时已关闭的共享 <code>closedchan</code>，当前实现会跳过接收，避免所有此类检查争用同一个 channel 锁；这项优化没有改变取消语义。
+            <code>cancelCtx</code> 嵌入父 Context。<code>done</code> 用 <code>atomic.Value</code> 延迟创建——只要没人调 <code>Done()</code> 就不分配 channel；<code>err</code> 用原子读应付高频检查，<code>children</code> 映射与 <code>cause</code> 由互斥锁保护。
           </p>
 
           <pre><code class="language-go">type cancelCtx struct {
@@ -132,13 +132,15 @@ context 第一次记下 Err / Cause，并关闭 Done
 }</code></pre>
           <span class="source-caption">布局与延迟 Done：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L432-L477">cancelCtx、Done 与 Err</a>。</span>
 
-          <h3>3.1 <code>propagateCancel</code> 有三条传播路</h3>
+          <h3>3.1 <code>propagateCancel</code> 的三条挂接路</h3>
           <p>
-            建立 child 时先检查 parent.Done。parent 永不取消就无需注册；parent 已取消则同步取消 child。最常见的 parent 是标准库 <code>*cancelCtx</code> 或可追溯到它的派生类型，child 直接登记到 parent.children，取消时递归调用。
-            登记前必须持锁再次检查 parent.err：parent 可能刚在第一次检查后取消；此时直接取消 child，不能把它挂到已清空的 children map 上。若 parent 提供 <code>AfterFunc</code>，child 注册回调并用 <code>stopCtx</code> 保存注销函数；只有无法识别的自定义 Context 才启一个 fallback goroutine，在 parent.Done 与 child.Done 之间 select。
+            创建子 context 时先看父节点：父节点永不取消就什么都不用挂；父节点已经取消就当场同步取消子节点。其余情况按三条优先级挂接：
+            最常见的是标准库 <code>*cancelCtx</code> 家族，直接把子节点登记进 <code>parent.children</code>（加锁后二次确认父节点未取消），取消时递归扫一遍即可；
+            其次，若父节点实现了 <code>AfterFunc</code>，就注册回调并把注销函数存进 <code>stopCtx</code>；
+            最后遇到完全自定义的 Context，才起一条兜底监听协程在 <code>parent.Done()</code> 与 <code>child.Done()</code> 间 <code>select</code>。
           </p>
 
-          <figure class="figure"><img src="../assets/cancelctx-propagation.png" alt="取消传播登记台：propagateCancel 按优先级选择 parentCancelCtx、父级 AfterFunc 或后备协程中的一条路径；首次取消保存 err 和 cause、关闭 Done、取消子级，并按需 removeChild；取消信号不代表任务完成" /></figure>
+          <figure class="figure"><img src="../assets/cancelctx-propagation.png" alt="取消传播登记台：propagateCancel 按优先级选择 parentCancelCtx、父级 AfterFunc 或后备协程中的一条路径；首次取消保存 err 和 cause、关闭 Done、取消子级，并按需 removeChild" /></figure>
 
           <pre><code class="language-go">if p, ok := parentCancelCtx(parent); ok {
     p.mu.Lock()
@@ -169,17 +171,16 @@ go func() {
     case &lt;-child.Done():
     }
 }()</code></pre>
-          <span class="source-caption">完整路径：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L480-L550">propagateCancel</a>；父子识别与移除：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L383-L425">parentCancelCtx / removeChild</a>。</span>
+          <span class="source-caption">传播与摘除：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L480-L550">propagateCancel</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L383-L425">parentCancelCtx / removeChild</a>。</span>
 
           <p>
-            调用返回的 CancelFunc 不只是提前关 Done。它还把 child 从 parent.children 删除，或注销 parent AfterFunc；deadline context 还会停止 timer。忘记调用 cancel，child 可能一直被 parent 引用到 parent 自己取消。
-            因此 <code>ctx, cancel := context.WithTimeout(...); defer cancel()</code> 的价值包括释放树节点和 timer，不只是“保险地再取消一次”。
+            这就是为什么必须写 <code>defer cancel()</code>：除了发出取消通知，它还会把自己从 <code>parent.children</code> 里摘除并停掉定时器，防止长寿命父节点一直抓着短寿命子节点不放导致内存泄漏。
           </p>
 
-          <h3>3.2 第一次取消决定当前节点的 <code>Err</code> 与 cause</h3>
+          <h3>3.2 首次取消定下 <code>Err</code> 与 <code>Cause</code></h3>
           <p>
-            <code>cancelCtx.cancel</code> 在锁内检查 <code>err</code>：已设置就立即返回，所以每个节点 first cancel wins。第一次取消先保存 <code>err/cause</code>，再关闭或发布共享 closed channel，随后递归取消所有 children 并清空 map。
-            parent 先取消时，child 继承 parent cause；child 先以本地 cause 取消，则 child 保留本地原因，后来 parent 的原因不会覆盖它。
+            每个节点第一次被取消时锁定 <code>err</code> 与 <code>cause</code>，后续重复取消直接跳过。父先取消则子继承父原因；子先带上本地原因取消，随后父取消也不会覆盖子原因。
+            <code>ctx.Err()</code> 始终返回简洁的 <code>context.Canceled</code> 或 <code>context.DeadlineExceeded</code>，<code>context.Cause(ctx)</code> 则保留更具体的业务排查原因（记录进日志时注意脱敏，避免把内部信息直出给客户端）。
           </p>
 
           <pre><code class="language-go">parent, cancelParent := context.WithCancelCause(context.Background())
@@ -191,20 +192,45 @@ cancelParent(errClient)
 context.Cause(parent) // errClient
 context.Cause(child)  // errWorker</code></pre>
 
+          <h3 id="deadline">3.3 <code>timerCtx</code>、<code>AfterFunc</code> 与 <code>WithoutCancel</code></h3>
           <p>
-            <code>ctx.Err()</code> 故意保持小而稳定，只返回 <code>context.Canceled</code> 或 <code>context.DeadlineExceeded</code>；<code>Cause(ctx)</code> 才携带领域原因。
-            生产日志和 response mapping 可以同时记录两者：Err 用于分类生命周期，Cause 用于解释“客户端断开”“上游预算耗尽”或“worker 校验失败”。不要把敏感 payload 塞进 cause 后无差别回传给客户端。
+            <strong><code>timerCtx</code>：</strong><code>WithDeadlineCause</code> 先比对父截止时间——父节点更早到期时直接退化成 <code>WithCancel</code>，省掉多余定时器；否则挂上 <code>time.AfterFunc</code>，到期自动触发取消，手动 <code>cancel()</code> 时立即停表清空。
+          </p>
+          <p>
+            <strong><code>context.AfterFunc(ctx, f)</code>：</strong>用一把 <code>sync.Once</code> 在“注销成功（<code>stop() == true</code>）”和“取消触发 <code>go f()</code>（<code>stop() == false</code>）”之间二选一。
+            记住一条关键契约：<strong><code>stop()</code> 返回 <code>false</code> 时立刻返回，不会等回调 <code>f</code> 跑完</strong>。需要确认回调收尾时，自己建一个 <code>done</code> 通道来等（多人共享 <code>stop</code> 时，还得区分 <code>false</code> 是回调已跑还是被别人先注销了）。
           </p>
 
-          <h3 id="deadline">3.3 <code>timerCtx</code> 把 deadline 变成一次取消</h3>
+          <figure class="figure"><img src="../assets/timer-afterfunc-boundary.png" alt="期限时钟与回调拨杆：timerCtx 根据父级期限及取消状态决定是否安装定时器；context.AfterFunc 的 sync.Once 决定 stop 阻止回调或取消启动 go f；回调完成须显式等待" /></figure>
+
+          <pre><code class="language-go">stop := context.AfterFunc(ctx, func() {
+    close(started)
+    cleanup()
+    close(done)
+})
+
+if !stop() {
+    &lt;-done // 需要等回调收尾时，显式等待
+}</code></pre>
+
           <p>
-            <code>WithDeadlineCause</code> 先比较 parent deadline：父级更早时直接返回一个 WithCancel child，不再加更晚的 timer。否则创建 <code>timerCtx</code>，登记到父树，并用 <code>time.AfterFunc</code> 在到期时以 <code>DeadlineExceeded</code> 和指定 cause 取消。
-            手动 cancel 会先走 cancelCtx，再 removeChild、停止并清空 timer。
+            <strong><code>context.WithoutCancel(parent)</code>：</strong>保留向父链查 <code>Value</code> 的能力，同时彻底断开父取消和父截止时间（<code>Done()</code> 变成 <code>nil</code>）。
+            适合请求返回后还要落一条短审计日志的场景，但切记立刻套上新的有界超时并交由进程生命周期管理，防止单个请求泄漏滚成进程泄漏：
           </p>
 
-          <pre><code class="language-go">type timerCtx struct {
+          <pre><code class="language-go">detached := context.WithoutCancel(r.Context())
+auditCtx, cancel := context.WithTimeout(detached, 2*time.Second)
+defer cancel()
+return writeAudit(auditCtx, event)</code></pre>
+
+          <details>
+            <summary>展开看源码细节：<code>timerCtx</code> 结构与共享 <code>closedchan</code> 锁争抢优化</summary>
+            <p>
+              <code>cancelCtx.Err()</code> 读到非 nil 错误后通常会等待 <code>Done</code> 关闭确保一致；如果 <code>Done</code> 指向包初始化时就已关闭的共享 <code>closedchan</code>，当前快照会跳过那次接收，避免高并发场景下所有协程一起争抢同一个全局 channel 的内部锁。<code>timerCtx</code> 源码见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L624-L693">WithDeadlineCause 与 timerCtx</a>。
+            </p>
+            <pre><code class="language-go">type timerCtx struct {
     cancelCtx
-    timer *time.Timer
+    timer    *time.Timer
     deadline time.Time
 }
 
@@ -215,46 +241,13 @@ func (c *timerCtx) cancel(removeFromParent bool, err, cause error) {
     if c.timer != nil { c.timer.Stop(); c.timer = nil }
     c.mu.Unlock()
 }</code></pre>
-          <span class="source-caption"><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L624-L693">WithDeadlineCause 与 timerCtx</a>。</span>
+          </details>
 
-          <h3>3.4 <code>AfterFunc</code> 的 stop 只赢得“是否开始”竞争</h3>
+          <h2 id="http">四、HTTP 请求取消点与 <code>Server.Shutdown</code></h2>
           <p>
-            <code>context.AfterFunc(ctx, f)</code> 用内嵌 cancelCtx 订阅 parent，并用一个 <code>sync.Once</code> 在“stop 阻止执行”和“cancel 启动 <code>go f()</code>”之间裁决。
-            stop 返回 true 表示它阻止了 f 开始；返回 false 表示 f 已开始，或之前已 stop。下面只有一处调用 stop；若多个调用者共享 stop，某次 false 也可能只是另一处已成功阻止回调，不能据此无条件等待 done。最容易漏掉的一句 API 文档是：<strong>stop 不等待 f 完成</strong>。
-          </p>
-
-          <figure class="figure"><img src="../assets/timer-afterfunc-boundary.png" alt="期限时钟与回调拨杆：timerCtx 根据父级期限及取消状态决定是否安装定时器；context.AfterFunc 的 sync.Once 决定 stop 阻止回调或取消启动 go f；stop=false 也可能表示已经停止，回调完成须显式等待" /></figure>
-
-          <pre><code class="language-go">stop := context.AfterFunc(ctx, func() {
-    close(started)
-    cleanup()
-    close(done)
-})
-
-if !stop() {
-    &lt;-done // 需要完成语义时，自己 join
-}</code></pre>
-
-          <p>
-            同一个 Context 上的多个 AfterFunc 彼此独立，也没有执行顺序保证。f 运行在自己的 goroutine，若它会拿锁，注册方不能持着同一把锁等待 done，否则很容易自锁。
-            适合场景是唤醒被 <code>sync.Cond</code> 或系统调用包裹的等待、触发轻量 cleanup；复杂生命周期仍应由拥有者 goroutine 和明确 join 管理。
-          </p>
-
-          <h3>3.5 <code>WithoutCancel</code> 切断控制面，也切断 deadline</h3>
-          <p>
-            <code>context.WithoutCancel(parent)</code> 仍向 parent 查询 Value，却让 Deadline 返回 none、Done 返回 nil、Err 与 Cause 返回 nil。它不是“忽略这一次 cancel”，而是完整切断父取消与 deadline。
-            它适合 request 返回后仍需短暂完成的审计或投递，但必须立刻在外层套新的有界 timeout，并让进程生命周期代码等待它结束；否则 request leak 会变成 process leak。
-          </p>
-
-          <pre><code class="language-go">detached := context.WithoutCancel(r.Context())
-auditCtx, cancel := context.WithTimeout(detached, 2*time.Second)
-defer cancel()
-return writeAudit(auditCtx, event)</code></pre>
-
-          <h2 id="http">四、HTTP request context 的关闭点</h2>
-          <p>
-            HTTP/1 server 在 connection 上先创建 connection context；每次 <code>readRequest</code> 再 <code>context.WithCancel(ctx)</code>，把 cancel func 存进 response。文档保证 incoming request 的 context 在客户端连接关闭、HTTP/2 request 被取消或 <code>ServeHTTP</code> 返回时取消。
-            HTTP/1 实现中 handler 返回后立刻调用 <code>w.cancelCtx()</code>；connection reader 观察 EOF 或真实读故障时也会取消 connection context。两次请求之间，为回收空闲连接缓冲区而设置的短探测超时是例外：它只表示暂时无数据，不能取消连接 context，否则下次复用连接收到的 request 会一开始就已取消。
+            在 HTTP/1 服务端，<code>conn.serve</code> 先为连接建一层 context，<code>readRequest</code> 再为单次请求派生一层并把取消函数存进 <code>response</code>。
+            只要客户端断连、HTTP/2 流取消，或者 <code>ServeHTTP</code> 正常返回，服务端就会立刻调 <code>w.cancelCtx()</code> 关闭该请求的 <code>Done()</code>。
+            （空闲连接等 50ms 探测释放缓冲超时是例外，不会取消父连接 context。）
           </p>
 
           <pre><code class="language-go">ctx, cancelCtx := context.WithCancel(ctx)
@@ -263,23 +256,17 @@ w = &amp;response{cancelCtx: cancelCtx, req: req, /* ... */}
 
 serverHandler{c.server}.ServeHTTP(w, w.req)
 w.cancelCtx()</code></pre>
-          <span class="source-caption">读错误与空闲探测例外：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L868-L907">handleReadErrorLocked</a>；request context 建立：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">readRequest</a>；handler 返回后的取消：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2204-L2231">conn.serve</a>。</span>
+          <span class="source-caption">读错误例外：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L868-L907">handleReadErrorLocked</a>；请求构造：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">readRequest</a>；返回取消：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2204-L2231">conn.serve</a>。</span>
 
+          <h3>4.1 <code>Server.Shutdown</code> 等在途请求自己收尾，不会强杀 handler</h3>
           <p>
-            所以 handler 内创建的 worker 不应把 request context 保存到返回之后继续无限使用。handler 应先停止接收新工作，取消 child，等待 worker/errgroup，最后再 return；return 触发的 request cancel 只是最后一道停止信号，不能证明 worker 已退出。
-            反过来，客户端断开可提前关闭 Done，但网络栈何时观察断开受协议与 I/O 状态影响，不能把它当毫秒级心跳。
-          </p>
-
-          <h3>4.1 <code>Server.Shutdown</code> 等 active，不中断 active</h3>
-          <p>
-            Shutdown 先标记 inShutdown、关闭 listener，让 Serve 返回 <code>ErrServerClosed</code>；并发启动 <code>RegisterOnShutdown</code> callbacks，等待 listener goroutine；随后关闭 idle connections，并以 1ms 为起始基值、指数退避至 500ms 基值并加最多约 10% jitter 的 timer 轮询 active connections，直到它们回到 idle。
-            传入 Shutdown 的 context 只限制“等多久”，并不会成为每个 active request 的 parent，也不会自动取消 handler。
+            调用 <code>Server.Shutdown(ctx)</code> 后，服务端按顺序做四件事：标记进入关闭态、关掉所有监听端口（让 <code>Serve</code> 返回 <code>ErrServerClosed</code>）、并发拉起 <code>RegisterOnShutdown</code> 回调、关掉当前空闲连接。
+            接着用指数退避定时器（从 1ms 起步翻倍到 500ms，带约 10% 抖动）轮询活跃连接，直到所有在途请求返回空闲或传入的 <code>ctx</code> 到期。
           </p>
 
           <figure class="figure"><img src="../assets/http-context-shutdown.png" alt="两组独立的 HTTP 生命周期装置：请求在连接取消或 ServeHTTP 返回时关闭 Done；应用可在返回前取消子级并等待工作协程。Server.Shutdown 关闭监听器及空闲连接、等待活动连接变空闲，不中断活动处理函数；劫持连接和回调完成由应用自行等待" /></figure>
 
-          <pre><code class="language-go">// HTTP/1 与 HTTP/2 路径摘要，省略轮询间隔计算
-func (s *Server) Shutdown(ctx context.Context) error {
+          <pre><code class="language-go">func (s *Server) Shutdown(ctx context.Context) error {
     s.inShutdown.Store(true)
     s.mu.Lock()
     lnerr := s.closeListenersLocked()
@@ -299,14 +286,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
           <span class="source-caption"><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3373-L3436">Shutdown</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3452-L3477">closeIdleConns</a>。</span>
 
           <p>
-            hijacked connection（包括常见 WebSocket 路径）不在 Shutdown 的关闭或等待范围。<code>RegisterOnShutdown</code> 只负责启动协议专用通知，callback 本身也是 goroutine，Shutdown 不等它结束；应用必须维护这些 connection/session 的 registry，并做自己的 broadcast + join。
-            main goroutine 也必须等待 Shutdown 返回，不能在 ListenAndServe 刚返回 ErrServerClosed 时直接退出进程。
+            三条线上必须记住的边界：第一，传给 <code>Shutdown</code> 的 <code>ctx</code> 只控制等待关闭的超时，不会自动取消正在跑的 handler（想联动取消请在 <code>Server.BaseContext</code> 上接根取消）。
+            第二，WebSocket 等被 <code>Hijack</code> 的连接和 <code>RegisterOnShutdown</code> 回调都不在 <code>Shutdown</code> 的等待范围内，需由业务自行登记并等待。
+            第三，<code>main</code> 协程必须等 <code>Shutdown</code> 返回后再退出进程，避免 <code>ListenAndServe</code> 刚返回 <code>ErrServerClosed</code> 就把在途请求拦腰斩断。
           </p>
 
-          <h2 id="evidence">五、实验把 signal、stop 与 join 分开</h2>
+          <h2 id="evidence">五、用确定性实验把“发信号”和“真结束”分开</h2>
           <p>
-            <a href="https://github.com/Rememorio/blog/blob/53621b3239303c5a8ed9a593b6f48b747b0ad395/go-runtime/examples/fetchd/context_lab_test.go">context_lab_test.go</a>
-            用 <code>testing/synctest</code> 确定性证明 cancel 返回时 worker 仍可卡在 cleanup；释放 cleanup 并 Wait 后才完成。另一个测试让 AfterFunc callback 已启动但受 channel 阻塞，此时 stop 返回 false 且立即返回，显式 done 才代表完成。
+            <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/context_lab_test.go">context_lab_test.go</a>
+            借助 <code>testing/synctest</code> 复现三类真实场景：调用 <code>cancel()</code> 返回后 worker 依然停在 cleanup 里，放行 cleanup 并汇合才算结束；<code>AfterFunc</code> 回调已启动时 <code>stop()</code> 立刻返回 <code>false</code>，显式等 <code>done</code> 才证明回调跑完；HTTP 关闭测试则通过自定义 listener 精确验证 <code>Shutdown</code> 一直等到活跃 handler 放行后才返回。
           </p>
 
           <pre><code class="language-go">cancel()
@@ -322,32 +310,27 @@ close(cleanupRelease)
 synctest.Wait()
 &lt;-workerDone</code></pre>
 
-          <p>
-            集成测试用一个会通知 Close 的 listener 精确知道 Shutdown 已关闭监听器；在 handler release channel 仍关闭前，Shutdown 必须未返回；释放 handler 后，request、Shutdown 与 Serve 分别以成功、nil 与 ErrServerClosed 结束。
-            测试不依赖“睡 50ms 看看”，2 秒 timer 只作为失败保险。
-          </p>
-
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
 go test -run 'Test(Cancel|Timeout|AfterFunc|ServerShutdown)' -count=20
 go test ./...
 go test -race ./...
 go vet ./...</code></pre>
 
-          <h2>六、回到 <code>fetchd</code> 的结束清单</h2>
+          <h2>六、回到 <code>fetchd</code> 的八条收尾清单</h2>
           <ol>
-            <li><strong>入口接受 ctx，出口不保存 ctx。</strong>Context 是调用链生命周期，不是可长期缓存的依赖。</li>
-            <li><strong>创建 goroutine 同时创建 join。</strong>优先 errgroup/WaitGroup；只 cancel 没有完成语义。</li>
-            <li><strong>所有可能阻塞点都能观察取消。</strong>网络 API 传 ctx，channel send/receive 用 select，循环定期检查。</li>
-            <li><strong>永远调用 CancelFunc。</strong>即使 parent 稍后会取消，也要及时 removeChild、stop timer。</li>
-            <li><strong>Err 分类，Cause 解释。</strong>first cause 是诊断证据，但不要泄漏敏感数据。</li>
-            <li><strong>AfterFunc callback 有自己的完成信号。</strong>stop=false 之后需要等待就显式 join。</li>
-            <li><strong>WithoutCancel 后重新加预算。</strong>detached 工作必须受 process lifetime 管理。</li>
-            <li><strong>Shutdown 顺序是停止入口、通知后台、等待 active、最后退出。</strong>WebSocket/hijacked 自己维护 registry 与 join。</li>
+            <li><strong>入口接 <code>ctx</code>，不把 <code>ctx</code> 存进结构体字段。</strong></li>
+            <li><strong>每写一个 <code>go</code>，就配好对应的 <code>WaitGroup</code> / <code>errgroup</code>。</strong></li>
+            <li><strong>所有阻塞点都接上取消信号。</strong>网络调用传 <code>ctx</code>，channel 阻塞套 <code>select</code>，长循环定期查 <code>ctx.Err()</code>。</li>
+            <li><strong>派生取消或超时上下文后一律 <code>defer cancel()</code>。</strong>及时摘除子树节点并停掉定时器。</li>
+            <li><strong>用 <code>Err</code> 分类，用 <code>Cause</code> 留排查原因。</strong>别把内部堆栈或敏感信息原样返给外部客户端。</li>
+            <li><strong><code>AfterFunc</code> 需要等收尾时自带 <code>done</code> 通道。</strong>不要把 <code>stop()</code> 当成阻塞等待。</li>
+            <li><strong>用完 <code>WithoutCancel</code> 立刻补上新超时与进程级汇合。</strong></li>
+            <li><strong>优雅关闭按四步走：</strong>停监听 → 通知长连接与后台任务 → 等在途与回调全部退场 → 主进程退出。</li>
           </ol>
 
           <p>
-            可复用结论是：<strong>context 只传播取消状态与原因；打开资源的代码仍要 cleanup，启动 goroutine 的代码仍要用 <code>WaitGroup</code>、errgroup 或 done channel 证明它已经退出。</strong>
-            下一篇会继续追问这些 worker 和 request 对象去了哪里：从逃逸分析、size class 与 mcache 读到 GC mark assist、write barrier 和可观测的 allocation pressure。
+            总结成一句话：<strong><code>context</code> 负责把取消状态和原因传下去，资源清理和等待协程退场始终归创建者自己负责。</strong>
+            <a href="../escape-allocation-gc/">第七篇</a>把镜头转向内存：这些请求结构体、切片和 worker 到底落在栈上还是堆上，<code>mcache</code> 怎么分内存，以及 GC 辅助标记怎样推高尾延迟。
           </p>
 
           <h2 id="sources">参考源码与文档</h2>
@@ -362,7 +345,7 @@ go vet ./...</code></pre>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">HTTP request context construction</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2010-L2231">connection and request cancellation</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3373-L3477">Server.Shutdown and idle-connection polling</a></li>
-            <li><a href="https://github.com/Rememorio/blog/blob/53621b3239303c5a8ed9a593b6f48b747b0ad395/go-runtime/examples/fetchd/context_lab_test.go">fetchd context lifecycle lab</a></li>
+            <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/context_lab_test.go">fetchd context lifecycle lab</a></li>
           </ul>
 
           <nav class="article-pager" aria-label="文章翻页"><a href="../abstraction-boundaries/">← 第五篇：抽象边界</a><a href="../escape-allocation-gc/">第七篇：内存与 GC →</a></nav>
@@ -384,7 +367,7 @@ go vet ./...</code></pre>
         const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 }); headings.forEach((heading) => observer.observe(heading));
       })();
     </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>

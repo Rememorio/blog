@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Go 源码阅读（三）：goroutine 到底跑在哪里</title>
-    <meta name="description" content="Go 从请求到生产现场系列第三篇：从 fetchd 的 go h.fetch 出发，沿 Go 开发分支的 newproc、runqput、schedule、findRunnable、execute、gopark、ready 与 sysmon，解释 G/M/P、工作窃取、抢占和 runnable latency。" />
+    <meta name="description" content="Go 从请求到生产现场系列第三篇：从 fetchd 的 go h.fetch 出发，沿 newproc、runqput、schedule、findRunnable、execute、gopark、ready 与 sysmon，讲清 G/M/P、工作窃取、抢占和排队延迟。" />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Go 源码阅读（三）：goroutine 到底跑在哪里" />
-    <meta property="og:description" content="创建 goroutine 只是创建一个 runnable G；真正执行还要匹配 M 与 P，并穿过调度器的工作搜索。" />
+    <meta property="og:description" content="启动 goroutine 只是建好一张就绪任务卡；真正跑起来还要配齐线程 M 和执行槽 P，走过调度器的任务搜索。" />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/goroutine-scheduler-overview.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/zh/goroutine-scheduler/" />
@@ -15,12 +15,22 @@
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/goroutine-scheduler/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/go-runtime/" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <style>
-      .article-body strong { color: var(--navy); font-weight: 900; }
-      .note.route-note { border-color: rgba(31, 119, 123, 0.32); background: rgba(31, 119, 123, 0.1); }
-      .note.route-note strong { color: var(--rose); }
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .reading-contract strong { color: var(--rose); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
       .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
       .source-caption { display: block; margin: -10px 0 24px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
       .article-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 24px; border-top: 1px solid var(--line); }
       .article-pager a { color: var(--teal); font-weight: 800; text-decoration: none; }
       @media (max-width: 760px) {
@@ -29,8 +39,6 @@
         .article-pager { flex-direction: column; }
       }
     </style>
-    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -46,95 +54,81 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第三篇</p>
           <h1 class="long-title"><code>goroutine</code> 到底跑在哪里</h1>
           <p class="lead">
-            写下 <code>go h.fetch(...)</code>，只是把一项新工作交给 Go，并不等于新建一条专属线程，也不保证它立刻开始。
-            本篇先把 goroutine 想成待办卡、线程想成工人，讲清“正在等待”和“已经能跑但还没轮到”；再进入 G、M、P 与调度器源码。
+            写下 <code>go h.fetch(...)</code> 时，Go 把一份新任务插进队列，不会马上新建操作系统线程，也不保证函数当场开跑。
+            先把 goroutine 想成待办任务卡、把线程想成干活的工人，分清“正在等网络”和“已经能跑但还没排上号”，再走进 G、M、P 和调度器源码。
           </p>
-          <div class="meta-line"><span>源码：Go 开发分支</span><span>路径：newproc → runq → schedule → execute</span><span>实验：scheduler_lab_test.go</span></div>
+          <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：newproc → runq → schedule → execute</span><span>实验：scheduler_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/goroutine-scheduler-overview.png" alt="Go goroutine 调度总览：go h.fetch 经 newproc 生成 G 并进入 runq；调度器将 G、OS 线程 M 和执行资源 P 匹配后进入 running" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note route-note"><p><strong>阅读目标：</strong>不需要先背 G、M、P。先把 goroutine 想成“待办任务”，线程想成“真正干活的人”。读完前半篇，你应能解释为什么启动 1000 个 goroutine 不等于创建 1000 个线程，以及“正在等”和“已经能跑但还没轮到”为什么是两种问题。</p></div>
+          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>弄明白 G、M、P 各自扮演什么角色，为什么起一千个 goroutine 只用寥寥几条线程，以及线上的“排队等 CPU”和“等网络资源”该怎样用数据区分开。</p></div>
 
-          <p>
-            前半篇先讲可观察的调度过程；后半篇再把它对应到 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 开发分支固定快照</a> 的
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go">runtime/proc.go</a> 与
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go">runtime/runtime2.go</a>。
-            G/M/P 分别保存什么、怎样配合，参考官方 <a href="https://go.dev/src/runtime/HACKING">runtime HACKING</a>；生产观测参考
-            <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a> 和 <a href="https://go.dev/doc/diagnostics">Diagnostics</a>。
-            调度基础对应上述开发快照；执行前安全点与抢占重试对应 <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b">2026-10-22 核实的 master 快照</a>。这些是 gc runtime 的开发实现，其他 Go implementation 可以选择不同映射。
-          </p>
+          <div class="evidence-note">
+            <p>
+              <strong>源码基线：</strong>调度主线核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 快照 <code>f043823a</code></a> 的 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go">runtime/proc.go</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go">runtime/runtime2.go</a>；执行前安全点与抢占重试核对自 <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b"><code>553df30b</code></a>（2026-10-22）。概念与指标参考 <a href="https://go.dev/src/runtime/HACKING">runtime HACKING</a> 与 <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a>。
+            </p>
+          </div>
 
-          <h2>一、八个 goroutine 不等于八条线程</h2>
+          <h2>一、八个 goroutine 和八条线程是两回事</h2>
           <p>
-            <code>fetchd</code> 最多为八个 URL 启动八个 worker goroutine。可以把它们想成八张待办卡：有的正在计算，有的正在等网络，有的已经拿到数据、正等 CPU。
-            Go 的调度器负责把“现在可以执行”的卡交给有限数量的线程。于是，八张卡不等于八个工人，更不保证八件事同时发生。
+            <code>fetchd</code> 最多为八个网址起八个 worker。把它们想成八张待办任务卡：有的在算字符串，有的在等网页回包，有的刚拿到数据正等空闲工人接手。
+            调度器的工作就是把“此刻能跑”的任务卡分配给有限数量的线程，因此八张卡对应的是八个并发任务，实际同时干活的线程数由机器资源决定。
           </p>
-          <pre><code class="language-text">“抓取 go.dev”这张任务卡的一生：
-新建 → 可以运行 → 正在运行 → 等网络
-    → 网络就绪后再次可以运行 → 再次运行 → 完成</code></pre>
+          <pre><code class="language-text">“抓取 go.dev”任务卡的一生：
+新建 → 已就绪(runnable) → 运行中(running) → 等网络(waiting)
+    → 网卡就绪后再次就绪(runnable) → 再次运行(running) → 完成</code></pre>
           <p>
-            网络数据到达时，任务卡不会瞬间跳回函数里；它只是重新获得“可以运行”的资格，还要等某个执行者选中。
-            后文的 runnable、running 与 waiting，就是这条时间线上的状态名。
-          </p>
-          <p>
-            源码用 G、M、P 描述这套分工。先用一句话记：<strong>G 是任务，M 是操作系统线程，P 是运行 Go 代码所需的执行资格与本地资源。</strong>
-            调度发生时，runtime 要把一个可运行的 G、一个 M 和一个 P 配到一起。下面的表只是把这个画面说得更精确：
+            网络回包到达时，任务卡先回到“已就绪”队列里排号，等某个执行者选中才会继续往下跑。
+            源码把这三个角色起名为 G、M、P：<strong>G 是任务卡（goroutine），M 是操作系统线程，P 是跑 Go 代码所需的工位牌和本地缓存。</strong>
+            要执行一段 Go 代码，必须把一张就绪的 G、一条线程 M 和一张工位牌 P 凑齐。
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>符号</th><th>runtime 对象</th><th>持有什么</th><th>数量关系</th></tr></thead>
+            <thead><tr><th>简称</th><th>runtime 结构</th><th>带着什么</th><th>数量关系</th></tr></thead>
             <tbody>
-              <tr><td>G</td><td><code>runtime.g</code></td><td>goroutine 栈、调度保存点、状态、创建关系</td><td>可远大于线程和 P</td></tr>
-              <tr><td>M</td><td><code>runtime.m</code></td><td>一条 OS thread、g0、当前 G、关联 P</td><td>系统调用/cgo 可让 M 多于 P</td></tr>
-              <tr><td>P</td><td><code>runtime.p</code></td><td>执行 Go 代码所需资源、local runq、allocator cache、timer</td><td>恰有 <code>GOMAXPROCS</code> 个</td></tr>
+              <tr><td>G</td><td><code>runtime.g</code></td><td>协程栈、暂停现场、运行状态、父协程编号</td><td>可以远超线程和 P</td></tr>
+              <tr><td>M</td><td><code>runtime.m</code></td><td>一条系统线程、调度栈 g0、当前 G、绑定的 P</td><td>阻塞系统调用或 cgo 会让 M 多于 P</td></tr>
+              <tr><td>P</td><td><code>runtime.p</code></td><td>本地任务队列、内存分配缓存 <code>mcache</code>、定时器</td><td>恰好等于 <code>GOMAXPROCS</code></td></tr>
             </tbody>
           </table></div>
 
           <p>
-            最重要的关系不是缩写本身，而是它们不会永久绑定。M 可以换 G，G 也可以在不同时间跑到不同 M 上。
-            M 阻塞在 syscall 时可交还 P，让另一个 M 继续执行 Go；这正是 goroutine 不等于线程的工程价值。
+            这套设计最大的好处在于三者可以随时解绑重配：一条线程 M 跑完或挂起一个 G，马上就能接手下一个 G；
+            当 M 卡在耗时系统调用里时，它可以把工位牌 P 让出来，让另一条线程接过 P 继续跑 Go 代码。
           </p>
 
-          <h3><code>GOMAXPROCS</code> 限制的是并行执行 Go 代码</h3>
+          <h3><code>GOMAXPROCS</code> 决定同时跑 Go 代码的工位上限</h3>
           <p>
-            所核实快照中 P 的数量对应当前 <code>GOMAXPROCS</code>。若有 1000 个 runnable G 而 <code>GOMAXPROCS=8</code>，通常最多八条线程同时执行用户 Go 代码，
-            其余 G 等在调度器。线程总数仍可能因 syscall、cgo、runtime 工作与锁线程而更高。Go 1.25 起默认值还会感知容器 CPU limit；显式设置环境变量或调用
-            <code>runtime.GOMAXPROCS</code> 会改变自动更新行为，所以诊断时应读取实际 metric，而不是只看宿主机核心数。
+            P 的总数就是当前的 <code>GOMAXPROCS</code>。哪怕队列里躺着 1000 个就绪的 G，只要 <code>GOMAXPROCS=8</code>，同一瞬间最多有 8 条线程在跑用户 Go 代码，其余 G 在队列里等空位。
+            进程总线程数仍会因阻塞 syscall、cgo 和 runtime 后台工作而超过 8。从 Go 1.25 起，Linux 上默认值会自动感知容器的 CPU limit；如果业务手工设置了环境变量或调用了 <code>runtime.GOMAXPROCS</code>，自动更新会停用，排查时以实际运行指标为准。
           </p>
 
-          <h2>二、状态比“goroutine 数量”更接近问题</h2>
+          <h2>二、看协程状态比盯着总数更有用</h2>
           <p>
-            <code>runtime2.go</code> 把 G 的关键状态区分为 <code>_Grunnable</code>、<code>_Grunning</code>、<code>_Gwaiting</code>、
-            <code>_Gsyscall</code> 等。数量相同，生产含义可能完全不同。
+            <code>runtime2.go</code> 给 G 定义了清晰的状态位。线上同样挂着一万个 goroutine，处在等待态还是就绪态，结论天差地别。
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>状态</th><th>含义</th><th>常见来源</th><th>延迟解释</th></tr></thead>
+            <thead><tr><th>状态</th><th>当下在干什么</th><th>常见来源</th><th>指向哪类瓶颈</th></tr></thead>
             <tbody>
-              <tr><td><code>_Grunnable</code></td><td>已在 run queue，能执行但尚未执行</td><td>新建、channel 唤醒、I/O 就绪、timer</td><td>调度/CPU 供给与竞争</td></tr>
-              <tr><td><code>_Grunning</code></td><td>已与 M/P 匹配，正在执行 Go</td><td><code>execute</code></td><td>CPU 或当前代码路径</td></tr>
-              <tr><td><code>_Gwaiting</code></td><td>停在 runtime 等待点</td><td>channel、mutex、timer、netpoll</td><td>等待资源，不是等待 CPU</td></tr>
-              <tr><td><code>_Gsyscall</code></td><td>进入系统调用</td><td>阻塞 syscall 或 cgo 调用</td><td>内核或外部代码</td></tr>
+              <tr><td><code>_Grunnable</code></td><td>已排在队列里，万事俱备只欠 CPU</td><td>刚新建、channel 唤醒、I/O 就绪、定时器到期</td><td>CPU 供给紧张或唤醒过猛</td></tr>
+              <tr><td><code>_Grunning</code></td><td>已配齐 M 和 P，正在执行指令</td><td><code>execute</code> 切入运行</td><td>当前代码计算热点</td></tr>
+              <tr><td><code>_Gwaiting</code></td><td>停在 runtime 等待点上休眠</td><td>channel、锁、定时器、netpoll</td><td>在等外部资源或上游回包</td></tr>
+              <tr><td><code>_Gsyscall</code></td><td>扎进了操作系统内核或 cgo</td><td>阻塞系统调用、外部 C 函数</td><td>内核或外部库耗时</td></tr>
             </tbody>
           </table></div>
 
           <p>
-            因此“goroutine 很多”本身不是故障。十万条长期 waiting 的连接可能是预期模型；几百条持续 runnable 却可能意味着 CPU quota、过度 fan-out、锁唤醒风暴或 GC 工作挤占。
-            先看状态分布和等待原因，再看总数。
+            十万个长连接静静处在 <code>_Gwaiting</code> 是高并发网关的常态；反过来，只要几百个协程持续积压在 <code>_Grunnable</code>，往往意味着容器被限频、无界扇出、唤醒风暴或 GC 抢占了大量 CPU。先看状态分布，再评估总数。
           </p>
 
-          <h2 id="newproc">三、<code>go h.fetch</code> 怎样变成一个 runnable G</h2>
+          <h2 id="newproc">三、<code>go h.fetch</code> 怎样变成一张就绪任务卡</h2>
           <p>
-            编译器把 <code>go</code> 语句降为对 <code>runtime.newproc</code> 的调用。源码注释直接写着：创建一个运行 <code>fn</code> 的新 G，并把它放到等待运行的队列。
-          </p>
-          <p>
-            在读字段前，先把源码压成五个动作：准备一份 goroutine 记录；记住将来从哪个函数开始；把状态改成“可以运行”；
-            放入队列；必要时叫醒一个执行者。下面的 <code>gfget</code>、栈指针、goid 与 <code>runqput</code>，
-            分别实现这些动作，不是四套额外概念。
+            编译器把 <code>go</code> 语句翻译成对 <code>runtime.newproc</code> 的调用。把它拆成五步直白动作：找一张空闲任务卡、记下开跑函数、把状态切到就绪、塞进队列、顺手叫醒一个闲着的工位。
           </p>
 
-          <pre><code class="language-go">// 编译器把 go 语句变成对此函数的调用。
+          <pre><code class="language-go">// 编译器把 go 语句编译成这里
 func newproc(fn *funcval) {
     gp := getg()
     pc := sys.GetCallerPC()
@@ -147,14 +141,15 @@ func newproc(fn *funcval) {
         }
     })
 }</code></pre>
-          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L5332-L5348">runtime.newproc</a>。</span>
+          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L5332-L5478">runtime.newproc 与 newproc1</a>。</span>
 
           <figure class="figure"><img src="../assets/go-statement-newproc.png" alt="go 语句到 runnable G 的源码路径：go h.fetch 经 newproc 和 newproc1 获取 G、准备 stack/goid、切换到 _Grunnable，再由 runqput 放入 runnext、local runq 或溢出到 global runq" /></figure>
 
-          <h3>3.1 <code>newproc1</code> 优先复用 G，再准备初始执行现场</h3>
+          <h3>3.1 <code>newproc1</code> 优先复用旧卡，再填初始现场</h3>
           <p>
-            <code>newproc1</code> 在 system stack 上执行。它先从当前 P 的 free G 池取一个 <code>gfget</code>；没有才用 <code>malg(stackMin)</code> 创建栈并把 G 加入全局集合。
-            随后清空 <code>g.sched</code>，设置初始 SP、返回到 <code>goexit</code> 的 PC、调用入口、parent goid 与创建 PC，在普通 <code>go</code> 路径里分配 goid 并把状态从 <code>_Gdead</code> 切到 <code>_Grunnable</code>。下面只摘出这条路径；内部调用者也可用 <code>parked=true</code> 先创建 waiting G，入调度器的责任仍由调用者承担。
+            <code>newproc1</code> 切到系统栈干活：先从当前 P 的空闲池 <code>gfget</code> 里捞一张用完回收的旧 G；池子空了才调用 <code>malg(stackMin)</code> 分配一块初始小栈。
+            随后它把返回地址填成 <code>goexit</code>、装入目标函数入口、记下父协程编号，分配 <code>goid</code> 并把状态从 <code>_Gdead</code> 切到 <code>_Grunnable</code>。
+            此时函数体还没跑第一行指令，只是拿到了上场资格。
           </p>
 
           <pre><code class="language-go">newg := gfget(pp)
@@ -171,29 +166,16 @@ newg.parentGoid = callergp.goid
 newg.gopc = callerpc
 newg.goid = pp.goidcache
 casgstatus(newg, _Gdead, _Grunnable)</code></pre>
-          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L5350-L5478">runtime.newproc1</a>。</span>
+          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L5350-L5478">runtime.newproc1</a>（普通 <code>go</code> 路径）。</span>
 
+          <h3>3.2 本地队列、插队槽 <code>runnext</code> 与全局队列</h3>
           <p>
-            这里有两个容易混淆的事实。第一，创建 goroutine 需要 G 元数据和初始栈，但通常会复用对象，不等于每次向 OS 创建线程。第二，函数体此时还没有执行；
-            <code>_Grunnable</code> 只表示它有资格被选中。
+            每个 P 手边有一个 256 格的环形本地队列（<code>runq</code>），外加一个单格的 <code>runnext</code> 快捷槽。
+            本地队列减少锁争抢、保住 CPU 缓存热度；全局队列负责装溢出任务和兜底公平。
           </p>
-
-          <h3>3.2 local runq、runnext 与 global runq</h3>
           <p>
-            当前 P 持有一个 <code>[256]guintptr</code> 的 local runq 和一个单独的 <code>runnext</code> 槽。数组长度是所核实快照的实现细节，
-            但“局部队列优先保持 locality、全局队列负责溢出与公平”是理解路径的关键。
-          </p>
-
-          <h4><code>runnext</code> 不是无限优先级</h4>
-          <p>
-            <code>newproc</code> 以 <code>next=true</code> 调用 <code>runqput</code>，新 G 会先尝试占据 <code>runnext</code>。取出时它继承当前时间片剩余部分，
-            让“创建/唤醒后马上协作”的模式少一次长队等待。如果槽已有 G，旧值会被挤进普通 local runq；没有 sysmon 的平台会避免这个优化，以免 ping-pong 任务饿死别人。
-          </p>
-
-          <h4>local queue 满了怎样溢出</h4>
-          <p>
-            <code>runqput</code> 在环形数组有空间时写 tail。满时 <code>runqputslow</code> 从本地拿走一半，再连同新 G 批量放进 global queue。
-            它不是“新来的一个直接进全局”，而是重新分布一批工作，给其他 P 获取或窃取的机会。
+            <code>newproc</code> 放任务时会先尝试塞进 <code>runnext</code>：新唤醒或刚创建的搭档协程马上接棒，并继承当前时间片剩下的额度，减少来回通信的等待；槽里原来的旧任务会被挪进普通本地队列。
+            要是 256 格本地队列也满了，<code>runqputslow</code> 会打包取走本地一半任务连同新 G 一起放进全局队列，让其他闲着的 P 能分摊压力。
           </p>
 
           <pre><code class="language-go">if t-h &lt; uint32(len(pp.runq)) {
@@ -201,51 +183,40 @@ casgstatus(newg, _Gdead, _Grunnable)</code></pre>
     atomic.StoreRel(&amp;pp.runqtail, t+1)
     return
 }
-runqputslow(pp, gp, h, t) // 一半 local G + 新 G → global runq</code></pre>
-          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L7532-L7620">runqput 与 runqputslow</a>；P 的队列字段见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L774-L820">runtime.p</a>。</span>
+runqputslow(pp, gp, h, t) // 拆出一半本地任务 + 新 G → 全局队列</code></pre>
+          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L7532-L7620">runqput 与 runqputslow</a>；P 队列字段见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L774-L820">runtime.p</a>。</span>
 
-          <h3 id="find-runnable">3.3 <code>schedule</code> 与 <code>findRunnable</code> 怎样找到下一份工作</h3>
+          <h3 id="find-runnable">3.3 <code>schedule</code> 与 <code>findRunnable</code> 怎样找下一份活</h3>
           <p>
-            一轮调度的外壳很短：<code>schedule</code> 调用 <code>findRunnable</code>，得到 G 后处理 locked-M 等特殊情况，最后进入 <code>execute</code>。
-            真正复杂的是“从哪里找工作”。
+            调度器主循环外壳很短：<code>schedule</code> 调 <code>findRunnable</code> 找一个能跑的 G，处理好绑定线程等特殊情况后交给 <code>execute</code>。真正精细的策略全在 <code>findRunnable</code> 的找活顺序里。
           </p>
 
           <pre><code class="language-go">func schedule() {
     gp, inheritTime, tryWakeP := findRunnable()
-    // spinning、GC worker、locked M 等处理省略
+    // 省略自旋、GC worker 与锁定线程处理
     execute(gp, inheritTime)
 }</code></pre>
           <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L4149-L4247">runtime.schedule</a>。</span>
 
           <figure class="figure"><img src="../assets/find-runnable-route.png" alt="Go findRunnable 主搜索环：先处理 timers、trace 和 GC，以及每 61 tick 的全局公平检查，再查 local runq、普通 global runq、netpoll 与 stealWork；任一来源找到 G 就返回 execute，未找到才继续；停放 M 前重查来源" /></figure>
 
-          <p>图中只展开主要搜索来源：任一来源找到 G 就返回给 <code>schedule</code>，不会继续绕完整个环。全局公平检查有 tick 条件；<code>netpoll</code> 和窃取也各有执行条件。停放前后的重查则保证新工作不会因为唤醒竞争被遗留。</p>
-
-          <h4>这不是一条简单 FIFO</h4>
           <p>
-            <code>findRunnable</code> 顶部先检查 timer，再处理 trace reader 与 GC worker。为了防止两个不断互相唤醒的 local G 长期占满 P，
-            每当 <code>schedtick % 61 == 0</code> 且 global queue 非空，会先从全局拿一次。常规业务工作随后依次尝试 local queue 与 global queue。
+            按顺序拆开这张找活地图（只要任何一步捞到任务就立刻返回执行）：
           </p>
+          <ol>
+            <li><strong>先看系统级事务：</strong>检查到期的定时器、trace 读取器和待命的 GC 标记协程。</li>
+            <li><strong>每 61 轮照顾一次全局队列：</strong>每当 <code>schedtick % 61 == 0</code> 且全局队列有活，强制先从全局领一个，防止两个本地协程来回互醒把全局队列饿死。</li>
+            <li><strong>常规查本地再查全局：</strong>先读当前 P 的 <code>runnext</code> 和本地队列，空了再查全局队列。</li>
+            <li><strong>查网卡就绪事件：</strong>做一次非阻塞 <code>netpoll</code>，把刚收到数据的网络协程捞回来。</li>
+            <li><strong>去别的 P 批量顺活（工作窃取）：</strong>进入自旋的 M 调 <code>stealWork</code> 随机挑别的 P，一次顺走对方本地队列的一半——当场跑一个，剩下的装进自己队列，省去频繁跨 P 抢锁。</li>
+            <li><strong>真没活了才休眠：</strong>准备释放 P 并让线程 M 休眠前后，还会把全局队列、定时器与 netpoll 再复查一遍，防止“刚放进新任务，最后一个工人恰好睡着”的丢唤醒事故。</li>
+          </ol>
 
+          <h3>3.4 <code>execute</code> 真正把任务切上 CPU</h3>
           <p>
-            队列没有工作时，调度器做一次非阻塞 netpoll；再让 spinning M 通过 <code>stealWork</code> 从其他 P 获取工作和 timer。
-            如果仍为空，它准备释放 P 并 park M，但在状态转换前后会重新检查全局/各 P 队列、timer 与 netpoll，避免“工作刚到、所有 worker 却睡了”的丢唤醒。
-          </p>
-
-          <h4>work stealing 为什么取一批而不是只拿一个</h4>
-          <p>
-            <code>runqsteal</code> 通过 <code>runqgrab</code> 尝试从另一个 P 的 local queue 取一半，把其中一个直接返回运行，其余落到自己的 local queue。
-            批量平衡减少频繁跨 P 竞争；随机选择受害 P 和 spinning M 限额则避免所有空闲线程同时扫描造成 CPU 浪费。
-          </p>
-          <p>
-            窃取还要给 runtime 的暂停请求让路。在尝试拿走另一个 P 的 <code>runnext</code> 前，<code>runqgrab</code> 有时会短暂退让，让原 P 先完成本地交接。
-            如果这段退让与 STW 请求重叠，<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/proc.go#L7766-L7786">当前实现会在退让后重新检查 <code>gcwaiting</code></a>，发现暂停请求就放弃这次窃取，让调度器返回暂停处理路径。
-          </p>
-
-          <h3>3.4 <code>execute</code> 才把 runnable 变成 running</h3>
-          <p>
-            选到 G 后，<code>execute</code> 把当前 M 的 <code>curg</code> 指向它、把 G 的 <code>m</code> 指回当前 M，
-            用 CAS 将状态从 <code>_Grunnable</code> 改为 <code>_Grunning</code>，清理等待与抢占标记。在记录 trace 的 GoStart 事件后，它还会处理当前 P 上待执行的安全点回调，最后才用 <code>gogo(&amp;gp.sched)</code> 恢复保存现场。
+            领到 G 以后，<code>execute</code> 把 M 和 G 互相指好，用 CAS 将状态从 <code>_Grunnable</code> 翻成 <code>_Grunning</code>，
+            清掉等待与抢占标记，记下 trace 的启动事件，最后通过汇编函数 <code>gogo(&amp;gp.sched)</code> 切回这个协程上次停下的指令位置继续跑。
+            因为每次恢复都可能落到不同的操作系统线程 M 上，普通业务代码应避免依赖固定线程编号；只有调用绑定线程的 GUI 或 cgo 库时才使用 <code>runtime.LockOSThread</code>。
           </p>
 
           <pre><code class="language-go">mp.curg = gp
@@ -253,29 +224,18 @@ gp.m = mp
 casgstatus(gp, _Grunnable, _Grunning)
 gp.waitsince = 0
 gp.preempt = false
-// profiling、时间片与 trace.GoStart 处理省略
+// 省略采样、时间片与 trace.GoStart
 if mp.p.ptr().runSafePointFn != 0 {
     runSafePointFn()
 }
 gogo(&amp;gp.sched)</code></pre>
-          <span class="source-caption">对应源码（省略非核心处理）：<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/proc.go#L3340-L3402">runtime.execute</a>。</span>
-
-          <p>
-            安全点回调是 runtime 要求某个 P 在安全位置完成的工作。请求可能在 <code>findRunnable</code> 检查之后才到达；此时 M 尚未运行用户 G，抢占请求也可能找不到目标。
-            <code>execute</code> 的这次补查让该 P 在进入用户代码前完成回调，减少等待下一次抢占重试的机会。它位于 GoStart 之后，因为回调可能产生要求 G 已被 trace 记录为 running 的事件。
-            因而下面的 runnable latency 以状态转换为终点；这段随后发生的 runtime 工作需要结合 trace 阅读。
-          </p>
-
-          <p>
-            因为 G 与 M 在这里才绑定，普通业务不应依赖 goroutine identity 对应固定线程。只有确有 thread-local/GUI/cgo 要求时才考虑
-            <code>runtime.LockOSThread</code>，并承担它对调度灵活性的影响。
-          </p>
+          <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/proc.go#L3340-L3402">runtime.execute</a>。</span>
 
           <h2>四、等待、唤醒与抢占</h2>
-          <h3>4.1 阻塞不是停住线程：<code>gopark</code> 与 <code>ready</code></h3>
+          <h3>4.1 阻塞只停协程，不停线程：<code>gopark</code> 与 <code>ready</code></h3>
           <p>
-            goroutine 在 channel、mutex、timer 或 netpoll 上不能继续时，runtime 通过 <code>gopark</code> 保存等待原因，并用 <code>mcall(park_m)</code>
-            切到 M 的 g0 stack 完成状态转换与调度。稍后资源就绪，<code>goready</code> 在 system stack 调用 <code>ready</code>：
+            goroutine 撞上 channel、锁、定时器或 netpoll 等待时，runtime 调用 <code>gopark</code> 写好等待原因，通过 <code>mcall(park_m)</code> 切到 M 的调度栈把 G 改成 <code>_Gwaiting</code>，随后 M 立刻回去找下一个活。
+            等条件满足，另一边调用 <code>goready → ready</code>：
           </p>
 
           <pre><code class="language-go">casgstatus(gp, _Gwaiting, _Grunnable)
@@ -284,35 +244,41 @@ wakep()</code></pre>
           <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L457-L497">gopark 与 goready</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L1133-L1154">ready</a>。</span>
 
           <p>
-            第一篇的 socket 路径正好落在这里：netpoll 把 I/O 就绪的 G 从 waiting 转成 runnable 并注入队列；某个 M/P 以后才会执行它。
-            “I/O 已就绪”不是“handler 已恢复”，中间仍可能存在 runnable latency。
+            第一篇的网络读取就收口在这里：netpoll 把就绪协程改回 <code>_Grunnable</code> 放回队列，真正重新跑起来中间还隔着一次调度排队。
           </p>
 
-          <h3>4.2 抢占保证机会，不保证硬实时</h3>
+          <h3>4.2 抢占防止长计算独占工位</h3>
           <p>
-            长时间不阻塞的 G 不能永远占住 P。所核实快照的 sysmon 在 <code>retake</code> 中观察 P 的 <code>schedtick</code>；同一 tick 超过内部
-            <code>forcePreemptNS = 10ms</code> 会请求 <code>preemptone</code>。它设置 <code>gp.preempt</code> 与 <code>stackguard0 = stackPreempt</code>，
-            支持的平台还会通过 <code>preemptM</code> 请求异步抢占。
+            如果一个协程死循环算个不停、从不主动等待，后台监控线程 <code>sysmon</code> 会在 <code>retake</code> 里盯着每个 P 的 <code>schedtick</code>。
+            同一个时间片连续跑超 <code>forcePreemptNS = 10ms</code>，<code>sysmon</code> 就调 <code>preemptone</code> 挂上抢占标记（<code>gp.preempt</code> 与 <code>stackguard0 = stackPreempt</code>），在支持的平台上还会通过 <code>preemptM</code> 发信号异步打断。
           </p>
-
           <p>
-            连续经 <code>runnext</code> 交接的多个 G 可以共享同一个 <code>schedtick</code>，因此检查的是持续占用的时间片，不是每个 G 各自获得一份新的 10ms。10ms 是当前实现触发检查的阈值，不是 goroutine 的最大运行时，也不是延迟 SLA。信号投递、安全点、runtime 临界区、平台支持、cgo/syscall 与 OS 调度都会影响实际交接。
-            抢占提供公平机会，不能把 Go 变成硬实时系统。
+            经 <code>runnext</code> 连续交接的几个协程会共用同一个 <code>schedtick</code>，所以 10ms 卡的是连续占用时长。
+            受安全点、runtime 临界区、cgo 与操作系统调度影响，10ms 是触发抢占的参考门槛，用来保障基本公平，无硬实时承诺。
           </p>
 
-          <p>
-            暂停协议还必须保证重试能够前进。STW 发起方先登记暂停状态并停止当前及空闲 P，再<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/proc.go#L1657-L1704">释放 <code>sched.lock</code> 后请求其余 P 抢占</a>，让被抢占的线程能够取得这把锁。
-            需要暂停指定 G 的 <code>suspendG</code> 则保留同步抢占标记，并限制异步请求频率：<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/preempt.go#L193-L246">重试间隔从每次 <code>preemptM</code> 返回后开始计算</a>。
-            这对 Windows 尤其重要，因为调用本身可能耗时较长；从调用前计时会使目标刚恢复就再次被暂停。若本轮因限频没有实际发出请求，实现会清除“已有请求”的跟踪记录，使到期后的重试继续发生。诊断暂停延迟时，应同时检查请求、重试和目标到达安全点的过程。
-          </p>
+          <details>
+            <summary>展开看源码细节：窃取退让、执行前安全点回调与 STW 抢占重试</summary>
+            <ul>
+              <li>
+                <strong>窃取时给 STW 让路：</strong>试图偷走别的 P 的 <code>runnext</code> 前，<code>runqgrab</code> 会短暂退让让原 P 完成交接；<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/proc.go#L7766-L7786">快照 <code>553df30b</code> 在退让后复查 <code>gcwaiting</code></a>，一旦发现全局暂停请求就果断放弃窃取。
+              </li>
+              <li>
+                <strong><code>execute</code> 里的安全点补查：</strong>如果安全点回调请求恰好在 <code>findRunnable</code> 检查完后到达，<code>execute</code> 在记完 <code>GoStart</code> 后顺手补跑 <code>runSafePointFn()</code>，避免等下一轮抢占重试。
+              </li>
+              <li>
+                <strong>防自锁的 STW 抢占与重试间隔：</strong>STW 发起方会先<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/proc.go#L1657-L1704">释放 <code>sched.lock</code> 再向其余 P 发抢占</a>，让被抢占线程能拿到锁。暂停单个 G 的 <code>suspendG</code> 则在<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/runtime/preempt.go#L193-L246"><code>preemptM</code> 返回之后才开始计重试间隔</a>（避免 Windows 上耗时较长的调用导致刚恢复又被立刻暂停），被限频跳过时也会清掉待发标记以免卡死重试。
+              </li>
+            </ul>
+          </details>
 
-          <h2 id="evidence">五、用 runnable latency 验证调度假设</h2>
+          <h2 id="evidence">五、用调度排队延迟验证线上猜想</h2>
           <figure class="figure"><img src="../assets/runnable-latency-evidence.png" alt="调度测量工作台：G 经 ready 变为 runnable，再由 execute 进入 running；标尺只覆盖调度排队时间，累计采样直方图、trace 事件顺序与 schedtrace 队列快照提供不同证据" /></figure>
 
-          <h3><code>/sched/latencies:seconds</code> 测量什么</h3>
+          <h3><code>/sched/latencies:seconds</code> 量的是哪一段</h3>
           <p>
-            runtime 内部 <code>sched.timeToRun</code> 的注释把它定义为 G 在 <code>_Grunnable</code> 到 <code>_Grunning</code> 之间的时间分布；
-            <code>runtime/metrics</code> 以累计直方图 <code>/sched/latencies:seconds</code> 暴露。它不包含 G 在 I/O、channel 或 mutex 上的 waiting 时间。<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L1326-L1396">状态转换统计采用采样</a>，并非为每次唤醒记录一个观测值；做窗口告警时应比较两次读取的 bucket 计数差，而不是把进程启动以来的累计分位数当作当前延迟。
+            <code>runtime/metrics</code> 暴露的 <code>/sched/latencies:seconds</code> 对应内部 <code>sched.timeToRun</code>，专门记录 G 从变成 <code>_Grunnable</code> 到真正进入 <code>_Grunning</code> 的排队耗时，不含等网络、等 channel 或等锁的 <code>_Gwaiting</code> 时间。
+            因为它是<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L1326-L1396">按采样累计的直方图</a>，监控告警时要用相邻两个时间点相减算出窗口增量。
           </p>
 
           <pre><code class="language-go">samples := []metrics.Sample{
@@ -322,12 +288,12 @@ wakep()</code></pre>
 }
 metrics.Read(samples)
 histogram := samples[2].Value.Float64Histogram()</code></pre>
-          <span class="source-caption">metric 定义：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/metrics/description.go#L436-L475">scheduler metrics descriptions</a>；内部直方图：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L1021-L1024">sched.timeToRun</a>。</span>
+          <span class="source-caption">指标定义：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/metrics/description.go#L436-L475">scheduler metrics</a>；内部直方图：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L1021-L1024">sched.timeToRun</a>。</span>
 
-          <h3>运行 burst、trace 与 handoff benchmark</h3>
+          <h3>亲手跑一次爆发调度实验</h3>
           <p>
             <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/scheduler_lab_test.go">scheduler_lab_test.go</a>
-            先启动 64 个 goroutine，收齐它们的就绪通知后关闭 <code>release</code> channel，集中释放这批工作。通知发生在接收 <code>release</code> 之前，所以它不保证关闭时所有 G 都已 waiting；哪些 G 实际阻塞、何时变成 runnable，应以 trace 中的事件为准。
+            先启动 64 个协程、收齐就绪回执，再关掉 <code>release</code> channel 一次性放闸。具体哪几个协程真进了等待态、何时转成可运行，打开生成的 <code>scheduler.trace</code> 一目了然。
           </p>
 
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
@@ -339,28 +305,28 @@ go test -bench BenchmarkGoroutineHandoff -benchmem
 GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pre>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>证据</th><th>回答的问题</th><th>不能单独回答</th></tr></thead>
+            <thead><tr><th>工具</th><th>擅长回答</th><th>需要配合其他证据的地方</th></tr></thead>
             <tbody>
-              <tr><td>scheduler metrics</td><td>runnable 数与延迟分布是否长期异常</td><td>哪条具体 G 在哪里等待</td></tr>
-              <tr><td>execution trace</td><td>一段窗口内 G/P/M、unblock、syscall、GC 的时间关系</td><td>长期趋势与低开销常驻监控</td></tr>
-              <tr><td><code>schedtrace</code></td><td>某时刻 P、thread、runq 的粗快照</td><td>精细因果链</td></tr>
-              <tr><td>goroutine profile</td><td>采样时各 G 的栈与 waiting reason</td><td>过去发生过的 runnable 排队</td></tr>
-              <tr><td>CPU profile</td><td>真正运行时 CPU 花在哪</td><td>没拿到 CPU 的 runnable 时间</td></tr>
+              <tr><td>scheduler metrics</td><td>就绪数与排队延迟趋势是否持续走高</td><td>查不到具体哪条协程在排队</td></tr>
+              <tr><td>execution trace</td><td>几秒窗口内 G/P/M、唤醒、syscall 与 GC 的精确因果</td><td>开销偏高，适合按需短窗抓取</td></tr>
+              <tr><td><code>schedtrace</code></td><td>每秒打印一次 P、线程与队列长度的粗快照</td><td>看不到细粒度切换顺序</td></tr>
+              <tr><td>goroutine profile</td><td>抓取瞬间所有协程的调用栈与等待原因</td><td>看不到过去一秒的短暂排队</td></tr>
+              <tr><td>CPU profile</td><td>拿到 CPU 后算力消耗在哪些函数</td><td>看不见没排上 CPU 的干等时长</td></tr>
             </tbody>
           </table></div>
 
-          <h2>六、回到 <code>fetchd</code>：代码该怎样写、告警该怎样看</h2>
+          <h2>六、回到 <code>fetchd</code> 的五条工程法则</h2>
           <ol>
-            <li><strong>并发不是并行。</strong>八个 fetch worker 可以并发等待网络；CPU 阶段仍受 P 与容器 quota 限制。</li>
-            <li><strong>先限制 fan-out，再调调度器。</strong>无界创建 G 会放大内存、队列、连接池和唤醒压力；<code>GOMAXPROCS</code> 不是背压器。</li>
-            <li><strong>waiting 与 runnable 分开告警。</strong>前者通常指向资源依赖，后者指向执行供给或唤醒风暴。</li>
-            <li><strong>不要把 <code>runtime.Gosched</code> 当公平性修复。</strong>它可用于实验或特殊协作；业务代码应明确何时进入等待、谁负责唤醒，以及共享状态怎样同步。</li>
-            <li><strong>从趋势到窗口再到源码。</strong>先用 metrics 找异常时间，再抓 trace，还原具体 G 的状态转换，最后回到函数路径。</li>
+            <li><strong>分清并发等待与并行计算。</strong>八个 worker 可以同时等上游回包，真正做 JSON 编解码时受 P 数量和容器 CPU 限额约束。</li>
+            <li><strong>先给扇出加硬上限，再动调度参数。</strong>无界起协程会把内存、队列、连接池和唤醒一起打爆；用 worker 池或信号量控流量，别拿 <code>GOMAXPROCS</code> 当限流器。</li>
+            <li><strong>把 waiting 和 runnable 分开配告警。</strong>前者多指向下游慢或资源泄漏，后者多指向 CPU 吃紧或唤醒风暴。</li>
+            <li><strong>业务同步靠 channel 和锁，别靠 <code>runtime.Gosched</code>。</strong>让出时间片只适合特定实验，程序正确性要靠明确的等待与唤醒协议。</li>
+            <li><strong>先看指标找异常时段，再抓短窗 trace 对源码。</strong>按“趋势 → 时间线 → 代码路径”三步走，效率最高。</li>
           </ol>
 
           <p>
-            这一篇的可复用结论是：<strong>创建 G ≠ 创建线程，runnable ≠ running，唤醒 ≠ 立刻恢复；G 必须与 M/P 匹配，延迟才能继续向前。</strong>
-            下一篇会放大 <code>fetchd</code> 的 result channel：沿 <code>chansend/chanrecv</code>、<code>sudog</code>、semaphore、mutex 与 select，回答什么时候 channel，什么时候锁，以及背压到底发生在哪里。
+            记住三个分界点：<strong>创建 goroutine 是建任务卡，就绪进入队列还要排号，被唤醒后配齐 M 和 P 才真正往前跑。</strong>
+            <a href="../channels-and-locks/">第四篇</a>放大 <code>fetchd</code> 里的结果 channel，顺着 <code>chansend/chanrecv</code>、<code>sudog</code>、<code>selectgo</code>、<code>Mutex</code> 与 runtime 信号量，讲清什么时候用 channel、什么时候用锁，以及背压究竟卡在什么地方。
           </p>
 
           <h2 id="sources">参考源码与文档</h2>
@@ -382,7 +348,7 @@ GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pr
             <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/scheduler_lab_test.go">fetchd scheduler lab</a></li>
           </ul>
 
-          <nav class="article-pager" aria-label="文章翻页"><a href="../value-semantics/">← 第二篇：值语义</a><a href="../channels-and-locks/">第四篇：channel 与锁 →</a></nav>
+          <nav class="article-pager" aria-label="文章翻页"><a href="../value-semantics/">← 第二篇：赋值与 slice</a><a href="../channels-and-locks/">第四篇：channel 与锁 →</a></nav>
         </section>
       </article></main>
     </div>
@@ -401,7 +367,7 @@ GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pr
         const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 }); headings.forEach((heading) => observer.observe(heading));
       })();
     </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>

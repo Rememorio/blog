@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Go Source Notes VI: Did the Goroutine Stop After Context Cancellation?</title>
-    <meta name="description" content="Chapter VI of Go from Request to Production: trace cancelCtx, propagateCancel, causes, timerCtx, AfterFunc, WithoutCancel, HTTP request contexts, and Server.Shutdown through Go master." />
+    <meta name="description" content="Chapter VI of Go from Request to Production traces cancelCtx, propagateCancel, causes, timerCtx, AfterFunc, WithoutCancel, HTTP request contexts, and Server.Shutdown." />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Go Source Notes VI: Did the Goroutine Stop After Context Cancellation?" />
-    <meta property="og:description" content="Cancellation only closes a signal. Cleanup, joining, and graceful shutdown remain distinct responsibilities." />
+    <meta property="og:description" content="Calling cancel() rings a stop bell; cleanup, joining workers, and graceful server shutdown are three separate responsibilities." />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/cancellation-is-not-completion.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/en/context-cancellation/" />
@@ -15,12 +15,22 @@
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/context-cancellation/" />
     <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/go-runtime/" />
     <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
     <style>
-      .article-body strong { color: var(--navy); font-weight: 900; }
-      .note.route-note { border-color: rgba(31, 119, 123, 0.32); background: rgba(31, 119, 123, 0.1); }
-      .note.route-note strong { color: var(--rose); }
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .reading-contract strong { color: var(--rose); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
       .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
       .source-caption { display: block; margin: -10px 0 24px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
       .article-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 24px; border-top: 1px solid var(--line); }
       .article-pager a { color: var(--teal); font-weight: 800; text-decoration: none; }
       @media (max-width: 760px) {
@@ -29,8 +39,6 @@
         .article-pager { flex-direction: column; }
       }
     </style>
-    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
   </head>
   <body id="top">
     <header class="site-header">
@@ -40,61 +48,55 @@
     </header>
 
     <div class="article-shell">
-      <aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">On this page</div><nav id="toc" class="toc-nav"></nav></aside>
+      <aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">Contents</div><nav id="toc" class="toc-nav"></nav></aside>
       <main class="article-main"><article class="article-card">
         <section class="article-hero">
           <p class="eyebrow">Go from Request to Production · Chapter VI</p>
-          <h1 class="long-title">Did the goroutine stop after <code>context</code> cancellation?</h1>
+          <h1 class="long-title">Did the Goroutine Stop After <code>context</code> Cancellation?</h1>
           <p class="lead">
-            <code>cancel()</code> is like switching on a “please stop” light. It does not kill a worker or wait for the worker to put its
-            tools away. Workers must observe the signal, return, and clean up; their creator must confirm that all of them finished.
-            This chapter turns those four steps into one termination protocol.
+            Calling <code>cancel()</code> rings a stop bell: workers still have to hear it, put down their work, clean up open resources, and check out with whoever spawned them.
+            This chapter wires those four stages into one complete termination protocol—from <code>cancelCtx</code> all the way to <code>Server.Shutdown</code>.
           </p>
-          <div class="meta-line"><span>Source: pinned Go development snapshot</span><span>Route: cancelCtx → timerCtx / AfterFunc → Request.Context → Shutdown</span><span>Lab: context_lab_test.go</span></div>
-          <figure class="hero-image"><img src="../assets/cancellation-is-not-completion.png" alt="Cancellation is not completion in Go: workers begin cleanup after Done closes, an explicit Wait or join proves they exited, and Cause preserves the reason" /></figure>
+          <div class="meta-line"><span>Source: Go development snapshot</span><span>Route: cancelCtx → timerCtx / AfterFunc → Request.Context → Shutdown</span><span>Lab: context_lab_test.go</span></div>
+          <figure class="hero-image"><img src="../assets/cancellation-is-not-completion.png" alt="Separating cancellation from completion in Go: workers begin cleanup after Done closes, an explicit Wait or join confirms they exited, and Cause preserves the reason" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note route-note"><p><strong>Reading goal:</strong> remember one sentence: <code>cancel()</code> sends “please stop”; it does not instantly kill a goroutine or wait for it. Learn to separate termination into four steps: publish the signal, let each worker observe it and return, clean up resources, and wait for all workers to finish.</p></div>
+          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a four-stage shutdown model—signal, worker exit, cleanup, and join—paired with the exact source of <code>cancelCtx</code>, <code>timerCtx</code>, <code>AfterFunc</code>, <code>WithoutCancel</code>, and <code>Server.Shutdown</code>.</p></div>
 
-          <p>
-            The first half teaches the caller's termination protocol; propagation details are then pinned to the <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">pinned Go development snapshot</a> in
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go">context/context.go</a> and
-            <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go">net/http/server.go</a>. Public guarantees come from the
-            <a href="https://pkg.go.dev/context">context documentation</a> and <a href="https://pkg.go.dev/net/http#Server.Shutdown">Server.Shutdown documentation</a>.
-            This is a development snapshot, not a stable-release promise. Field layouts, fallback goroutines, and shutdown polling are current implementation details; callers may rely on the documented behavior of Done, Err, Cause, cancellation propagation, and shutdown.
-          </p>
+          <div class="evidence-note">
+            <p>
+              <strong>Source baseline:</strong> code links are verified against <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go snapshot <code>f043823a</code></a> in <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go">context/context.go</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go">net/http/server.go</a>; public guarantees follow <a href="https://pkg.go.dev/context">context</a> and <a href="https://pkg.go.dev/net/http#Server.Shutdown">Server.Shutdown</a> docs.
+            </p>
+          </div>
 
-          <h2>1. Three More Things Must Happen after Cancel</h2>
+          <h2>1. Three Steps Remain After the Cancel Bell Rings</h2>
           <p>
-            Imagine <code>fetchd</code> is fetching two sites when its 1.5-second deadline expires. The context closes <code>Done()</code>,
-            like a control room switching on a stop light. The workers may still be computing, waiting for the network, or preparing to
-            send a result. Each must observe that light at a blocking point or in a <code>select</code>, then return voluntarily.
+            Picture <code>fetchd</code> fetching two URLs when its 1.5-second deadline fires. Closing <code>Done()</code> broadcasts the stop signal,
+            while workers may still be waiting on sockets, computing, or sending results. Each worker must detect the signal at a blocking point or <code>select</code>,
+            close its response body and timers in <code>defer</code>, and exit while the handler waits on a <code>WaitGroup</code> or results channel to confirm completion.
           </p>
           <p>
-            Before returning, a worker may need to close a response body, stop a timer, or release temporary resources. Finally, the
-            handler that created those workers must confirm that all of them exited. The full sequence is therefore
-            <strong>signal → stop → cleanup → join</strong>, not “cancel equals done.”
+            The complete sequence is <strong>signal → stop → cleanup → join</strong>.
           </p>
           <div class="table-wrap"><table>
-            <thead><tr><th>Stage</th><th>Owner</th><th>Completion signal</th><th>Common misread</th></tr></thead>
+            <thead><tr><th>Stage</th><th>Owner</th><th>Proof of completion</th><th>Common omission</th></tr></thead>
             <tbody>
-              <tr><td>Publish cancellation</td><td>Parent, deadline, or explicit cancel</td><td><code>Done()</code> closed</td><td>The worker has stopped</td></tr>
-              <tr><td>Observe and stop work</td><td>Every worker or blocking API</td><td>Function or goroutine returns</td><td>Checking ctx only once outside the loop</td></tr>
-              <tr><td>Cleanup</td><td>The code that opened the resource</td><td>Body, Conn, timer, and temporary resources released</td><td>Assuming cancel performs cleanup</td></tr>
-              <tr><td>Join</td><td>The goroutine creator</td><td><code>WaitGroup</code>, errgroup, or done channel</td><td>Treating <code>cancel()</code> as Wait</td></tr>
+              <tr><td>Publish signal</td><td>Parent, deadline, or <code>cancel()</code></td><td><code>Done()</code> closed</td><td>Assuming workers vanished immediately</td></tr>
+              <tr><td>Observe &amp; stop</td><td>Each worker and blocking call</td><td>Function returns</td><td>Checking <code>ctx</code> only once before a loop</td></tr>
+              <tr><td>Cleanup</td><td>Code holding Body/Conn/Timer</td><td>Resources closed/stopped</td><td>Expecting <code>cancel()</code> to close sockets</td></tr>
+              <tr><td>Join</td><td>Goroutine creator</td><td><code>WaitGroup</code>, <code>errgroup</code>, or done channel</td><td>Treating <code>cancel()</code> return as a join</td></tr>
             </tbody>
           </table></div>
 
           <p>
-            The table maps each step to the code responsible for it. Context broadcasts “do not begin or continue useless work” over a receive-only channel, but it neither knows what a goroutine is doing nor holds a goroutine handle to wait on.
-            Code that creates a goroutine must define both where it observes cancellation and how the caller waits for it. If a <code>fetchd</code> handler returns while a worker still sends to an abandoned results channel, cancellation alone does not prevent a leak. A bounded buffer solved one specific case in Chapter IV; the general sequence remains cancellation, interruptible blocking, and joining.
+            <code>Context</code> broadcasts “stop doing extra work” over a receive-only channel; it holds neither goroutine handles nor open resources.
+            Whoever writes <code>go</code> owns both the cancellation check and the join.
           </p>
 
-          <h2>2. <code>Context</code> is a tree-shaped query interface, not a data bag</h2>
+          <h2>2. Four Methods on <code>Context</code></h2>
           <p>
-            <code>Context</code> exposes only <code>Deadline</code>, <code>Done</code>, <code>Err</code>, and <code>Value</code>. A derived context points at its parent. Cancellation flows down the tree; Value lookup walks upward.
-            The documentation says not to store contexts in structs, not to pass nil, and not to use Value in place of ordinary parameters. Values are for request-scoped data that crosses APIs, such as a trace ID, not a universal home for timeouts, logger configuration, or optional switches.
+            Cancellation propagates downward from parent to child; <code>Value</code> lookups walk upward. Pass <code>Context</code> as the first parameter for request-scoped lifetimes and cross-boundary metadata such as trace IDs; keep it out of long-lived structs and avoid packing ordinary options into <code>Value</code>.
           </p>
 
           <pre><code class="language-go">type Context interface {
@@ -105,25 +107,19 @@
 }</code></pre>
 
           <p>
-            Closing a channel is a broadcast: any number of waiters observe the same event. Because the channel carries no error value, receivers ask <code>Err()</code> or <code>Cause()</code> for the reason.
-            <code>Done()</code> may return nil to mean “never canceled.” A nil channel disables its select case forever; Background/TODO and <code>WithoutCancel</code> behave this way.
+            Closing a channel wakes every listener simultaneously, and callers inspect <code>Err()</code> or <code>context.Cause(ctx)</code> for the reason.
+            Contexts that never cancel—<code>Background()</code>, <code>TODO()</code>, and <code>WithoutCancel</code>—return a <code>nil</code> channel from <code>Done()</code>, disabling that branch in a <code>select</code>.
           </p>
 
-          <h2 id="cancelctx">3. <code>cancelCtx</code> publishes cancellation and tracks children</h2>
-          <pre><code class="language-text">fetchd's 1.5-second budget expires:
-the context records Err / Cause once and closes Done
-  → a worker observes the signal in a network call or select
-  → the worker closes its response body and returns
-  → the handler gathers every result or waits
-  → only then are all workers known to be finished</code></pre>
+          <h2 id="cancelctx">3. How <code>cancelCtx</code> Propagates Across a Tree</h2>
+          <pre><code class="language-text">fetchd's 1.5s budget expires:
+context records Err / Cause once and closes Done
+  → workers notice the signal in HTTP calls or select
+  → workers close response bodies and exit
+  → handler collects results or waits on WaitGroup
+  → all workers are now proven done</code></pre>
           <p>
-            <code>propagateCancel</code> below explains only how a stop signal reaches a child. It does not clean up a worker's resources
-            or provide a join. First treat <code>cancelCtx</code> as a tree that publishes stop notifications; then read children, timers,
-            and callbacks as implementation branches.
-          </p>
-          <p>
-            <code>cancelCtx</code> embeds its parent. <code>done</code> uses <code>atomic.Value</code> and creates its channel lazily, so a context whose Done method is never requested avoids that allocation. <code>err</code> also uses atomic loads for the hot check; the children map and cause are protected by the mutex.
-            When <code>Err()</code> observes a non-nil error, it normally waits for Done to close before returning. If Done is the shared <code>closedchan</code>, already closed at initialization, the current implementation skips that receive to avoid contention on a process-wide channel lock. Cancellation semantics remain the same.
+            <code>cancelCtx</code> embeds its parent. <code>done</code> initializes lazily via <code>atomic.Value</code> so contexts whose <code>Done()</code> is never touched avoid allocating a channel. <code>err</code> serves hot atomic reads while <code>mu</code> guards <code>children</code> and <code>cause</code>.
           </p>
 
           <pre><code class="language-go">type cancelCtx struct {
@@ -136,13 +132,15 @@ the context records Err / Cause once and closes Done
 }</code></pre>
           <span class="source-caption">Layout and lazy Done: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L432-L477">cancelCtx, Done, and Err</a>.</span>
 
-          <h3>3.1 <code>propagateCancel</code> Has Three Propagation Routes</h3>
+          <h3>3.1 Three registration routes in <code>propagateCancel</code></h3>
           <p>
-            Child construction first checks parent.Done. A parent that never cancels needs no registration; an already-canceled parent synchronously cancels the child. Most parents are a standard <code>*cancelCtx</code> or derive from one, so the child enters <code>parent.children</code> and is recursively canceled later.
-            Before registration, the locked path checks parent.err again: the parent may have canceled after the first check. In that case it cancels the child immediately instead of adding it to an already-cleared map. If a parent offers <code>AfterFunc</code>, the child registers a callback and keeps its unregister function in <code>stopCtx</code>. Only an opaque custom Context needs the fallback goroutine that selects between parent.Done and child.Done.
+            If the parent never cancels, nothing registers; if it already canceled, the child cancels synchronously. Otherwise <code>propagateCancel</code> picks the first matching route:
+            standard <code>*cancelCtx</code> parents add the child to <code>parent.children</code> under lock (rechecking <code>p.err</code> in case the parent just canceled);
+            parents exposing <code>AfterFunc</code> attach a callback and save the unregister handle in <code>stopCtx</code>;
+            opaque custom Contexts fall back to a dedicated goroutine selecting on <code>parent.Done()</code> and <code>child.Done()</code>.
           </p>
 
-          <figure class="figure"><img src="../assets/cancelctx-propagation.png" alt="Cancellation registration station: propagateCancel chooses one route by priority through parentCancelCtx, parent AfterFunc, or a fallback goroutine; the first cancellation stores err and cause, closes Done, cancels children, and optionally calls removeChild. A cancellation signal does not mean task completion" /></figure>
+          <figure class="figure"><img src="../assets/cancelctx-propagation.png" alt="Cancellation registration station: propagateCancel chooses one route by priority through parentCancelCtx, parent AfterFunc, or a fallback goroutine; the first cancellation stores err and cause, closes Done, cancels children, and optionally calls removeChild" /></figure>
 
           <pre><code class="language-go">if p, ok := parentCancelCtx(parent); ok {
     p.mu.Lock()
@@ -173,17 +171,16 @@ go func() {
     case &lt;-child.Done():
     }
 }()</code></pre>
-          <span class="source-caption">Full route: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L480-L550">propagateCancel</a>; parent detection and removal: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L383-L425">parentCancelCtx / removeChild</a>.</span>
+          <span class="source-caption">Propagation and removal: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L480-L550">propagateCancel</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L383-L425">parentCancelCtx / removeChild</a>.</span>
 
           <p>
-            Calling the returned CancelFunc does more than close Done early. It deletes the child from <code>parent.children</code>, or unregisters the parent's AfterFunc; a deadline context also stops its timer. Forgetting cancel can keep the child reachable until the parent itself is canceled.
-            Thus <code>ctx, cancel := context.WithTimeout(...); defer cancel()</code> releases a tree node and timer; it is not merely a redundant second cancellation.
+            Always run <code>defer cancel()</code>: it removes the child from <code>parent.children</code> and stops any timer, keeping long-lived parents from pinning short-lived children in memory.
           </p>
 
-          <h3>3.2 The First Cancellation Fixes This Node's <code>Err</code> and Cause</h3>
+          <h3>3.2 First cancel wins for <code>Err</code> and <code>Cause</code></h3>
           <p>
-            <code>cancelCtx.cancel</code> checks <code>err</code> while holding the lock and returns if it is already set: first cancel wins per node. The first cancellation stores error and cause, closes or publishes the shared closed channel, recursively cancels every child, and clears the map.
-            If the parent cancels first, a child inherits the parent cause. If the child records a local cause first, the later parent cause does not overwrite it.
+            The first cancellation on a node fixes its <code>err</code> and <code>cause</code>; later calls return immediately. A parent canceling first hands its cause down; a child canceling first with a local cause keeps that local cause.
+            <code>Err()</code> stays strictly <code>context.Canceled</code> or <code>context.DeadlineExceeded</code> while <code>Cause(ctx)</code> carries domain diagnostics (sanitize before echoing to external clients).
           </p>
 
           <pre><code class="language-go">parent, cancelParent := context.WithCancelCause(context.Background())
@@ -195,39 +192,16 @@ cancelParent(errClient)
 context.Cause(parent) // errClient
 context.Cause(child)  // errWorker</code></pre>
 
+          <h3 id="deadline">3.3 <code>timerCtx</code>, <code>AfterFunc</code>, and <code>WithoutCancel</code></h3>
           <p>
-            <code>ctx.Err()</code> deliberately stays small and stable: it returns only <code>context.Canceled</code> or <code>context.DeadlineExceeded</code>. <code>Cause(ctx)</code> carries the domain reason.
-            Production logs and response mapping can record both: Err classifies the lifecycle; Cause explains “client disconnected,” “upstream budget exhausted,” or “worker validation failed.” Do not place a sensitive payload in a cause and reflect it indiscriminately to clients.
+            <strong><code>timerCtx</code>:</strong> <code>WithDeadlineCause</code> skips creating a timer when the parent deadline is already earlier; otherwise it arms <code>time.AfterFunc</code> to cancel on expiry and stops the timer immediately on manual cancel.
+          </p>
+          <p>
+            <strong><code>context.AfterFunc(ctx, f)</code>:</strong> arbitrates between preventing start (<code>stop() == true</code>) and launching <code>go f()</code> (<code>stop() == false</code>) with one <code>sync.Once</code>.
+            Crucially, <strong><code>stop()</code> returns immediately without waiting for <code>f</code> to finish.</strong> Join on your own <code>done</code> channel whenever completion matters (with multiple callers of <code>stop</code>, track whether <code>f</code> actually started).
           </p>
 
-          <h3 id="deadline">3.3 <code>timerCtx</code> Turns a Deadline into One Cancellation</h3>
-          <p>
-            <code>WithDeadlineCause</code> first compares the parent deadline. When the parent is earlier, it returns a WithCancel child instead of adding a later timer. Otherwise it creates <code>timerCtx</code>, registers it in the parent tree, and uses <code>time.AfterFunc</code> to cancel with <code>DeadlineExceeded</code> and the supplied cause.
-            Manual cancellation delegates to cancelCtx, removes the child, stops the timer, and clears the pointer.
-          </p>
-
-          <pre><code class="language-go">type timerCtx struct {
-    cancelCtx
-    timer *time.Timer
-    deadline time.Time
-}
-
-func (c *timerCtx) cancel(removeFromParent bool, err, cause error) {
-    c.cancelCtx.cancel(false, err, cause)
-    if removeFromParent { removeChild(c.cancelCtx.Context, c) }
-    c.mu.Lock()
-    if c.timer != nil { c.timer.Stop(); c.timer = nil }
-    c.mu.Unlock()
-}</code></pre>
-          <span class="source-caption"><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L624-L693">WithDeadlineCause and timerCtx</a>.</span>
-
-          <h3>3.4 <code>AfterFunc</code> Stop Wins Only the “May It Start?” Race</h3>
-          <p>
-            <code>context.AfterFunc(ctx, f)</code> subscribes through an embedded cancelCtx and uses one <code>sync.Once</code> to decide between “stop prevents the call” and “cancel starts <code>go f()</code>.”
-            A true stop result means f was prevented from starting. False means f has started or the association had already been stopped. The example below has only one caller of stop. With several callers, false can also mean another caller successfully prevented f, so it cannot justify an unconditional wait on done. The easy-to-miss API sentence is: <strong>stop does not wait for f to complete</strong>.
-          </p>
-
-          <figure class="figure"><img src="../assets/timer-afterfunc-boundary.png" alt="Deadline clock and callback selector: timerCtx installs a timer according to the parent deadline and cancellation state; context.AfterFunc uses sync.Once to choose between stop preventing the callback and cancellation starting go f. A false stop result can also mean already stopped; callback completion requires an explicit wait" /></figure>
+          <figure class="figure"><img src="../assets/timer-afterfunc-boundary.png" alt="Deadline clock and callback selector: timerCtx installs a timer according to the parent deadline and cancellation state; context.AfterFunc uses sync.Once to choose between stop preventing the callback and cancellation starting go f; callback completion requires an explicit wait" /></figure>
 
           <pre><code class="language-go">stop := context.AfterFunc(ctx, func() {
     close(started)
@@ -240,14 +214,8 @@ if !stop() {
 }</code></pre>
 
           <p>
-            Multiple AfterFuncs on one context are independent and have no ordering guarantee. Each f runs in its own goroutine. If it takes a lock, a caller must not hold that lock while waiting for done, or it can deadlock itself.
-            AfterFunc is useful for waking a wait wrapped by <code>sync.Cond</code> or a system call, or triggering light cleanup. A complex lifecycle still needs one coordinating goroutine and an explicit wait for completion.
-          </p>
-
-          <h3>3.5 <code>WithoutCancel</code> Cuts the Control Plane and the Deadline</h3>
-          <p>
-            <code>context.WithoutCancel(parent)</code> still delegates Value lookup, but Deadline reports none, Done returns nil, and Err and Cause return nil. It does not ignore one cancellation; it severs parent cancellation and deadline completely.
-            That can fit a short audit or delivery after a request returns, but the detached context should immediately receive a new bounded timeout, and process-lifecycle code must wait for the work. Otherwise a request leak becomes a process leak.
+            <strong><code>context.WithoutCancel(parent)</code>:</strong> keeps <code>Value</code> lookup while completely detaching parent cancellation and deadlines (<code>Done()</code> becomes <code>nil</code>).
+            Useful for a short post-response audit write, provided you immediately add a bounded timeout and track it under process shutdown:
           </p>
 
           <pre><code class="language-go">detached := context.WithoutCancel(r.Context())
@@ -255,10 +223,31 @@ auditCtx, cancel := context.WithTimeout(detached, 2*time.Second)
 defer cancel()
 return writeAudit(auditCtx, event)</code></pre>
 
-          <h2 id="http">4. Where an HTTP Request Context Closes</h2>
+          <details>
+            <summary>Under the hood: <code>timerCtx</code> layout and skipping lock contention on shared <code>closedchan</code></summary>
+            <p>
+              After reading a non-nil error, <code>cancelCtx.Err()</code> normally receives from <code>Done</code> to guarantee ordering; when <code>Done</code> points to the pre-closed shared <code>closedchan</code>, the runtime skips that receive to avoid process-wide channel lock contention. See <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L624-L693">WithDeadlineCause and timerCtx</a>.
+            </p>
+            <pre><code class="language-go">type timerCtx struct {
+    cancelCtx
+    timer    *time.Timer
+    deadline time.Time
+}
+
+func (c *timerCtx) cancel(removeFromParent bool, err, cause error) {
+    c.cancelCtx.cancel(false, err, cause)
+    if removeFromParent { removeChild(c.cancelCtx.Context, c) }
+    c.mu.Lock()
+    if c.timer != nil { c.timer.Stop(); c.timer = nil }
+    c.mu.Unlock()
+}</code></pre>
+          </details>
+
+          <h2 id="http">4. HTTP Request Cancellation and <code>Server.Shutdown</code></h2>
           <p>
-            The HTTP/1 server first creates a connection context. Each <code>readRequest</code> derives another <code>context.WithCancel(ctx)</code> and stores its cancel function in the response. The documentation guarantees cancellation of an incoming request context when the client's connection closes, an HTTP/2 request is canceled, or <code>ServeHTTP</code> returns.
-            In HTTP/1, the implementation calls <code>w.cancelCtx()</code> immediately after the handler returns. EOF or a real connection-reader failure also cancels the connection context. The short idle-probe timeout used to release connection buffers between requests is an exception: it only means no data arrived yet. Canceling the parent there would give later requests on the reused connection an already-canceled context.
+            <code>conn.serve</code> creates a connection context and <code>readRequest</code> derives a per-request context whose cancel function lives inside <code>response</code>.
+            When the client disconnects, an HTTP/2 stream cancels, or <code>ServeHTTP</code> returns, <code>w.cancelCtx()</code> closes the request's <code>Done()</code> channel.
+            (The 50 ms idle-buffer probe timeout is explicitly exempted so reused connections keep their parent context intact.)
           </p>
 
           <pre><code class="language-go">ctx, cancelCtx := context.WithCancel(ctx)
@@ -267,23 +256,17 @@ w = &amp;response{cancelCtx: cancelCtx, req: req, /* ... */}
 
 serverHandler{c.server}.ServeHTTP(w, w.req)
 w.cancelCtx()</code></pre>
-          <span class="source-caption">Read errors and the idle-probe exception: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L868-L907">handleReadErrorLocked</a>; request context construction: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">readRequest</a>; cancellation after return: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2204-L2231">conn.serve</a>.</span>
+          <span class="source-caption">Idle-probe exception: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L868-L907">handleReadErrorLocked</a>; request context: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">readRequest</a>; post-handler cancel: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2204-L2231">conn.serve</a>.</span>
 
+          <h3>4.1 <code>Server.Shutdown</code> waits for active handlers without canceling them</h3>
           <p>
-            Workers created inside a handler should not save the request context and continue indefinitely after return. The handler should stop accepting work, cancel children, wait for workers or its errgroup, and only then return. The request cancellation triggered by return is a final stop signal, not proof that workers exited.
-            Conversely, client disconnect may close Done early, but when the network stack observes that disconnect depends on protocol and I/O state. It is not a millisecond heartbeat.
-          </p>
-
-          <h3>4.1 <code>Server.Shutdown</code> Waits for Active Work; It Does Not Interrupt It</h3>
-          <p>
-            Shutdown marks the server, closes listeners so Serve returns <code>ErrServerClosed</code>, starts <code>RegisterOnShutdown</code> callbacks concurrently, and waits for listener goroutines. It then closes idle connections and polls active connections until they return to idle, using a timer whose base starts at 1 ms, doubles to a 500 ms cap, and adds up to roughly 10% jitter.
-            The context passed to Shutdown only limits how long Shutdown waits. It does not become the parent of active requests and does not cancel their handlers.
+            <code>Server.Shutdown(ctx)</code> marks shutdown, closes listeners (making <code>Serve</code> return <code>ErrServerClosed</code>), launches <code>RegisterOnShutdown</code> callbacks concurrently, and closes idle connections.
+            It then polls active connections on an exponential backoff timer (1 ms up to 500 ms plus ~10% jitter) until all active handlers return to idle or <code>ctx</code> expires.
           </p>
 
           <figure class="figure"><img src="../assets/http-context-shutdown.png" alt="Two independent HTTP lifecycle stations: connection cancellation or ServeHTTP returning closes request Done; the application can cancel children and wait for workers before returning. Server.Shutdown closes listeners and idle connections and waits for active connections to become idle without interrupting active handlers; the application must wait for hijacked connections and callback completion itself" /></figure>
 
-          <pre><code class="language-go">// HTTP/1 and HTTP/2 path summary; polling interval calculation omitted
-func (s *Server) Shutdown(ctx context.Context) error {
+          <pre><code class="language-go">func (s *Server) Shutdown(ctx context.Context) error {
     s.inShutdown.Store(true)
     s.mu.Lock()
     lnerr := s.closeListenersLocked()
@@ -303,14 +286,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
           <span class="source-caption"><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3373-L3436">Shutdown</a> and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3452-L3477">closeIdleConns</a>.</span>
 
           <p>
-            Hijacked connections, including common WebSocket paths, are outside Shutdown's close-and-wait set. <code>RegisterOnShutdown</code> starts protocol-specific notification, but its callback is itself a goroutine and Shutdown does not wait for it. Applications need their own connection/session registry and broadcast-plus-join protocol.
-            The main goroutine must also wait for Shutdown; it cannot exit the process as soon as ListenAndServe returns ErrServerClosed.
+            Three production boundaries to wire up yourself: first, the <code>ctx</code> passed to <code>Shutdown</code> only bounds how long shutdown waits (wire <code>Server.BaseContext</code> if you also want to cancel in-flight handlers).
+            Second, hijacked connections (such as WebSockets) and <code>RegisterOnShutdown</code> callbacks run outside <code>Shutdown</code>'s wait loop—track and join them in your own registry.
+            Third, wait for <code>Shutdown</code> to return before letting <code>main</code> exit after <code>ListenAndServe</code> returns <code>ErrServerClosed</code>.
           </p>
 
-          <h2 id="evidence">5. The Lab Separates Signal, Stop, and Join</h2>
+          <h2 id="evidence">5. Deterministic Labs Separating Signal from Completion</h2>
           <p>
-            <a href="https://github.com/Rememorio/blog/blob/53621b3239303c5a8ed9a593b6f48b747b0ad395/go-runtime/examples/fetchd/context_lab_test.go">context_lab_test.go</a>
-            uses <code>testing/synctest</code> to prove deterministically that a worker may still be blocked in cleanup after cancel returns. It completes only after cleanup is released and the test joins it. A second test starts an AfterFunc callback behind a channel; stop then returns false immediately, while explicit done alone signals completion.
+            <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/context_lab_test.go">context_lab_test.go</a>
+            uses <code>testing/synctest</code> to confirm three facts with zero sleeps: a worker can stay blocked in cleanup after <code>cancel()</code> returns until explicitly released and joined; <code>stop()</code> on an already-started <code>AfterFunc</code> returns <code>false</code> immediately while <code>done</code> confirms completion; and an instrumented listener proves <code>Server.Shutdown</code> waits for active handlers to finish.
           </p>
 
           <pre><code class="language-go">cancel()
@@ -326,35 +310,30 @@ close(cleanupRelease)
 synctest.Wait()
 &lt;-workerDone</code></pre>
 
-          <p>
-            The integration test wraps a listener whose Close method signals exactly when Shutdown has closed it. While the handler's release channel remains open, Shutdown must not return. Once released, the request, Shutdown, and Serve finish with success, nil, and ErrServerClosed respectively.
-            The test never “sleeps 50 ms and hopes.” A two-second timer exists only as a failure guard.
-          </p>
-
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
 go test -run 'Test(Cancel|Timeout|AfterFunc|ServerShutdown)' -count=20
 go test ./...
 go test -race ./...
 go vet ./...</code></pre>
 
-          <h2>6. The <code>fetchd</code> Termination Checklist</h2>
+          <h2>6. Eight Termination Rules Back in <code>fetchd</code></h2>
           <ol>
-            <li><strong>Accept ctx at an entry; do not retain it at an exit.</strong> Context represents a call-chain lifetime, not a cacheable dependency.</li>
-            <li><strong>Create a join whenever you create a goroutine.</strong> Prefer an errgroup or WaitGroup; cancel alone has no completion semantics.</li>
-            <li><strong>Every blocking point can observe cancellation.</strong> Pass ctx to network APIs, select around channel operations, and check long loops.</li>
-            <li><strong>Always call the CancelFunc.</strong> Even if the parent will cancel later, remove the child and stop its timer promptly.</li>
-            <li><strong>Err classifies; Cause explains.</strong> The first cause is diagnostic evidence, but it must not leak sensitive data.</li>
-            <li><strong>An AfterFunc callback owns a completion signal.</strong> If stop returns false and completion matters, join it explicitly.</li>
-            <li><strong>Reintroduce a budget after WithoutCancel.</strong> Detached work belongs to process lifetime and must still be bounded.</li>
-            <li><strong>Shutdown order is stop ingress, notify background work, wait for active work, then exit.</strong> WebSockets and hijacked connections require their own registry and join.</li>
+            <li><strong>Pass <code>ctx</code> in as the first argument; keep it out of structs.</strong></li>
+            <li><strong>Pair every <code>go</code> statement with a <code>WaitGroup</code> or <code>errgroup</code> join.</strong></li>
+            <li><strong>Wire cancellation into every blocking point.</strong> Forward <code>ctx</code> to I/O, select on <code>ctx.Done()</code> around channels, and poll <code>ctx.Err()</code> in long loops.</li>
+            <li><strong>Always <code>defer cancel()</code></strong> to detach tree nodes and stop timers right away.</li>
+            <li><strong>Classify with <code>Err</code> and diagnose with <code>Cause</code></strong> while sanitizing external error messages.</li>
+            <li><strong>Give <code>AfterFunc</code> callbacks their own <code>done</code> channel</strong> when callers need to wait for completion.</li>
+            <li><strong>Wrap <code>WithoutCancel</code> with a fresh timeout and process-level join.</strong></li>
+            <li><strong>Shut down in order:</strong> stop ingress → signal long-lived sessions and background tasks → wait for active work and callbacks → exit <code>main</code>.</li>
           </ol>
 
           <p>
-            The reusable conclusion is: <strong>context only propagates cancellation state and reason; code that opens a resource must still clean it up, and code that starts a goroutine must still use a <code>WaitGroup</code>, errgroup, or done channel to prove it exited.</strong>
-            The next chapter asks where those workers and request objects go: from escape analysis and size classes through mcache, GC mark assist, write barriers, and observable allocation pressure.
+            Core takeaway: <strong><code>context</code> propagates stop signals and causes; resource owners handle cleanup, and goroutine creators join exit explicitly.</strong>
+            <a href="../escape-allocation-gc/">Chapter VII</a> follows these same request structs and slices into memory—escape analysis, per-P <code>mcache</code> allocation, concurrent GC, and mark assists.
           </p>
 
-          <h2 id="sources">Source and documentation</h2>
+          <h2 id="sources">Source and Documentation</h2>
           <ul class="source-list">
             <li><a href="https://pkg.go.dev/context">context package documentation</a></li>
             <li><a href="https://go.dev/blog/context">Go Concurrency Patterns: Context</a></li>
@@ -366,10 +345,10 @@ go vet ./...</code></pre>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">HTTP request context construction</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2010-L2231">connection and request cancellation</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3373-L3477">Server.Shutdown and idle-connection polling</a></li>
-            <li><a href="https://github.com/Rememorio/blog/blob/53621b3239303c5a8ed9a593b6f48b747b0ad395/go-runtime/examples/fetchd/context_lab_test.go">fetchd context lifecycle lab</a></li>
+            <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/context_lab_test.go">fetchd context lifecycle lab</a></li>
           </ul>
 
-          <nav class="article-pager" aria-label="Article navigation"><a href="../abstraction-boundaries/">← Chapter V: abstraction boundaries</a><a href="../escape-allocation-gc/">Chapter VII: memory and GC →</a></nav>
+          <nav class="article-pager" aria-label="Article navigation"><a href="../abstraction-boundaries/">← Chapter V: Abstraction Boundaries</a><a href="../escape-allocation-gc/">Chapter VII: Memory &amp; GC →</a></nav>
         </section>
       </article></main>
     </div>
@@ -388,7 +367,7 @@ go vet ./...</code></pre>
         const observer = new IntersectionObserver((entries) => { const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top); if (visible[0]) activate(visible[0].target.id); }, { rootMargin: "-20% 0px -72% 0px", threshold: 0 }); headings.forEach((heading) => observer.observe(heading));
       })();
     </script>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
-  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
   </body>
 </html>
