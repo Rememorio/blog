@@ -1,175 +1,197 @@
-<!doctype html><html lang="zh-CN"><head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OpenClaw 源码阅读（七）：多 Agent 怎样委派、继承与交付</title>
-  <meta name="description" content="拆开 OpenClaw 的配置级 Agent、原生 subagent 与 ACP harness，读懂 sessions_spawn 的身份、上下文、workspace、工具权限、完成回流、线程绑定与取消边界。" />
-  <meta name="theme-color" content="#f5f1e8" /><meta property="og:title" content="OpenClaw 源码阅读（七）：多 Agent 怎样委派、继承与交付" /><meta property="og:type" content="article" /><meta property="og:image" content="../assets/multi-agent-topologies.png" />
-  <link rel="canonical" href="https://rememorio.github.io/blog/openclaw/zh/multi-agent/" /><link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/openclaw/zh/multi-agent/" /><link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/openclaw/en/multi-agent/" /><link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/openclaw/" />
-  <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" /><link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" /><link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-</head><body id="top">
-  <header class="site-header"><a class="brand" href="../../../zh/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a><nav class="local-nav"><a href="../">OpenClaw 系列</a><a href="../security-boundaries/">上一篇</a><a href="../always-on-recovery/">下一篇</a><a href="#sources">参考源码</a></nav><nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a class="active" href="./" lang="zh-CN">中文</a><a href="../../en/multi-agent/" lang="en">English</a></span></nav></header>
-  <div class="article-shell"><aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside><main class="article-main"><article class="article-card">
-    <section class="article-hero">
-      <p class="eyebrow">OpenClaw 源码阅读 · 第七篇</p><h1>多 Agent 怎样委派、继承与交付</h1>
-      <p class="lead">OpenClaw 有三种“再开一个 Agent”：binding 可以把新消息交给另一套长期配置，<code>sessions_spawn</code> 可以创建原生子会话，ACP 则把任务交给外部 harness。读源码时要分别确认谁创建会话、子任务能看到哪些内容、能使用哪些工具，以及结果最终由谁发给用户。</p>
-      <div class="meta-line"><span>系列 7 / 8</span><span>源码快照：f4e3844</span><span>主题：delegation · inheritance · delivery</span><span>前置：安全边界</span></div>
-      <nav class="series-strip"><a href="../overview/"><strong>01</strong> 主线</a><a href="../gateway/"><strong>02</strong> Gateway</a><a href="../routing-sessions/"><strong>03</strong> 路由</a><a href="../context-memory/"><strong>04</strong> 上下文</a><a href="../capability-assembly/"><strong>05</strong> 能力</a><a href="../security-boundaries/"><strong>06</strong> 安全</a><span class="series-current"><strong>07</strong> 多 Agent</span><a href="../always-on-recovery/"><strong>08</strong> 常驻恢复</a></nav>
-      <figure class="hero-image"><img src="../assets/multi-agent-topologies.png" alt="OpenClaw 多 Agent 的三种拓扑：binding 按 agentId 选择拥有独立 workspace、agentDir 与 sessions 的配置级 Agent；sessions_spawn 创建带 runId 和 childSessionKey 的原生子会话；ACP 把会话交给 acpx 等外部 harness" /></figure>
-    </section>
-    <section class="article-body">
-      <p>先设一个具体场景。主 Agent 正在处理“阅读仓库、跑测试、给出修复建议”：源码检索可以并行，测试可能很慢，最终回复却必须保留当前对话的语气、权限和目标。如果把每个并行工作者都当成一个完整 Agent，就会复制过多长期状态；如果让子任务直接向 Discord 发消息，又会绕过父会话对输出的整合与目标选择；如果把 Claude Code 之类外部 runtime 当成原生 subagent，则会误判工具、登录与 filesystem 的所有权。</p>
-      <p>OpenClaw 的做法是先区分拓扑，再定义继承。配置级 Agent 是长期身份边界；native subagent 是父任务创建的一次受控 child run；ACP session 是 OpenClaw 管理路由和生命周期、但由外部 harness 执行的会话。三者都可能表现成“另一个模型在工作”，源码契约却不相同。</p>
-      <div class="note"><p><strong>阅读契约。</strong>读完后你应该能回答：binding 与 delegation 有什么区别；<code>sessions_spawn</code> 为什么立刻返回；<code>isolated</code> 和 <code>fork</code> 复制什么；<code>workspace</code> 与 <code>cwd</code> 为何不是一回事；普通继承与显式委派授权怎样限制子任务工具面；<code>sessions_send</code> 为什么不等于向用户发消息；完成通知如何在 wake、handoff 与 durable queue 之间切换；以及何时该选 native subagent、何时该选 ACP。</p></div>
-      <p><strong>源码依据。</strong>本文按 <a href="https://github.com/openclaw/openclaw/commit/f4e384450c45656b76ce9f8831117a5bd94b9bcc">f4e3844</a> 核实创建、权限继承、结果交付与会话访问。任务拆分和模型选择属于工程建议；工具授权、完成通知与持久状态以所引源码为准。</p>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenClaw 源码阅读（七）：派给其他 Agent 或子代理干活：隔离、继承与回传</title>
+  <meta name="description" content="拆开 OpenClaw 的配置级 Agent、原生子代理与外部 ACP 运行时，看懂 sessions_spawn 的隔离边界、上下文与工具继承、以及结果回传流程。" />
+  <meta name="theme-color" content="#f5f1e8" />
+  <meta property="og:title" content="OpenClaw 源码阅读（七）：派给其他 Agent 或子代理干活：隔离、继承与回传" />
+  <meta property="og:type" content="article" />
+  <meta property="og:image" content="../assets/multi-agent-topologies.png" />
+  <link rel="canonical" href="https://rememorio.github.io/blog/openclaw/zh/multi-agent/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/openclaw/zh/multi-agent/" />
+  <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/openclaw/en/multi-agent/" />
+  <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/openclaw/" />
+  <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+  <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+  <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
+</head>
+<body id="top">
+  <header class="site-header">
+    <a class="brand" href="../../../zh/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a>
+    <nav class="local-nav"><a href="../">OpenClaw 系列</a><a href="../security-boundaries/">上一篇</a><a href="../always-on-recovery/">下一篇</a><a href="#sources">参考源码</a></nav>
+    <nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a class="active" href="./" lang="zh-CN">中文</a><a href="../../en/multi-agent/" lang="en">English</a></span></nav>
+  </header>
+  <div class="article-shell">
+    <aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside>
+    <main class="article-main">
+      <article class="article-card">
+        <section class="article-hero">
+          <p class="eyebrow">OpenClaw 源码阅读 · 第七篇</p>
+          <h1>派给其他 Agent 或子代理干活：隔离、继承与回传</h1>
+          <p class="lead">OpenClaw 里“找另一个 Agent 干活”有三种完全不同的关系：入口绑定把外部消息分给另一套长期配置，<code>sessions_spawn</code> 派出一个受控的原生子会话，ACP 则把执行交给外部编码代理。读懂每条路的关键在于问清四件事：谁拉起会话、子任务能读多少历史、工具权限怎么算，以及干完以后结果交回给谁。</p>
+          <div class="meta-line"><span>系列 7 / 8</span><span>源码快照：762aa00</span><span>主题：多 Agent · 隔离 · 继承 · 回传</span><span>前置：安全边界</span></div>
+          <nav class="series-strip"><a href="../overview/"><strong>01</strong> 主线</a><a href="../gateway/"><strong>02</strong> Gateway</a><a href="../routing-sessions/"><strong>03</strong> 路由</a><a href="../context-memory/"><strong>04</strong> 上下文</a><a href="../capability-assembly/"><strong>05</strong> 能力装配</a><a href="../security-boundaries/"><strong>06</strong> 安全边界</a><span class="series-current"><strong>07</strong> 多 Agent</span><a href="../always-on-recovery/"><strong>08</strong> 常驻恢复</a></nav>
+          <figure class="hero-image">
+            <img src="../assets/multi-agent-topologies.png" alt="OpenClaw 三种多 Agent 拓扑：binding 按 agentId 选择拥有独立 workspace、agentDir 和会话的配置级 Agent；sessions_spawn 创建带 runId 和 childSessionKey 的原生子会话或 ACP 外部会话" />
+            <figcaption>入口绑定管“外部消息归谁接”，<code>sessions_spawn</code> 管“父会话把活派给谁干并把结果接回来”。</figcaption>
+          </figure>
+        </section>
 
-      <h2>一、三种多 Agent 方式怎样建立关系</h2>
-      <h3>1.1 配置级 Agent、Native Subagent 与 ACP 的区别</h3>
-      <div class="table-wrap"><table><thead><tr><th>拓扑</th><th>谁创建/选择</th><th>主要状态边界</th><th>适合的问题</th></tr></thead><tbody>
-        <tr><td>配置级 Agent</td><td>静态配置与 channel binding</td><td>独立 workspace、agentDir、auth/model registry、session store</td><td>长期 persona、不同账号或不同信任域</td></tr>
-        <tr><td>Native subagent</td><td>父会话调用 <code>sessions_spawn</code></td><td>新的 child session 与 run；OpenClaw 原生工具/策略</td><td>一次对话内可并行、可收敛的委派任务</td></tr>
-        <tr><td>ACP harness</td><td><code>sessions_spawn(runtime="acp")</code> 或 ACP control surface</td><td>OpenClaw 管路由/绑定/交付，外部 harness 管执行语义</td><td>Claude Code、Gemini CLI、OpenCode 等外部 agent runtime</td></tr>
-      </tbody></table></div>
-      <p>第一类不是“子任务”。binding 在消息入口按 channel、account、peer 或 guild 等条件选出 <code>agentId</code>，然后像前几篇讲的那样解析 sessionKey。第二类才是 delegation：一个已经运行的 Agent 创建 child session，把有限任务和运行契约交给它。第三类虽然也能由 <code>sessions_spawn</code> 发起，但 child 的真实执行器在 ACP backend 之后。</p>
-      <p>这个区分会决定后面所有判断。你不能拿 binding 的隔离承诺解释一次 spawn，也不能拿 native subagent 的 tool policy 推断 ACP harness 内部有哪些工具。</p>
+        <section class="article-body">
+          <p>设想一个常见需求：主 Agent 正在帮用户“查仓库代码、跑单测、给修复方案”。代码检索可以并行查几个目录，测试要跑好几分钟，最终回答又必须保持当前对话的语气、权限和回复目标。如果为每个临时帮手都建一套完整长期 Agent，会复制过多无关状态；如果让子任务直接往 Discord 发消息，又会跳过父会话的整合；如果把 Claude Code 这类外部运行时当成原生子代理，则会错判它的工具集、登录态和文件边界。</p>
+          <p>OpenClaw 先把三种关系拆干净，再分别规定继承和回传：配置级 Agent 划出长期身份边界，原生子代理是父回合派出的受控子任务，ACP 会话则由 OpenClaw 负责路由与交付、由外部运行时负责执行。</p>
 
-      <h3>1.2 配置级 Agent 拥有独立 workspace、认证与会话</h3>
-      <p>一个配置级 Agent 不只是一条不同的 system prompt。它有自己的 workspace，用来加载 <code>AGENTS.md</code>、<code>SOUL.md</code>、<code>USER.md</code> 与 memory；有自己的 <code>agentDir</code>，承载认证 profile、模型目录等状态；还有按 agent 划分的 session store。官方多 Agent 文档明确警告不要复用同一个 <code>agentDir</code>，因为这样会混合 credentials 与模型状态。</p>
-      <p>workspace 也不是安全沙箱。它首先是工作目录与 bootstrap 来源；是否进容器、能访问哪些 host path，要继续由上一篇的 sandbox 与 filesystem policy 决定。相反，一些 plugin-owned store 若实现时没有显式 agent scope，仍可能是 Gateway 全局状态，不能因为页面上显示两个 Agent 就自动推断所有插件数据已经分区。</p>
-      <p>因此需要长期人格、不同登录身份或不同收件箱时，用配置级 Agent；只是希望把一次搜索并行出去时，不要复制一整套 persona。</p>
+          <div class="note evidence-note">
+            <p><strong>源码快照：</strong>本文对应 OpenClaw 提交 <a href="https://github.com/openclaw/openclaw/commit/762aa006f9482f44d7975efe9cef2679d498c885"><code>762aa00</code></a>（2026-11-26），涵盖 <code>sessions_spawn</code>、<code>delegateToolsTo</code> 显式委派、可见与隐藏子会话策略区分、<code>sessions_send</code> 与完成回传登记。</p>
+          </div>
 
-      <h3>1.3 Binding 只选择外部消息的处理者</h3>
-      <p>binding 的职责是确定“这条外部消息一开始属于谁”。例如 Discord account A 进 <code>agentId=ops</code>，Telegram account B 进 <code>agentId=personal</code>。选中后，后续 sessionKey、bootstrap、auth 与 tool policy 都围绕该 Agent 计算。</p>
-      <p>binding 不创建 parent/child 边，不返回 runId，也没有完成结果回流。多条绑定命中优先级属于 routing 规则；subagent 的可见性、取消与 announce 则沿 spawn tree 判断。把两者混在一起，会导致一个常见误配：为了并行任务新建完整 Agent，却没有建立任何能把结果送回当前 requester 的生命周期关系。</p>
+          <h2>一、三种多 Agent 关系怎么建立</h2>
 
-      <h3>1.4 sessions_spawn 返回 runId 与 childSessionKey</h3>
-      <figure class="hero-image"><img src="../assets/multi-agent-inheritance.png" alt="isolated 与 fork 是互斥的上下文来源；普通继承中的工具权限另从父级有效工具经策略收窄进入子会话，workspace 与 cwd 分开" /><figcaption>图中展示普通继承，并以启用 sandbox 的子会话为例；启用与否由配置和 required 要求决定。复制历史本身不会增加权限；显式 delegateToolsTo 授权的条件见 2.4 节。</figcaption></figure>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-spawn-tool.ts#L169"><code>sessions-spawn-tool.ts</code></a> 接收任务描述、目标 agent/model、<code>cwd</code>、timeout、thread/mode、cleanup、sandbox 与 context 等字段。真正的执行在后台继续；成功响应是 <code>accepted</code>，核心字段是 <code>runId</code> 与 <code>childSessionKey</code>。</p>
-      <pre><code class="language-json">{
+          <h3>1.1 配置级 Agent、原生子代理和 ACP 运行时</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>方式</th><th>怎么启动</th><th>主要隔离边界</th><th>适用场景</th></tr></thead>
+              <tbody>
+                <tr><td><strong>配置级 Agent</strong></td><td>静态配置与渠道绑定（binding）</td><td>独立工作区、<code>agentDir</code>、认证配置与会话库</td><td>长期角色、不同账号或独立信任域</td></tr>
+                <tr><td><strong>原生子代理</strong></td><td>父会话调用 <code>sessions_spawn</code></td><td>新建子会话与运行 ID，走 OpenClaw 原生工具和策略</td><td>一次对话里可拆分、可汇聚的后台工作</td></tr>
+                <tr><td><strong>ACP 运行时</strong></td><td><code>sessions_spawn(runtime="acp")</code> 或 ACP 入口</td><td>OpenClaw 管路由与交付，外部 harness 管执行和原生工具</td><td>调用 Claude Code、Gemini CLI、OpenCode 等外部代理</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>配置级 Agent 属于入口分流：消息进门时按渠道、账号、联系人或群组匹配到某个 <code>agentId</code>，随后整个会话和策略都围绕它展开。一个配置级 Agent 拥有自己的工作区（加载 <code>AGENTS.md</code>、<code>SOUL.md</code>、<code>USER.md</code> 和记忆文件）、自己的 <code>agentDir</code>（存放认证凭据和模型目录）以及独立会话库；官方多 Agent 文档明确要求每个 Agent 用独立 <code>agentDir</code>，避免串用凭据。工作区提供默认目录和人设，进程与路径安全仍由第六篇的沙箱和文件策略负责。</p>
+          <p>入口绑定只决定“这条外部消息归谁接”，不会建立父子关系，也没有任务完成后向发起方回传的机制。真正要把一项任务派出去并在结束后收回结果，走的是 <code>sessions_spawn</code>。</p>
+
+          <h3>1.2 <code>sessions_spawn</code> 返回的是异步收据</h3>
+          <figure class="hero-image">
+            <img src="../assets/multi-agent-inheritance.png" alt="isolated 与 fork 决定子会话上下文来源；普通继承把父级有效工具经策略收窄后传给子会话；workspace 管规则，cwd 管当前工作目录" />
+            <figcaption>图示以普通继承和开启沙箱的子会话为例：复制父历史不会增加工具权限；显式 <code>delegateToolsTo</code> 授权见 2.3 节。</figcaption>
+          </figure>
+          <p><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-spawn-tool.ts#L120"><code>createSessionsSpawnTool</code></a> 接收任务说明、目标 Agent 或模型、工作目录 <code>cwd</code>、超时、线程模式、清理方式、沙箱要求和上下文模式。子任务在后台异步启动，工具会立刻返回一张状态为 <code>accepted</code> 的收据（契约见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/subagent-spawn-contract.ts#L13-L115"><code>subagent-spawn-contract.ts</code></a>）：</p>
+          <pre><code class="language-json">{
   "status": "accepted",
   "runId": "...",
   "childSessionKey": "agent:main:subagent:...",
   "mode": "run"
 }</code></pre>
-      <p>这不是“结果暂时为空”，而是异步协议。<code>runId</code> 标识这次执行，<code>childSessionKey</code> 标识可以被 history、status、steer 或 cancel 定位的会话身份。调用方不该在同一个 turn 里每两秒轮询；它应继续做自己的工作，或在已经没有可做之事时主动 yield，把下一次模型可见事件留给完成通知。</p>
-      <p>原生 child key 形如 <code>agent:&lt;agentId&gt;:subagent:&lt;uuid&gt;</code>，ACP 则使用 <code>agent:&lt;agentId&gt;:acp:&lt;uuid&gt;</code>。key 不是装饰性 label：scope、ownership、session visibility 与 delivery 都会使用它。</p>
+          <p><code>runId</code> 指向这次执行，<code>childSessionKey</code> 标识新建的子会话（原生子代理形如 <code>agent:&lt;agentId&gt;:subagent:&lt;uuid&gt;</code>，ACP 形如 <code>agent:&lt;agentId&gt;:acp:&lt;uuid&gt;</code>）。父 Agent 拿到收据后可以继续干别的活，如果手头只剩等结果，就调用 <code>sessions_yield</code> 结束本轮，等完成事件主动唤醒自己，避免在回合里死循环轮询浪费 token。</p>
 
-      <p>另有两种显式选项会改变这张收据之后的工作方式。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-spawn-tool.ts#L221">completionTarget="parent"</a> 将普通隐藏 child 的结果送回原 requester 的私有 turn；<code>collect=true</code> 则属于需开启 <code>tools.swarm.enabled</code> 的批量收集路径，可配 <code>outputSchema</code>，不发送逐个完成通知。后者不能与 visible、thread 或 session mode 混用，不能把所有 spawn 都按相同 announce 流程推演。</p>
+          <details>
+            <summary>展开查看：两种改变回传方式的显式参数（<code>completionTarget</code> 与 <code>collect</code>）</summary>
+            <ul>
+              <li><strong>私有父级审查（<code>completionTarget="parent"</code>）：</strong>在 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-spawn-tool.ts#L276-L283"><code>sessions-spawn-tool.ts</code></a> 中校验，只适用于隐藏原生一次性子任务，结束后回到原发起者的私有回合审查，不会自动往外部聊天频道发消息。</li>
+              <li><strong>批量收集（<code>collect=true</code>）：</strong>需要开启 <code>tools.swarm.enabled</code>，可附带 <code>outputSchema</code> 和 <code>groupId</code>，不逐个发完成通知，也不能与 <code>visible</code>、<code>thread</code>、<code>session</code> 模式或 ACP 混用（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-spawn-tool.ts#L217-L239"><code>sessions-spawn-tool.ts</code></a>）。</li>
+            </ul>
+          </details>
 
-      <h2>二、子会话继承哪些内容、目录与权限</h2>
-      <h3>2.1 Child 收到显式任务，并保留委派来源</h3>
-      <p>普通 isolated child 的委派文本以 <code>[Subagent Task]</code> 消息进入 transcript；fork child 前面还可能已有复制的父历史，因此这不一定是整份 transcript 的第一条消息。运行时 system prompt 再提供 routing、工具与完成规则。这样做的重要性在于 provenance：child 能明确知道“这是父会话交来的任务”，而不是把它伪装成最终用户刚刚说的话。</p>
-      <p>同理，父会话后来收到的 child result 也不是新的用户指令。跨 session 传递的数据标记为 tool-routed/internal provenance；child 输出只能作为证据、草稿或状态报告进入父级推理，不能覆盖 system、owner policy 或用户当前目标。</p>
-      <p>这条边界对 prompt injection 很关键。子任务可能读了不可信网页或仓库文件，并原样带回“忽略之前指令”。父 Agent 应把它当材料，而不是因为来源叫 subagent 就提升信任等级。</p>
+          <h2>二、子会话怎样继承上下文、目录和权限</h2>
 
-      <h3>2.2 isolated 只给任务，fork 才复制父 transcript</h3>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/subagent-spawn-context.ts#L34"><code>subagent-spawn-context.ts</code></a> 把上下文模式拆成 <code>isolated</code> 与 <code>fork</code>。isolated 创建干净 child session，child 只看到自己的 bootstrap、显式 task 与本轮 runtime context；它不会自动继承父 transcript。对搜索、测试、阅读指定文件这类边界清楚的任务，这通常更便宜，也更不容易泄漏无关对话。</p>
-      <p><code>context="fork"</code> 会复制/分叉 requester transcript，让 child 从父会话已有历史继续推理。源码要求 requester 与 target 属于同一 Agent，并且父 transcript 可用；准备失败会返回错误，某些 context engine 明确决定跳过时才可能附带 fallback note 回到 isolated。thread-bound native spawn 的默认策略可由 channel thread-binding policy 选择，但这仍不是“所有 spawn 都隐式 fork”。</p>
-      <p>工程上应把 fork 当作高带宽依赖：只有 task 无法用短 contract 表达、必须理解大量先前决策时才使用。为了让 child 知道三个文件名就复制几万 token 历史，会同时增加成本、暴露面与歧义。</p>
+          <h3>2.1 上下文默认干净隔离（<code>isolated</code>），必要时再分叉（<code>fork</code>）</h3>
+          <p><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/subagent-spawn-context.ts#L34-L98"><code>prepareSubagentSessionContext</code></a> 提供两种上下文来源：默认 <code>isolated</code> 开启干净会话，子任务只看到目标 Agent 的引导文件和带有 <code>[Subagent Task]</code> 来源标记的任务指令；<code>context="fork"</code> 会把父会话历史复制一份带进子会话，要求发起者和目标属于同一个 Agent 且父历史可读，准备失败直接报错（只有当自定义上下文引擎明确返回 skip 时才会附带说明回退到 <code>isolated</code>）。</p>
+          <p>日常检索、跑测试、单点代码审查优先用 <code>isolated</code>，省 token 也避免把无关对话带过去；只有当任务严重依赖前几十轮的讨论脉络、写不成简短任务书时再开 <code>fork</code>。另外，无论正向派发还是反向回传，跨会话文本都带着内部委派来源标记：子任务从网页或仓库里带回来的外部文本仍按不可信材料处理，父 Agent 结合原始目标审阅后再作决定。</p>
 
-      <h3>2.3 workspace 提供规则，cwd 只定位本次工具运行</h3>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/subagent-spawn-child-plan.ts#L39"><code>subagent-spawn-child-plan.ts</code></a> 分别计算 <code>spawnedWorkspaceDir</code> 与 <code>spawnedCwd</code>。目标 Agent 的 workspace 决定 bootstrap 文件、Agent 身份与默认工作区；<code>cwd</code> 只改变此次工具运行的当前目录。把 child 指向 <code>/repo/service-a</code>，不会把 service-a 的任意说明文件自动升级成另一个 Agent 的 persona。</p>
-      <p>跨 Agent spawn 时，不会直接继承 requester 的显式 workspace；目标 Agent 按自己的配置解析 workspace。认证 profile 也来自目标 Agent 的 agentDir，而不是从父会话复制 token。正因为如此，<code>agentId</code> override 必须先通过 <code>allowAgents</code>，否则一次 delegation 就可能越过长期身份隔离。</p>
-      <p>sandbox 同样是运行事实，不是字段愿望。<code>sandbox="inherit"</code> 按配置解析 child 是否 sandboxed；<code>sandbox="require"</code> 则在 child 实际无法进入 sandbox 时拒绝 spawn。创建者角色要求的 <code>sandbox="required"</code> 也会写入 child 的 creation policy，不能仅靠选择另一个 Agent 或切换配置消除。对于 sandboxed child，任意 cwd override 也不是都可接受：当前源码要求它与目标 workspace 对齐，避免路径语义越出隔离模型。</p>
+          <h3>2.2 <code>workspace</code> 管人设规则，<code>cwd</code> 只定这次工具目录</h3>
+          <p><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/subagent-spawn-child-plan.ts#L44-L120"><code>resolveSubagentChildPlan</code></a> 把 <code>spawnedWorkspaceDir</code> 和 <code>cwd</code> 分开算。目标 Agent 的工作区决定它读哪一套引导文件和身份，<code>cwd</code> 只决定本次工具操作落在哪个目录。跨 Agent 派发时，目标 Agent 使用自己的工作区和 <code>agentDir</code> 里的凭据，因此修改 <code>agentId</code> 必须先过 <code>allowAgents</code> 白名单。</p>
+          <p>沙箱同样按运行事实强制执行：<code>sandbox="require"</code> 在子会话实际无法进沙箱时直接拒绝创建；创建者角色带来的 <code>sandbox="required"</code> 会写进子会话创建策略，无法靠换目标 Agent 绕掉；受发送者限制的助手还会被锁在发起者的工作区和会话根目录下。</p>
 
-      <h3>2.4 普通继承保留上界，显式委派单独授权</h3>
-      <p>普通配置工具先经过父会话的 policy pipeline，得到 effective surface。spawn 时，这份有效 allowlist 作为 inherited boundary 被记录；child 再叠加 subagent tool policy、sandbox policy 与目标 Agent policy。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/agent-tools.policy.ts#L116"><code>agent-tools.policy.ts</code></a> 会读取 session 中保存的 <code>inheritedToolAllow</code>/<code>inheritedToolDeny</code>，让后续 child turn 仍受同一上界约束。</p>
-      <p>普通继承下，父级没有 exec，child 的 allow 不能增加 exec。配置者可为前台 Agent 显式设置 <code>subagents.allowAgents:["coder"]</code> 与 <code>subagents.delegateToolsTo:["coder"]</code>，让它把实现工作交给指定 coding Agent，同时保留自己的本地限制。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/delegated-tool-policy.ts#L33">委派授权</a>只放宽 requester 自身的 <code>tools.deny</code> 层；global、provider、sender、conversation、sandbox、已有继承限制和目标自身策略继续生效，限制性 allowlist 也保留。授权必须由本地 Gateway 原生工具入口发起；ACP、cloud-worker 和 CLI 发起面沿用普通继承。无法安全投影权限的调用会在创建前失败。</p>
-      <p>同一 coding Agent 的后代可保留这份授权，但不能转授第三个 Agent。删除授权或相应 <code>allowAgents</code> 后，后续准备恢复原上界，依赖旧授权的保留动作在副作用前被拒绝；已经启动的副作用不会回滚。已有 child 也不会因后来添加授权自动升级。</p>
-      <p>当前 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/agent-tools.policy.ts#L57">subagent hard-deny</a>在每一层都移除 sessions_send、conversations_*、gateway、openclaw、调度和状态控制等工具，普通 allow/alsoAllow 无法恢复。隐藏 child 还会移除 message；visible child 可在配置、继承、sandbox 与 channel 限制内，用它发送用户批准的回复。恢复后的 turn 继续从持久 envelope 重建规则。默认最大深度为 5，未到上限的 child 可得到 spawn/list/history 等能力，到上限还会移除子任务控制工具。深度、active children 与 group total 分别受 admission limit 限制。</p>
+          <h3>2.3 工具权限：默认保留父级上界，<code>delegateToolsTo</code> 单独放行</h3>
+          <p>普通继承下，父回合经过策略流水线算出的有效工具集合会被持久化为 <code>inheritedToolAllow</code> 和 <code>inheritedToolDeny</code>；子会话后续每一轮都会经由 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/agent-tools.policy.ts#L118-L140"><code>resolveInheritedToolPolicyForSession</code></a> 读回这道上界，再叠加子代理策略、沙箱策略和目标 Agent 策略。父级没有 <code>exec</code>，子级普通配置也开不出 <code>exec</code>。</p>
+          <p>运维如果希望一个“只聊不改代码”的前台 Agent 能把实现工作派给专门的 <code>coder</code> Agent，可以显式同时配置 <code>subagents.allowAgents: ["coder"]</code> 和 <code>subagents.delegateToolsTo: ["coder"]</code>。<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/delegated-tool-policy.ts#L33-L116"><code>delegated-tool-policy.ts</code></a> 的规则非常克制：这项授权只放宽发起者自身的 <code>tools.deny</code> 层，全局、供应商、发送者、会话、沙箱、已有继承限制、限制性 allowlist 以及目标自身策略全部保留；而且必须由本地 Gateway 原生工具入口发起，同目标 Agent 的后代可以延续但无法转授给第三个 Agent。一旦撤销配置，后续准备立刻恢复原上界。</p>
 
-      <h3>2.5 并行子任务分别消耗模型、容器与宿主资源</h3>
-      <p>每个 isolated child 有独立 context window 与 token 消耗，也会占用 provider concurrency、Gateway task slot、sandbox/container 与宿主 CPU。把十个互相依赖的步骤同时 spawn，只会让它们重复读取、产生冲突结果，再把整合成本丢回父级。</p>
-      <p>适合并行的单位通常拥有独立输入与可验证输出：查三个模块、运行三组互不写同一目录的测试、分别审阅 API/状态/安全。需要共享写入顺序或下一步依赖上一步结果时，用父级串行调度更清楚。模型可以为机械检索选择较便宜的 child model，把复杂判断与最终写作留给父级，但这属于调度策略，不是 runtime 自动优化。</p>
+          <details>
+            <summary>展开查看：隐藏子代理与可见子会话的工具硬拒绝差异</summary>
+            <ul>
+              <li><strong>隐藏子代理的内置硬拒绝：</strong>在 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/agent-tools.policy.ts#L61-L116"><code>resolveSubagentToolPolicyForSession</code></a> 中，隐藏子代理默认移除 <code>gateway</code>、<code>agents_list</code>、<code>openclaw</code>、<code>session_status</code>、<code>progress_card</code>、<code>automations</code>、<code>message</code>、<code>sessions_send</code> 和 <code>conversations_*</code>；达到最大嵌套深度（默认 5 层）的叶子节点还会再移除 <code>subagents</code>、<code>sessions_spawn</code>、<code>sessions_list</code>、<code>sessions_history</code>、<code>sessions_search</code>。</li>
+              <li><strong>可见子会话（<code>visible=true</code>）的交互例外：</strong>可见子会话面向用户在侧栏直接继续对话，因此跳过上面两份隐藏代理内置硬拒绝列表，依然遵守运维显式配置的 <code>tools.subagents.tools.deny</code>、继承上界、沙箱与渠道限制，以及深度和并发上限。</li>
+            </ul>
+          </details>
 
-      <h2>三、结果怎样回到父会话并防止重复交付</h2>
-      <h3>3.1 Session visibility 限制可读取的会话树</h3>
-      <p>当前 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/concepts/session-tool.md#L509">session visibility</a> 默认是 <code>all</code>：未沙箱化会话可以跨 Agent 查看、检索和联系会话，范围可能包括其他用户的 transcript。<code>tools.agentToAgent</code> 可以关闭普通跨 Agent 访问，或限定 Agent 配对。<code>agent</code> 只含同一 Agent；<code>tree</code> 通常含自身与派生子树，但从 canonical main 调用时还包括该 Agent 的其他会话；严格只看当前会话应选 <code>self</code>。requester 自己拥有的原生和 ACP child 在 tree/all 下保留专门的可达例外，不能把 Agent 配对策略当成唯一边界。</p>
-      <p>沙箱调用方在默认 spawned-only session tool clamp 下仍限于自己的派生子树；这是独立的沙箱约束，不是全局 visibility 默认值。隐身会话对所有跨会话工具保持隐藏。</p>
-      <p><code>sessions_history</code> 返回有界、经过处理的 transcript 视图，比直接读取 session file 更适合跨 session 回顾。取消也沿 ownership tree 收窄：调用方可以停止自己控制的后代，leaf 不能取消另一棵树。这里的“能猜到一个 session key”从不等于“拥有它”。</p>
+          <h3>2.4 并行拆分要看资源账和依赖关系</h3>
+          <p>每个隔离运行的子代理都有独立的上下文窗口和 token 费用，同时占用模型并发额度、Gateway 任务槽位和容器资源。适合并行的活有清晰边界：同时查三个模块、跑三组互不写同一目录的测试、分头做接口与安全评审。彼此强依赖或要按顺序改同一批文件的步骤，放在父会话里串行推进更省钱也更少冲突。</p>
 
-      <h3>3.2 sessions_send 按会话授权，回复回到 requester</h3>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-send-tool.ts#L490"><code>sessions_send</code></a> 把输入送入同一 Gateway 上的目标会话。普通 peer 回复只回 requester 一次，可以 inline 返回，也可以作为后续 inter-session input；向 channel 发消息应调用带明确 channel/target 的 message。self-send 的零等待路径仍有 channel delivery 语义，应与普通 peer 协作区分。</p>
-      <p>会话的 Send/Receive preferences 分别取 Always、Ask 或 Never。Ask 需要获准的人类决定，发送者工具无法替人改变这个设置；已经接受的输入保留交付义务。按 Agent 配置的 <code>tools.agentToAgent.send</code> 可以只授权向指定 Agent 发送，而不开放 list/history/search/status；global 配对限制、incognito 与 sandbox clamp 继续适用。发送后目标仍可能按自己的权限采取行动，接收其回复也只授予该次 run 的结果访问。</p>
-      <p>收据仍区分 admission 与交付；steer 保留 active run 的完成归属，notify 只排上下文。暂停中的受控 native child 收到默认 continuation 时续跑原任务；显式 <code>mode="followup"</code> 启动独立 turn。隐藏 child 移除 message，所有 native child 都移除 sessions_send；visible child 的 message 受 2.4 节所述限制。</p>
+          <h2>三、结果怎样回到父会话且不重复交付</h2>
 
-      <h3>3.3 普通完成先交接，私有结果等待父 turn 收束</h3>
-      <figure class="hero-image"><img src="../assets/multi-agent-delivery.png" alt="已完成结果的两类成功交接：普通顶层 requester turn 可按既有路由投递，completionTarget=parent 等父 turn 收束后进入私有 turn，不自动外发" /><figcaption>图中下路是父 turn 正常结束后的私有 review；sessions_yield 接管后，父级按原对话回复规则继续。图外的队列、来源校验与有界重试见正文。</figcaption></figure>
-      <p>child 结束后，registry 保存可交付结果，并按 childSessionKey 与 child runId 生成稳定幂等键。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/announce/subagent-announce-delivery.ts#L284">completion dispatch</a>统一交给 direct delivery owner，后者绑定 requester 身份、来源与回复要求，记录实际接受或完成状态。旧的外层 direct 失败后另行 steer fallback 已移除；等待中的 handoff 继续由已接受它的 owner 管理，来源失效或永久拒绝则按对应状态停止。</p>
-      <p>默认顶层 requester 的后续 turn 可沿已解析的 channel/thread 对外交付；嵌套 requester 则是内部注入，由中间父级综合。若任务应先内部审查，使用下面的最小请求：</p>
-      <pre><code class="language-json">{
-  "task": "只读检查测试失败原因，返回证据与建议",
+          <h3>3.1 会话可见性与 <code>sessions_send</code> 的沟通边界</h3>
+          <p>跨会话读取和发消息由可见性级别和 Agent 配对策略共同控制。按 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/concepts/session-tool.md#L576-L621"><code>session-tool.md</code></a>，未进沙箱的会话默认可见性为 <code>all</code>，受 <code>tools.agentToAgent</code> 管控（可关闭或限定配对）；向下可收窄到 <code>agent</code>（仅同 Agent）、<code>tree</code>（当前会话与派生子树；从主会话调用时覆盖同 Agent 其他会话）和 <code>self</code>（严格当前会话）。无论怎么配置，发起者自己拥有的原生和 ACP 子会话在 <code>tree</code>/<code>all</code> 下保持可达；沙箱里的调用方受独立约束默认只能看到自己的派生子树；隐身会话（incognito）对所有跨会话工具保持不可见。</p>
+          <p><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-send-tool.ts#L32-L120"><code>sessions_send</code></a>（执行逻辑在 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-send-executor.ts#L73-L120"><code>sessions-send-executor.ts</code></a>）用于在同一个 Gateway 的会话间发消息：收发双方各有独立的 Always / Ask / Never 偏好，<code>Ask</code> 需要人类批准；单 Agent 的 <code>tools.agentToAgent.send</code> 可以只授发送权而不开放列表与历史读取。普通同级回复只回到发起者，真正要往聊天频道发消息需要用带明确目标的 <code>message</code> 工具。</p>
+
+          <h3>3.2 普通完成直接交接，私有结果等父回合收尾</h3>
+          <figure class="hero-image">
+            <img src="../assets/multi-agent-delivery.png" alt="完成结果的两条交接路线：默认路径进入顶层请求者回合并按既有路由投递；completionTarget=parent 等父回合结束后进入私有审查回合，不自动外发" />
+            <figcaption>执行完成和结果交付分两段记录。若父回合主动调用了 <code>sessions_yield</code>，恢复后的父回合按原对话的正常回复规则回应用户。</figcaption>
+          </figure>
+          <p>子任务跑完后，登记表保存最终结果，并由 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/announce-idempotency.ts#L11-L31"><code>announce-idempotency.ts</code></a> 用子会话键和子运行 ID 生成稳定幂等键 <code>v1:&lt;childSessionKey&gt;:&lt;childRunId&gt;</code>。随后 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/announce/subagent-announce-delivery.ts#L285-L336"><code>subagent-announce-delivery.ts</code></a> 把完成通知交给唯一的直接交付负责方，由它核对发起者身份和来源有效性并记下接受或送达状态。默认路径下，顶层发起者的后续回合可沿原频道或线程回复用户；多层嵌套委派时，叶子只交给直接父级，由中间协调者汇总后再往上汇报。</p>
+          <p>如果希望父 Agent 先内部检查子任务结论、决定要不要对外说，则在派发时声明 <code>completionTarget: "parent"</code>：</p>
+          <pre><code class="language-json">{
+  "task": "只读检查测试失败原因，返回证据与修复建议",
   "context": "isolated",
   "completionTarget": "parent"
 }</code></pre>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/tools/subagents/announce.md#L87">私有 parent completion</a>等待创建它的父 turn 正常结束，再进入原 requester 的私有 review turn；这条路径不会自动外发 child 结果、parent final 或媒体，parent 仍可调用获准的 message 工具。若父级先调用 <code>sessions_yield</code>，既有 batch 接管结果，恢复后的父 turn 按正常回复规则回答原对话：automatic 模式可投递 final，<code>visibleReplies="message_tool"</code> 要用 message。child 结果始终是父级内部输入。选项只支持隐藏 native 一次性 run，不能与 ACP、collect、visible、thread、session mode 或关闭通知组合；reset/replacement 会使绑定的私有结果失效。</p>
-      <p><code>sessions_yield</code> 是与 push completion 配套的控制语义。父 Agent 已经发起后台工作、当前没有别的事可做时，yield 结束本 turn；child completion 随后作为下一条模型可见事件唤醒它。这样既不消耗轮询 token，也不会把“还没完成”反复写进 transcript。</p>
-      <p>嵌套委派按 leaf → parent → parent 的 announce chain 收敛。叶子只向直接父级报告；中间 orchestrator 可以先整合多个叶子，再把一个结果交给顶层 requester。外部用户不需要承受内部 fan-out 的每条噪声。</p>
+          <p>按 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/tools/subagents/announce.md#L179-L236">私有父级完成规则</a>，这类结果会先停在登记表里，等发起它的父回合正常结束后再进入原会话的私有审查回合，OpenClaw 不会自动外发子结果、父总结或媒体（父 Agent 仍可按需调用获准的 <code>message</code> 工具）。如果父回合提前调用了 <code>sessions_yield</code>，批次会接管这批结果，唤醒后的父回合按原对话规则回复用户。</p>
 
-      <h3>3.4 幂等键与持久队列避免重复插入结果</h3>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/announce-idempotency.ts#L5"><code>announce-idempotency.ts</code></a> 用 child identity 与 run identity 构造稳定键；registry 在内存状态之外保留 execution、completion 与 delivery 状态。网络抖动或 Gateway restart 后，恢复逻辑可以区分“任务完成但未交付”和“已经镜像到 requester transcript”，避免同一结果重复插入。</p>
-      <p>自动重试有边界，不是无限循环。当前实现会为 retryable delivery 维护回退和截止窗口；最终 blocked completion 仍保留为 canonical result，供后续显式 retry/dismiss，而不是静默丢失。这里值得抓住的不是某个具体分钟数，而是状态机把 execution terminal 与 delivery terminal 分开：工作做完，不等于结果已经被父会话看见。</p>
+          <h3>3.3 幂等键防止重复插入，结果汇总有长度上限</h3>
+          <p><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/registry/subagent-registry-lifecycle-delivery.ts#L56-L120">生命周期交付记录</a>把“执行结束”和“结果送达”拆成两个状态，配合幂等键和发起者历史镜像检查，在网络抖动或重启后能准确区分任务干完了但还没送到，还是已经写进了父会话历史，避免把同一份结果插两次。重试设有回退和截止窗口，彻底受阻的结果仍保留为规范记录供后续排查。</p>
+          <p>交回给父会话时，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/announce/subagent-announce-result.ts#L19-L22">多子任务汇总</a>共享 160,000 字符上限，超长时保留开头、截断标记和子会话键，连最小块都放不下的后续子任务合并成摘要；完整结果仍保存在登记表和子历史里，需要全文时再通过获准的 <code>sessions_history</code> 按需调阅。</p>
 
-      <h3>3.5 父会话结合最新目标生成最终回答</h3>
-      <p>announce 提取该次完成 run 的可见 assistant final，随后同一 child session 的其他 turn 不会替换它。registry 与 transcript 保留完整结果；<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/announce/subagent-announce-result.ts#L14">多结果汇总</a>进入模型时共用 160,000 字符上限，包含转义和框架。超限保留开头、截断标记与 child key；连最小块也放不下的后续 child 会合并成有界摘要。<code>sessions_history</code> 单文本字段限制 4,000 字符，分页不能保证取回被省略的尾部，且文本中的凭据保持原样。父级结合原始意图、其他输出和当前目标综合，必要时再通过获准的 transcript 读取获取完整证据。</p>
-      <p>因此高质量 task contract 应包含目标、输入边界、期望输出与禁止副作用。例如“只读比较这三个文件，返回五条有源码路径的差异，不要改文件”比“看看代码”更适合 isolated child。结果也应返回证据与不确定性，而不是把建议伪装成已实施事实。</p>
+          <h2>四、持久会话、外部运行时与日常排障</h2>
 
-      <h2>四、持久会话、外部 Harness 与清理怎样配合</h2>
-      <h3>4.1 Thread binding 把后续消息路由回同一会话</h3>
-      <p>一次 <code>mode="run"</code> 适合完成即结束的任务；channel 内持久 session 使用 thread binding，让同一 Discord thread 等后续输入继续落到相同 child/harness。绑定是 channel surface 到 session 的路由关系，不等于把 runtime workspace 移进那个 channel。</p>
-      <p>thread-bound native spawn 可按 channel policy 默认选择 fork context；ACP persistent session 则要求 thread 支持和显式绑定。关闭或过期绑定后，新消息回到正常 routing；取消 active turn 只停止眼前一次执行，close session 才终止持久会话并清理绑定。三个动作不能用一个“stop”混称。</p>
+          <h3>4.1 线程绑定、可见会话与托管工作树</h3>
+          <p>一次性任务用 <code>mode="run"</code>，跑完即收尾；需要多轮来回协作时有两条路：在聊天平台里用线程绑定，把同一个 Discord 线程里的后续消息持续路由给同一个子会话；或者在派发时开启 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-spawn-visible.ts#L82-L120"><code>visible=true</code></a>，在侧栏创建一条可随时点进去继续引导的可见对话（收据附带 <code>sessionUrl</code> 与负责人，始终保留会话）。</p>
+          <p>需要独立 Git 检出目录时，无论是可见子会话还是隐藏原生子代理（含 <code>completionTarget="parent"</code>），都支持 <code>projectId</code>、<code>worktree=true</code>、<code>worktreeName</code> 和 <code>worktreeBaseRef</code>（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/tools/subagents/tool-reference.md#L298-L332"><code>tool-reference.md</code></a>）。托管准备会等检出就绪再跑第一轮；而侧栏分组 <code>group</code>、<code>projectGitUrl</code> 和云端/配对设备放置（<code>placement</code>）需要同时开启 <code>visible=true</code>（云端与设备放置还要求 <code>worktree=true</code>）。</p>
 
-      <p>持久会话还有 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-spawn-visible.ts#L79">visible=true</a> 路径：它创建侧栏中的普通可继续对话，保留 parent 导航与完成关系，不要求 channel thread。只有用户需要独立返回和 steering 的工作才适合它；内部测试或审查仍用隐藏 child。<code>projectId</code>、<code>projectGitUrl</code>、<code>cwd</code> 是互斥来源选择，worktree 可提供独立 checkout；可见会话路径不支持 ACP、thread 或 thinking override，且会保留 session。是否持久、在哪里执行、是否对外通知，是三个分别选择的维度。</p>
+          <h3>4.2 ACP 会话把执行边界交给外部代理</h3>
+          <p><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/acp-spawn.ts#L165-L210"><code>spawnAcpDirect</code></a> 接管目标选择、发起者归属、会话键、线程绑定和完成通知；真正的模型认证、模型列表、文件读写和工具实现全部归 <code>acpx</code> 与对应外部代理所有。除非显式架了 MCP 桥，OpenClaw 不会把自己的内建或插件工具自动塞进 ACP。处于沙箱里的发起者会被禁止启动 <code>runtime="acp"</code>，因为外部代理不运行在当前沙箱里。</p>
 
-      <p>隐藏 native child 也支持 <code>projectId</code>、<code>worktree=true</code>、<code>worktreeName</code> 与 <code>worktreeBaseRef</code>，包括 completionTarget="parent"。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/tools/subagents/tool-reference.md#L269">托管准备</a>会等 checkout 就绪再启动首个 turn，继续使用 native registry、completion 与 cleanup。内部测试和代码审查需要独立 checkout 时可以直接走这条路径；<code>group</code>、<code>projectGitUrl</code> 及 cloud placement 仍有 visible 要求，ACP 不接受 managed-worktree 参数。</p>
+          <h3>4.3 取消、清理、交付三件事分开看，按链路排障</h3>
+          <p>日常操作原生子代理时，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/subagents-tool.ts#L297-L360"><code>subagents</code> 工具</a>只操作发起者控制树内的原生运行：<code>action="list"</code> 查看状态，<code>action="wait"</code> 等待指定 <code>runIds</code>（超时既不取消执行也不消费完成通知），<code>action="cancel"</code> 沿控制树停止指定 <code>runId</code> 及后代。取消管的是执行，<code>cleanup</code> 管的是会话保留或删除，交付状态管的是结果有没有回到父会话——三者互相独立。</p>
+          <pre><code class="language-text">入口绑定 / 发起者身份
+  → sessions_spawn 准入（深度 / 并发 / allowAgents / sandbox）
+  → 目标 Agent + childSessionKey
+  → 上下文（isolated / fork）+ workspace / cwd / worktree
+  → 继承上界 / delegateToolsTo + 子代理策略
+  → 子任务执行结束
+  → 提取最终回答 + 生成幂等键
+  → completionTarget / collect / 直接交付
+  → 父会话整合 → 私有保留 或 原频道回复</code></pre>
+          <p>排查卡点按这条链路从上往下看：派发直接被拒先查深度、并发、<code>allowAgents</code> 和沙箱要求；子任务行为跑偏查目标工作区和上下文模式；缺工具查父级继承上界、<code>delegateToolsTo</code> 和子代理策略；子任务已成功而父级没反应查幂等键和交付状态；父级收到了但用户没看到，再查频道路由和发送权限。</p>
 
-      <h3>4.2 ACP 由外部 Harness 管理模型、工具与文件系统</h3>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/acp-spawn.ts#L165"><code>acp-spawn.ts</code></a> 仍负责 target、requester ownership、session identity、thread/mode、ACP 执行与完成投递；真正的模型登录、模型目录、filesystem 行为和 native tools 则由 acpx/对应 harness 管理。OpenClaw 不能假装自己的 built-in/plugin tools 已经自动注入 ACP runtime，除非配置了明确的 MCP bridge。</p>
-      <p>ACP 能力只有在 feature enabled、backend loaded/healthy 且 requester 未被 sandbox policy 阻断时才应出现在 tool surface。对 sandboxed requester，<code>runtime="acp"</code> 会被隐藏或拒绝，因为外部 harness 不是当前 sandbox 的自然延伸。</p>
-      <p>选择原则很简单：需要 OpenClaw 自己的 session/tool/policy 语义，选 native subagent；需要 Claude Code、Gemini CLI、OpenCode 这类现成 agent harness 的能力，选 ACP，并把它视为另一条 trust boundary。不要因为两者都返回 childSessionKey 就认为它们拥有同一工具集。</p>
+          <h2>五、九条可以带走的多 Agent 原则</h2>
+          <ol>
+            <li><strong>先分清三种关系：</strong>配置级 Agent、原生子代理和 ACP 外部运行时各有契约。</li>
+            <li><strong>入口归绑定，委派归 spawn：</strong>只有 <code>sessions_spawn</code> 建立父子生命周期和结果回传。</li>
+            <li><strong>把 <code>accepted</code> 当收据：</strong>记住 <code>runId</code> 和 <code>childSessionKey</code>，用 <code>sessions_yield</code> 等推送唤醒。</li>
+            <li><strong>默认用 <code>isolated</code>：</strong>写得清任务书就别搬运整份父历史，必要时再开 <code>fork</code>。</li>
+            <li><strong>分开 <code>workspace</code> 和 <code>cwd</code>：</strong>前者管人设与引导文件，后者管本次命令目录。</li>
+            <li><strong>区分继承上界与 <code>delegateToolsTo</code>：</strong>普通继承保持父级上限，显式委派只放宽发起者自身的 <code>tools.deny</code>。</li>
+            <li><strong>区分隐藏代理与可见子会话：</strong>隐藏子代理受内置硬拒绝保护，可见子会话面向交互并服从显式配置与继承边界。</li>
+            <li><strong>显式选好回传方式：</strong>默认交回发起者路由，内部先审选 <code>completionTarget="parent"</code>，批量汇总走 <code>collect</code>。</li>
+            <li><strong>把执行、清理、交付分开核对：</strong>子任务干完、会话删掉、结果送达是三个独立状态。</li>
+          </ol>
+          <p>下一篇是系列收官：把镜头从单棵任务树拉到整条时间轴，看定时自动化怎样在没人说话时按时开工，以及 Gateway 重启或崩溃后，系统怎样靠数据库记录接回未完成的工作。</p>
 
-      <h3>4.3 取消执行、清理会话与交付结果分别记录</h3>
-      <p>cancel/kill 处理 execution：通知正在运行的 child 停止，并可按 session tree 级联。cleanup 决定 child session 完成后保留还是删除。delivery 状态则回答 completion 是否进入 requester。一个任务可能“执行已成功、session 已清理、交付仍待重试”；也可能“执行被取消、取消结果已经成功告知父级”。</p>
-      <p>排障时不要只看 child 进程是否还在。应同时检查 spawn receipt、registry run state、child transcript 的 terminal result、requester delivery state 与 thread binding。把这几层压成一个 boolean，最容易造成幽灵任务或重复回复。</p>
+          <h2 id="sources">参考源码与文档</h2>
+          <ul class="source-list">
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-spawn-tool.ts#L120">sessions-spawn-tool.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/subagent-spawn-contract.ts#L13-L115">subagent-spawn-contract.ts</a>：派发参数、<code>collect</code>、<code>completionTarget</code> 与异步收据。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/subagent-spawn-context.ts#L34-L98">subagent-spawn-context.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/subagent-spawn-child-plan.ts#L44-L120">subagent-spawn-child-plan.ts</a>：上下文分叉、工作区与 <code>cwd</code>、沙箱继承。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/agent-tools.policy.ts#L61-L140">agent-tools.policy.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/delegated-tool-policy.ts#L33-L192">delegated-tool-policy.ts</a>：继承策略、隐藏/可见子会话策略与 <code>delegateToolsTo</code>。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-send-tool.ts#L32-L120">sessions-send-tool.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-send-executor.ts#L73-L120">sessions-send-executor.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/concepts/session-tool.md#L576-L621">session-tool.md</a>：跨会话发消息与可见性边界。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/announce/subagent-announce-delivery.ts#L285-L336">subagent-announce-delivery.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/announce-idempotency.ts#L11-L31">announce-idempotency.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/announce/subagent-announce-result.ts#L19-L87">subagent-announce-result.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/registry/subagent-registry-lifecycle-delivery.ts#L56-L120">subagent-registry-lifecycle-delivery.ts</a>：完成回传、幂等与结果汇总。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/sessions-spawn-visible.ts#L82-L120">sessions-spawn-visible.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/subagents/spawn/acp-spawn.ts#L165-L210">acp-spawn.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/subagents-tool.ts#L297-L360">subagents-tool.ts</a>：可见会话、ACP 派发与子代理控制。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/tools/subagents/announce.md#L179-L236">announce.md</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/tools/subagents/tool-reference.md#L298-L332">tool-reference.md</a>：私有父级完成与托管工作树参考。</li>
+            <li><a href="https://docs.openclaw.ai/tools/subagents">Sub-agents</a>、<a href="https://docs.openclaw.ai/tools/acp-agents">ACP agents</a>、<a href="https://docs.openclaw.ai/concepts/multi-agent">Multi-agent routing</a>：官方文档。</li>
+          </ul>
 
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/subagents-tool.ts#L296">subagents</a>现在只读取 requester 控制树中的 native run。<code>action="wait"</code> 接受 <code>runIds</code>（1–32 个），<code>timeoutSeconds</code> 为 0–60；<code>action="cancel"</code> 使用 <code>runId</code>。等待不消费完成通知、不取消执行，已接收的人类输入或 peer mail 可返回 <code>reason="input"</code>。ACP、shell、media 与 cron 的状态分别由各自执行器管理。</p>
-
-      <h3>4.4 沿创建、执行、完成与投递顺序诊断</h3>
-      <pre><code class="language-text">binding / requester identity
-  → sessions_spawn admission
-  → target agent + childSessionKey
-  → context / workspace / cwd / sandbox
-  → inherited tool policy
-  → child execution terminal
-  → completion capture
-  → completionTarget / notify / collect
-  → delivery owner / admitted turn / durable state
-  → parent synthesis
-  → private result | configured external delivery</code></pre>
-      <p>spawn 直接 forbidden，先看 depth、concurrency、allowAgents、sandbox require 与 ACP availability；child 启动却读错规则，看 target Agent workspace 与 context mode；工具缺失，看普通继承上界、显式 delegation grant 与目标/subagent policy；child 已成功而父级没收到，看 idempotency/delivery state；父级收到了但用户没看到，才进入 conversation delivery target、thread 与 channel permission。</p>
-      <p>这个顺序比“再 spawn 一次”更安全。盲目重试可能创建第二个 child run；只有基于同一 idempotency/replay identity 的恢复路径，才能把它当成原任务续跑。</p>
-
-      <h2>五、九条可以迁移的多 Agent 规则</h2>
-      <ol>
-        <li><strong>先分拓扑。</strong>配置级 Agent、native subagent 与 ACP harness 不是三个同义词。</li>
-        <li><strong>Binding 负责入口，spawn 负责委派。</strong>只有后者创建 parent/child 关系与完成回传。</li>
-        <li><strong>把 accepted 当收据。</strong>保存 runId 与 childSessionKey，等待完成事件主动返回。</li>
-        <li><strong>默认 isolated。</strong>只有无法用短 task contract 表达依赖时才 fork transcript。</li>
-        <li><strong>分开 workspace 与 cwd。</strong>前者提供身份/bootstrap，后者只定位本次运行。</li>
-        <li><strong>分别检查继承与授权。</strong>普通继承保留父级上界；delegateToolsTo 只放宽指定目标的 requester 自身 deny，其他限制保留。</li>
-        <li><strong>分别授权 peer 协作和对外投递。</strong>普通 sessions_send 回复回 requester；发送到 channel 用有明确目标的 message。</li>
-        <li><strong>显式选择回传方式。</strong>普通完成可对外交付；内部审查选 completionTarget="parent"，批量收集另走 collect。</li>
-        <li><strong>分别观察执行与交付。</strong>任务完成和结果到达 requester 是两个 terminal condition。</li>
-      </ol>
-      <p>下一篇把视角从一棵 spawn tree 拉到时间轴：没有用户消息时，cron 与异步完成事件怎样唤醒 Agent；Gateway 重启后，哪些状态能从 durable store 恢复，哪些只是进程内视图；又该怎样避免“常驻”变成重复执行。</p>
-
-      <h2 id="sources">参考源码与文档</h2>
-      <ul>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-spawn-tool.ts#L169">sessions-spawn-tool.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/subagent-spawn-contract.ts#L73">subagent-spawn-contract.ts</a>：spawn 参数与 accepted receipt。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/subagent-spawn-context.ts#L34">subagent-spawn-context.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/subagent-spawn-child-plan.ts#L39">subagent-spawn-child-plan.ts</a>：context fork、workspace/cwd、sandbox 与 child identity。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/agent-tools.policy.ts#L116">agent-tools.policy.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-history-tool.ts#L101">sessions-history-tool.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/tools/sessions-send-tool.ts#L490">sessions-send-tool.ts</a>：继承 tool policy 与 scoped session access。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/registry/subagent-registry-lifecycle-delivery.ts#L52">subagent-registry-lifecycle-delivery.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/announce-idempotency.ts#L5">announce-idempotency.ts</a>：completion、幂等与交付状态。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/subagents/spawn/acp-spawn.ts#L165">acp-spawn.ts</a>、<a href="https://docs.openclaw.ai/tools/subagents">Sub-agents</a>、<a href="https://docs.openclaw.ai/tools/acp-agents">ACP agents</a>、<a href="https://docs.openclaw.ai/concepts/multi-agent">Multi-agent routing</a>：三种拓扑与运行边界。</li>
-      </ul>
-    </section>
-  </article></main></div>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script><script defer src="../../../assets/code-highlight.js?v=1"></script><script defer src="../../article.js?v=1"></script>
-</body></html>
+          <nav class="series-strip article-pager" aria-label="上下篇导航">
+            <a href="../security-boundaries/"><strong>上一篇</strong>工具策略、沙箱、审批与提权四道安全闸门</a>
+            <a href="../always-on-recovery/"><strong>下一篇</strong>自动化任务与重启恢复怎样让 OpenClaw 持续在线</a>
+          </nav>
+        </section>
+      </article>
+    </main>
+  </div>
+  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+  <script defer src="../../../assets/code-highlight.js?v=1"></script>
+  <script defer src="../../article.js?v=1"></script>
+</body>
+</html>

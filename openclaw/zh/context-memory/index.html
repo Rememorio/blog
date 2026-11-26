@@ -1,180 +1,443 @@
-<!doctype html><html lang="zh-CN"><head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OpenClaw 源码阅读（四）：上下文、记忆与压缩怎样共同工作</title>
-  <meta name="description" content="从 workspace bootstrap、system prompt、ContextEngine、transcript、memory、pruning 与 compaction，读懂 OpenClaw 每轮究竟给模型看什么。" />
-  <meta name="theme-color" content="#f5f1e8" /><meta property="og:title" content="OpenClaw 源码阅读（四）：上下文、记忆与压缩怎样共同工作" /><meta property="og:type" content="article" /><meta property="og:image" content="../assets/context-assembly.png" />
-  <link rel="canonical" href="https://rememorio.github.io/blog/openclaw/zh/context-memory/" /><link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/openclaw/zh/context-memory/" /><link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/openclaw/en/context-memory/" /><link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/openclaw/" />
-  <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" /><link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" /><link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-</head><body id="top">
-  <header class="site-header"><a class="brand" href="../../../zh/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a><nav class="local-nav"><a href="../">OpenClaw 系列</a><a href="../routing-sessions/">上一篇</a><a href="../capability-assembly/">下一篇</a><a href="#sources">参考源码</a></nav><nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a class="active" href="./" lang="zh-CN">中文</a><a href="../../en/context-memory/" lang="en">English</a></span></nav></header>
-  <div class="article-shell"><aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside><main class="article-main"><article class="article-card">
-    <section class="article-hero">
-      <p class="eyebrow">OpenClaw 源码阅读 · 第四篇</p><h1>上下文、记忆与压缩怎样共同工作</h1>
-      <p class="lead">Agent 明明保存了完整 transcript，为什么仍会“忘记”？因为每次模型请求只能看到其中一部分。OpenClaw 还会加入 system prompt、workspace 文件、工具 schema、结果与附件；memory 则单独保存可长期检索的事实。排查“忘记”之前，先确认哪份数据保存了内容、本轮又实际发送了什么。</p>
-      <div class="meta-line"><span>系列 4 / 8</span><span>源码快照：f4e3844</span><span>主题：context · memory · compaction</span><span>前置：路由与会话</span></div>
-      <nav class="series-strip"><a href="../overview/"><strong>01</strong> 主线</a><a href="../gateway/"><strong>02</strong> Gateway</a><a href="../routing-sessions/"><strong>03</strong> 路由与会话</a><span class="series-current"><strong>04</strong> 上下文与记忆</span><a href="../capability-assembly/"><strong>05</strong> 能力装配</a></nav>
-      <figure class="hero-image"><img src="../assets/context-assembly.png" alt="OpenClaw 本轮请求组装：ContextEngine 从会话消息选择本轮消息；运行时再合并系统提示、Project Context、Skills 目录与工具 Schema，形成模型请求" /><figcaption>图示聚焦请求的材料分工。Project Context 按 contextInjection 与会话条件加载；工具 Schema 可包括 Tool Search 或 Code Mode 控制入口。ContextEngine 还可返回 systemPromptAddition；完整 SKILL.md 按需读取。</figcaption></figure>
-    </section>
-    <section class="article-body">
-      <p>沿用上一篇的 Alice。她和 Agent 已经聊了两周，transcript 也一直存在。今天她问“照上周的决定继续”，Agent 却回答得像第一次听说。最直觉的判断是“历史丢了”，但也可能是历史还在、只是没有进入当前模型窗口；还可能是关键决定只留在长 transcript 里，没有写入长期 memory；或者 compaction 已经把旧对话概括成一份没有保留该细节的摘要。</p>
-      <p>这些故障看起来都叫“忘记”，修法却完全不同。扩大窗口不能修复错误的 session route，给 prompt 加一句“请记住”也不能把数据变成持久状态，把全部 transcript 每轮塞进模型更会很快撞上成本和上限。要准确排查，必须先把 record、memory 和 runtime view 拆成三个不同的 owner。</p>
-      <div class="note"><p><strong>阅读契约。</strong>读完后你应该能回答：哪些 workspace 文件默认进入 Project Context；system prompt 为什么每次运行重建；工具为什么有两份 token 成本；ContextEngine 的 ingest、assemble、compact、afterTurn 分别掌管什么；pruning 与 compaction 哪个改 transcript；以及 <code>MEMORY.md</code> 为什么不能与 context window 画等号。</p></div>
-      <p><strong>证据边界。</strong>本文固定在提交 <a href="https://github.com/openclaw/openclaw/commit/f4e384450c45656b76ce9f8831117a5bd94b9bcc">f4e3844</a>，以该快照中的 workspace/bootstrap、ContextEngine、内建运行时与 SQLite 会话实现为准。默认客户端摘要、provider checkpoint 与自定义 engine 分别有自己的行为；下面明确区分，不把一种压缩路径当作所有运行时的合同。</p>
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>上下文、记忆与压缩怎样一起拼出给模型的输入 | OpenClaw 源码阅读（四）</title>
+    <meta
+      name="description"
+      content="分清磁盘对话记录、长期记忆和本轮模型输入，逐层拆解 OpenClaw 的工作区说明、系统提示词、ContextEngine、临时裁剪与历史压缩。"
+    />
+    <meta name="theme-color" content="#f5f1e8" />
+    <meta property="og:title" content="上下文、记忆与压缩怎样一起拼出给模型的输入" />
+    <meta property="og:type" content="article" />
+    <meta property="og:image" content="../assets/context-assembly.png" />
+    <link rel="canonical" href="https://rememorio.github.io/blog/openclaw/zh/context-memory/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/openclaw/zh/context-memory/" />
+    <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/openclaw/en/context-memory/" />
+    <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/openclaw/" />
+    <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
+    <style>
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note, .note.key-point { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .note.key-point { border: 1px solid rgba(197, 139, 45, 0.36); background: rgba(197, 139, 45, 0.11); }
+      .note.key-point strong { color: var(--rose); }
+      .reading-contract p:first-child, .evidence-note p:first-child, .note.key-point p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child, .note.key-point p:last-child { margin-bottom: 0; }
+      .shape-example { margin: 26px 0; }
+      .shape-example pre { margin-bottom: 8px; }
+      .shape-example figcaption, .hero-image figcaption { margin-top: 9px; color: var(--muted); font-size: 14px; line-height: 1.6; }
+      .hero-image figcaption { text-align: center; }
+      .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
+      .chapter-pager { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 44px 0 12px; padding-top: 28px; border-top: 1px solid var(--line); }
+      .chapter-pager a { display: flex; flex-direction: column; gap: 4px; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.86); color: var(--navy); text-decoration: none; }
+      .chapter-pager a:hover { border-color: var(--teal); background: rgba(31, 119, 123, 0.06); }
+      .chapter-pager .pager-label { color: var(--gold); font-size: 12px; font-weight: 850; }
+      .chapter-pager .pager-title { font-size: 16px; font-weight: 800; line-height: 1.4; }
+      .chapter-pager .pager-next { text-align: right; }
+      @media (max-width: 760px) { .chapter-pager { grid-template-columns: 1fr; } .chapter-pager .pager-next { text-align: left; } }
+    </style>
+  </head>
+  <body id="top">
+    <header class="site-header">
+      <a class="brand" href="../../../zh/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a>
+      <nav class="local-nav" aria-label="文章快捷入口">
+        <a href="../">OpenClaw 系列</a>
+        <a href="../routing-sessions/">上一篇</a>
+        <a href="../capability-assembly/">下一篇</a>
+        <a href="#sources">参考源码</a>
+      </nav>
+      <nav class="site-actions">
+        <a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a>
+        <span class="language-switch">
+          <a class="active" href="./" lang="zh-CN" aria-current="page">中文</a>
+          <a href="../../en/context-memory/" lang="en">English</a>
+        </span>
+      </nav>
+    </header>
+    <div class="article-shell">
+      <aside class="toc-panel" aria-label="文章目录">
+        <div class="toc-title">目录</div>
+        <nav id="toc" class="toc-nav"></nav>
+      </aside>
+      <main class="article-main">
+        <article class="article-card">
+          <section class="article-hero">
+            <p class="eyebrow">OpenClaw 源码阅读 · 第四篇</p>
+            <h1>上下文、记忆与压缩怎样一起拼出给模型的输入</h1>
+            <p class="lead">
+              修完单测一周后，你在同一个对话里跟 Agent 说：“按上周定好的折扣计算方案继续改。”明明聊天记录完完整整躺在硬盘里，它却像第一次听说这件事。
+              排查这种“失忆”的关键，在于分清三份数据：硬盘里的原始对话、跨天保留的长期记忆，以及这一轮真正塞进模型窗口的临时输入。
+            </p>
+            <div class="meta-line">
+              <span>系列 4 / 8</span>
+              <span>源码基线：762aa006</span>
+              <span>前置：第三篇路由与会话</span>
+            </div>
+            <nav class="series-strip" aria-label="OpenClaw 系列">
+              <a href="../routing-sessions/"><strong>03</strong> 消息进来后，怎样分给对应的 Agent、会话和队列</a>
+              <span class="series-current"><strong>04</strong> 上下文、记忆与压缩怎样一起拼出给模型的输入</span>
+              <a href="../capability-assembly/"><strong>05</strong> 工具、技能、插件和 Hooks 怎样装进当前回合</a>
+            </nav>
+            <figure class="hero-image">
+              <img
+                src="../assets/context-assembly.png"
+                alt="OpenClaw 本轮请求拼装：ContextEngine 从会话历史里挑出本轮消息，运行时再合并系统提示、工作区说明、技能目录和工具定义，形成最终发给模型的请求"
+              />
+              <figcaption>一次发往大模型的请求由四路材料合拼而成，历史聊天只占其中一块预算。</figcaption>
+            </figure>
+          </section>
 
-      <h2>一、一次模型请求由哪些材料组成</h2>
-      <h3>1.1 “上下文”包含本次请求的全部输入</h3>
-      <p>在 OpenClaw 的语义里，context 不是“最近几条聊天”，而是这一次请求真正交给模型的全部输入：system prompt、conversation messages、tool calls/results、附件和工具定义。模型的 context window 是它们共同争用的容量，不存在一块只给聊天历史保留、永远不受工具 schema 影响的独立空间。</p>
-      <p>这条定义解释了一个常见现象：你没有多聊几轮，只装了几个描述很长的工具，剩给历史的预算就变少了。界面看到的消息长度也不是唯一指标；图片、结构化 tool result、JSON schema 和动态注入都可能占用窗口。</p>
-      <pre><code class="language-text">model context = system prompt
-              + assembled conversation history
-              + tool schemas
-              + tool results and attachments
+          <section class="article-body">
+            <p>
+              刚才那句“按上周定好的方案继续改”没被接上，背后常见有三种完全不同的原因：对话历史还在硬盘里，只是超出了本轮截取范围；重要结论只散落在长聊里，没人写进长期记忆文件；或者历史压缩时生成了摘要，偏偏漏掉了那条细节。
+            </p>
+            <p>
+              这三种情况表面上都叫“忘了”，修法却南辕北辙。想一查就准，先看清楚一次模型请求里到底装了哪些材料，以及它们在窗口快满时怎么减重。
+            </p>
 
-memory != model context
-transcript != model context</code></pre>
-      <p>这里两个“不等于”比公式本身更重要。transcript 是可持久化的会话记录；memory 是跨轮次甚至跨会话保留的精选事实；model context 是一次运行临时形成的视野。前两者可以成为第三者的来源，但都不会自动、完整地等于第三者。</p>
+            <div class="reading-contract">
+              <p>
+                <strong>这篇帮你搞清什么：</strong>读完以后，你能列出一次模型请求消耗窗口的全部组成部分，知道哪些工作区文件会按会话权限注入系统提示词，理解 <code>ContextEngine</code> 的五个生命周期钩子与宿主预算复核，分清临时裁剪（pruning）与历史压缩（compaction）对原始账本的不同影响，并掌握用 <code>/context</code> 诊断“失忆”的固定顺序。
+              </p>
+            </div>
 
-      <h3>1.2 workspace 提供工作目录，sandbox 负责隔离</h3>
-      <p>每个 Agent 有一个 workspace，默认是工具相对路径和 bootstrap 文件的根目录。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/workspace.ts"><code>workspace.ts</code></a> 负责建立目录和初始文件；运行时再读取这些文件，作为 Project Context 注入 system prompt。</p>
-      <p>“工作目录”不能被误读成“文件系统边界”。如果工具没有 sandbox 约束，绝对路径仍可能访问 workspace 外部；真正的文件、网络和进程隔离属于第六篇的 sandbox/tool policy。workspace 解决的是默认归属与协作材料，不独自承担安全性。</p>
-      <p>还要把 workspace 与 OpenClaw 自己的状态目录分开。前者保存 Agent 可编辑的说明、技能和记忆文件，后者保存配置、凭据、session store 等 runtime 状态。把 session 数据库放进 workspace，或把用户项目塞进 runtime state 目录，都会让备份、权限和迁移边界混乱。</p>
+            <div class="evidence-note">
+              <p>
+                <strong>资料基线：</strong>本文代码链接核对自 OpenClaw 提交
+                <a href="https://github.com/openclaw/openclaw/commit/762aa006f9482f44d7975efe9cef2679d498c885"><code>762aa006</code></a>（2026-11-26），对照同版本工作区引导、<code>ContextEngine</code>、内建运行时与
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/concepts/compaction.md">Compaction</a> 文档。
+              </p>
+            </div>
 
-      <h3>1.3 Project Context 只加载约定的 bootstrap 文件</h3>
-      <p>canonical bootstrap 集合有明确名字：<code>AGENTS.md</code> 约定工作方式，<code>SOUL.md</code> 描述人格与原则，<code>IDENTITY.md</code> 描述身份，<code>USER.md</code> 保存用户画像，首次初始化时还会加入 <code>BOOTSTRAP.md</code>；根 <code>MEMORY.md</code> 需要存在、通过会话隐私过滤与适用的 memory 来源检查，才会进入 Project Context。runtime 不会递归读取 workspace，也不会因为文件“看起来重要”就自动注入。</p>
-      <div class="table-wrap"><table><thead><tr><th>文件</th><th>默认角色</th><th>容易混淆之处</th></tr></thead><tbody>
-        <tr><td><code>AGENTS.md</code></td><td>仓库/工作流约定与行为边界。</td><td>不是任意命令执行器，仍受上层 policy 约束。</td></tr>
-        <tr><td><code>SOUL.md</code></td><td>角色、语气、原则。</td><td>人格文字不能代替访问控制。</td></tr>
-        <tr><td><code>IDENTITY.md</code></td><td>Agent 自我描述。</td><td>与 provider/model 身份是不同层。</td></tr>
-        <tr><td><code>USER.md</code></td><td>稳定的用户偏好与背景。</td><td>有独立长度上限，避免画像吞掉窗口。</td></tr>
-        <tr><td><code>BOOTSTRAP.md</code></td><td>首次启动引导。</td><td>初始化完成后不应继续当永久上下文膨胀源。</td></tr>
-        <tr><td><code>MEMORY.md</code></td><td>已存在时提供长期事实与决定。</td><td>shared session 会移除根 memory；它不是无条件公开的全局 prompt。</td></tr>
-      </tbody></table></div>
-      <p>每个文件和总 bootstrap 都有容量上限；太长时会截断，并在注入内容里留下 truncation marker。缺失的常规文件会留下可观察标记，但未创建的 <code>USER.md</code>、<code>MEMORY.md</code> 会直接跳过。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/workspace.ts">会话过滤</a>还会让 subagent 只保留 <code>AGENTS.md</code>，cron 只保留 <code>AGENTS.md</code>、<code>SOUL.md</code>、<code>IDENTITY.md</code>、<code>USER.md</code>；两者都不加载根 memory。这些差异不能简单归因于截断。</p>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/reference/templates/TOOLS.md#L8-L12"><code>TOOLS.md</code></a> 与 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/reference/templates/HEARTBEAT.md#L8-L21"><code>HEARTBEAT.md</code></a> 已退役：工具和环境说明迁入 <code>AGENTS.md</code> 的 <code>## Tools</code>，巡检说明迁入普通 Automation Job scratch；<code>openclaw doctor --fix</code> 负责迁移旧文件。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/reference/templates/BOOT.md#L8-L16"><code>BOOT.md</code></a> 仍供默认关闭的 boot-md hook 使用，启用后在 Gateway 启动时执行。默认 Project Context 列表由 bootstrap resolver 决定。配置了 memory runtime 时，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/bootstrap-files.ts#L193-L258">来源分类</a>还会检查 <code>USER.md</code> 与 <code>MEMORY.md</code>：支持分类的 runtime 只放行适合自动注入的来源；分类失败或选中的 runtime 不支持该合同，会排除这些材料并记录警告。来源检查与会话过滤在 hook 后继续生效。</p>
+            <h2>一、一次模型请求里到底装了哪些材料</h2>
+            <h3>1.1 模型窗口由系统提示、历史、工具定义和附件共同分摊</h3>
+            <p>
+              OpenClaw 每次调模型发出去的“上下文”，涵盖系统提示词、本轮挑出来的对话消息、工具调用与输出、图片附件以及所有暴露给模型的工具 JSON 参数定义。它们共用同一块上下文窗口——你就算一句话都没多聊，光多装了十个说明很长的工具，留给历史聊天的余量也会立刻变小。
+            </p>
+            <figure class="shape-example">
+              <pre><code class="language-text">本轮模型请求 = 系统提示词（含工作区规则 + 技能索引）
+             + 本轮挑出的对话消息
+             + 工具参数定义（JSON Schema）
+             + 工具返回结果与图片/文件附件</code></pre>
+              <figcaption>原始对话账本和长期记忆文件只充当原材料来源，本轮实际发给模型的永远是按预算拼出的临时视图。</figcaption>
+            </figure>
 
-      <h3>1.4 system prompt 每轮组合稳定规则与动态现场</h3>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/system-prompt.ts"><code>buildAgentSystemPrompt</code></a>根据本轮工具、技能 metadata、workspace、runtime、channel capability 与 sandbox 状态组合系统提示。workspace 文件是否重新进入请求，还取决于 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/bootstrap-files.ts#L39-L77"><code>contextInjection</code></a>：默认 <code>always</code> 每轮加载；<code>continuation-skip</code> 在当前历史分支已有完整注入完成标记时跳过后续注入；<code>never</code> 关闭自动注入。</p>
-      <p>例如 Alice 设置下面的策略后，首个符合条件的运行仍会加载文件，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/embedded-agent-runner/run/attempt-finalize.ts#L274-L305">成功结束后才写入完成标记</a>。后续轮次扫描最近 500 条分支记录；先遇到 reset 或 compaction 边界、扫描范围内找不到标记，都会恢复加载。因此改文件能否在下一轮体现，要同时检查注入模式、完成标记、会话过滤和长度预算。</p>
-      <pre><code class="language-json">{
-  "agents": {
-    "defaults": { "contextInjection": "continuation-skip" }
-  }
-}</code></pre>
-      <p>运行时还区分 Agent 的固定 workspace 与本轮执行项目。两者不同时，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts#L111-L166">加载路径</a>可以把执行项目根目录的 <code>AGENTS.md</code> 加入材料，并标记 <code>execution-project</code> 来源；文件可读性、workspace 上下文是否完整、lightweight 模式和 cron 类型都会影响完成标记的记录条件。稳定规则留在文件中，时间与沙箱状态由本轮生成，便于分别诊断内容更新与运行条件。</p>
-      <p>斜杠 directive 属于前处理。<code>/think</code>、<code>/model</code>、<code>/queue</code> 等控制信息先更新 runtime/session 设置，再从送给模型的用户正文中剥离。模型收到处理后的任务正文。</p>
+            <h3>1.2 工作区只按名单加载说明文件，并按会话隐私过滤</h3>
+            <p>
+              每个 Agent 拥有自己的工作目录（<code>workspace</code>），保存团队协作规则、技能和记忆文件；而凭据、配置和 SQLite 会话库则单独放在运行状态目录里，两套目录各管各的权限和备份。注意，工作目录只提供默认相对路径，真正的文件和进程隔离由第六篇的沙箱与工具策略负责。
+            </p>
+            <p>
+              运行时只加载约定好名字的引导文件，不会盲目扫遍整个目录：
+            </p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>文件</th>
+                    <th>默认职责</th>
+                    <th>容易忽略的边界</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>AGENTS.md</code></td>
+                    <td>仓库约定、工具习惯与工作流规则。</td>
+                    <td>受上层工具策略和安全边界约束。</td>
+                  </tr>
+                  <tr>
+                    <td><code>SOUL.md</code></td>
+                    <td>角色语气与行事原则。</td>
+                    <td>影响表达风格，不替代访问控制。</td>
+                  </tr>
+                  <tr>
+                    <td><code>IDENTITY.md</code></td>
+                    <td>Agent 自我身份说明。</td>
+                    <td>独立于底层模型供应商身份。</td>
+                  </tr>
+                  <tr>
+                    <td><code>USER.md</code></td>
+                    <td>长期用户偏好与背景画像。</td>
+                    <td>有独立字数上限，避免挤占历史空间。</td>
+                  </tr>
+                  <tr>
+                    <td><code>BOOTSTRAP.md</code></td>
+                    <td>首次初始化向导。</td>
+                    <td>完成初始化后自动退出常驻注入。</td>
+                  </tr>
+                  <tr>
+                    <td><code>MEMORY.md</code></td>
+                    <td>人工或 Agent 沉淀的长期事实与决定。</td>
+                    <td>仅私聊会话在通过来源核查后加载，群聊/子代理/定时任务自动剥离。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              单文件和总引导字数都有上限，超出会被截断并留下截断标记。
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/workspace.ts#L839-L860">会话过滤函数 <code>filterBootstrapFilesForSession</code></a>
+              还会按场景收紧名单：子代理只保留 <code>AGENTS.md</code>，定时任务只保留 <code>AGENTS.md</code>、<code>SOUL.md</code>、<code>IDENTITY.md</code> 与 <code>USER.md</code>，非私聊场景统统移除根 <code>MEMORY.md</code>，防止私人画像漏进团队群。
+            </p>
 
-      <h3>1.5 Skills 按需展开，工具 schema 随请求发送</h3>
-      <p>为了控制成本，system prompt 默认只列出可用 skill 的名字、摘要和位置。模型判断需要某项能力时，才通过读取 <code>SKILL.md</code> 加载完整指令。若把每个 skill 的全文永久注入，安装得越多，模型真正留给任务和历史的空间反而越少。</p>
-      <p>工具的成本分两处：system prompt 中的名称/简述，以及 provider 请求里的 JSON schema。直接暴露的工具携带自己的参数 schema；Tool Search 或 Code Mode 则保留控制工具与必要的直接工具，把其余参数合同留到发现时展开。预算应按本轮实际发送的目录、schema 与后续检索结果计算。第五篇会继续追这条能力装配路径。</p>
-      <div class="note"><p><strong>一个实用判断：</strong>skill 指出何时读取操作手册；直接 schema 描述当前可发出的结构化调用。延迟工具先通过搜索或 describe 取得所需参数合同，真实执行仍由宿主校验。</p></div>
+            <details>
+              <summary>展开看细节：退役文件、来源核查、续跑跳过注入与多项目 <code>AGENTS.md</code></summary>
+              <p>
+                <strong>已退役的旧文件名：</strong>早年的
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/reference/templates/TOOLS.md#L8-L12"><code>TOOLS.md</code></a>
+                已迁入 <code>AGENTS.md</code> 的 <code>## Tools</code> 小节，
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/reference/templates/HEARTBEAT.md#L8-L21"><code>HEARTBEAT.md</code></a>
+                已迁入自动化巡检记录（运行 <code>openclaw doctor --fix</code> 可自动迁移）；
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/reference/templates/BOOT.md#L8-L16"><code>BOOT.md</code></a>
+                专供默认关闭的启动钩子在 Gateway 启动时执行。
+              </p>
+              <p>
+                <strong>记忆来源核查：</strong>启用了记忆运行时之后，
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/bootstrap-files.ts#L166-L223">来源分类检查</a>
+                会在加载 <code>USER.md</code> 和 <code>MEMORY.md</code> 前验证文件写入来源是否符合自动注入资格，分类失败或运行时不支持该合同时会自动排除并记警告。
+              </p>
+              <p>
+                <strong>按需减少重复注入（<code>contextInjection</code>）：</strong>
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/bootstrap-files.ts#L43-L82"><code>resolveContextInjectionMode</code></a>
+                支持三种模式：默认 <code>always</code> 每轮加载；<code>never</code> 关闭自动加载；<code>continuation-skip</code> 会在首个完整成功回合通过
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/run/attempt-finalize.ts#L295-L325"><code>attempt-finalize.ts</code></a>
+                写入完成标记，后续回合往前扫描最近 500 条分支记录——找到标记就跳过重复注入，若先撞上重置或压缩边界则恢复重新加载（详见
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts#L90-L145"><code>attempt-bootstrap-prepare.ts</code></a>）。
+              </p>
+              <p>
+                <strong>跨仓库执行项目：</strong>当本轮实际运行的仓库目录与 Agent 固定工作区不同时，
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/bootstrap-files.ts#L251-L276"><code>resolveBootstrapFilesForRun</code></a>
+                还会把目标项目根目录的 <code>AGENTS.md</code> 带着 <code>execution-project</code> 来源标记一起加入项目上下文。
+              </p>
+            </details>
 
-      <h2>二、ContextEngine 怎样选择本轮消息并维护历史</h2>
-      <h3>2.1 ContextEngine 组装模型输入，不自动替代 session store</h3>
-      <p>默认的 <code>legacy</code> context engine 保留原有行为：ingest 和 afterTurn 基本不做额外工作，assemble 让现有 sanitize/validate/limit pipeline 处理消息，compact 委托内建总结。插件可以占用唯一的 <code>plugins.slots.contextEngine</code>，但它接管的是上下文生命周期，不自动成为 transcript 的唯一数据库。</p>
-      <p><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/context-engine/types.ts"><code>ContextEngine</code></a> 的核心生命周期可按时间读：</p>
-      <ol>
-        <li><strong>ingest：</strong>消息进入 session 时，让 engine 保存、索引或观察它。</li>
-        <li><strong>assemble：</strong>每次模型请求前，根据 token budget 返回有序 messages，并可附加 <code>systemPromptAddition</code>。</li>
-        <li><strong>compact：</strong>窗口接近上限或用户执行 <code>/compact</code> 时，缩减旧历史。</li>
-        <li><strong>afterTurn：</strong>成功运行结束后更新索引、持久状态或安排后台维护。</li>
-        <li><strong>maintain（可选）：</strong>通过受控 rewrite API 做 transcript 维护，可配置后台执行。</li>
-      </ol>
-      <p><code>assemble</code> 返回的是本轮消息序列，并可增加 system prompt 片段；<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/harness/context-engine-lifecycle.ts">实际调用</a>给它 messages、预算、当前用户 prompt 与可用工具名集合，并不把完整 system prompt 和工具 JSON schema 都交给它重建。运行时另外组装这些材料，最终送给 provider。选择消息也不授权插件任意删改持久记录：重写 transcript 仍须走 runtime context 的安全接口。</p>
+            <h3>1.3 系统提示词现拼现用，技能按需翻手册</h3>
+            <p>
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/system-prompt.ts#L263-L325"><code>buildAgentSystemPrompt</code></a>
+              每一轮都会把静态规则和当前现场（可用工具、渠道能力、时间、沙箱状态）现拼成系统提示词；像 <code>/think</code>、<code>/model</code>、<code>/queue</code> 这类斜杠指令会在预处理阶段生效并剥离，留给模型干净的任务正文。
+            </p>
+            <p>
+              为了省下宝贵的上下文预算，系统提示词默认只放每个已安装技能的名称、简述和文件路径——等模型真的遇到相关任务时，再按需去读完整的 <code>SKILL.md</code>。工具则有两笔开支：系统提示词里的简述，加上请求体里的 JSON 参数定义；开启延迟发现（Tool Search 或 Code Mode）后，只先放少量入口工具，其余参数合同等到搜索命中再展开（第五篇详细展开）。
+            </p>
 
-      <p>消息选择完成后，宿主还要检查真正准备发给 provider 的请求。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/context-engine/types.ts#L5-L25"><code>estimatedTokens</code> 是 engine 的估计值</a>；宿主依据实际 system prompt、messages 与 tools 估算容量，满足连续请求条件时结合本轮上一请求的实测用量。即使 engine 声明 <code>ownsCompaction</code>，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/embedded-agent-runner/run/attempt-stream.ts#L459-L479">首个出站请求也接受宿主检查</a>。例如 engine 只返回短历史，却遗漏本轮大工具 schema 的成本，宿主仍会把工具计入请求预算；<code>preassembly_may_overflow</code> 提供原始历史压力诊断，容量许可依据实际出站窗口。</p>
+            <h2>二、ContextEngine 怎样挑出本轮消息并守住数据边界</h2>
+            <h3>2.1 五个生命周期钩子与宿主最终预算复核</h3>
+            <p>
+              OpenClaw 把“怎么从历史里挑选本轮消息”抽成可替换的插槽 <code>plugins.slots.contextEngine</code>（默认内置 <code>legacy</code> 引擎）。
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/context-engine/types.ts#L352-L490"><code>ContextEngine</code> 接口</a>
+              按时间轴开放五个阶段：
+            </p>
+            <ol>
+              <li><strong><code>ingest</code>：</strong>新消息进入会话时做记录、索引或观察。</li>
+              <li><strong><code>assemble</code>：</strong>每次发模型请求前，在给定预算内返回有序消息列表，并可附带 <code>systemPromptAddition</code>。</li>
+              <li><strong><code>compact</code>：</strong>窗口逼近上限或用户敲 <code>/compact</code> 时，收拢旧对话。</li>
+              <li><strong><code>afterTurn</code>：</strong>回合成功落幕后更新索引或安排维护。</li>
+              <li><strong><code>maintain</code>（可选）：</strong>通过受控重写接口做后台整理。</li>
+            </ol>
+            <p>
+              在
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/harness/context-engine-lifecycle.ts#L309-L445">实际生命周期调用</a>
+              里，引擎拿到历史消息、预算和工具名列表，负责挑选消息序列；完整的系统提示词和工具 JSON 定义由宿主统一拼装。发请求之前，宿主还会通过
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/run/attempt-prompt-preflight.ts#L129-L190">请求前预算复核</a>
+              与
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/run/attempt-stream.ts#L456-L503">回合中实测用量锚定</a>
+              独立核算真实出站体积——引擎返回的
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/context-engine/types.ts#L5-L35"><code>estimatedTokens</code></a>
+              只作参考，哪怕引擎自己接管了压缩（<code>ownsCompaction</code>），宿主仍会把庞大工具定义的真实开销算进去。
+            </p>
+            <p>
+              如果要让自定义引擎持久化接管已接纳的当前回合，它必须声明回合围栏并实现基于 <code>advancementKey</code> 的原子幂等 <code>commitTurn</code>——同一次重试不会把用户的同一句话写进外部索引两遍；缺少完整声明时，宿主会保守地把该回合留在内置路径处理。
+            </p>
 
-      <h3>2.2 turn fence 防止重试重复写入当前消息</h3>
-      <p>一个 custom engine 可能把 transcript 同步进向量库，再按相关性组装上下文。真正危险的地方在 retry：同一个用户 turn 若第一次 provider 请求失败并重试，engine 不能把它提交两次，也不能在组装时一会儿看见当前消息、一会儿看不见。</p>
-      <p>因此持久接管 admitted turn 时，engine 要声明 current-turn fence 与 atomic-idempotent advancement，并用 <code>advancementKey</code> 实现原子 <code>commitTurn</code>。相同 key 的重试必须返回 duplicate，而不是追加第二份记录。没有完整声明时，host 会保守地让该逻辑 turn 回到 legacy 路径，避免插件创造双写历史。</p>
-      <p>这条合同值得迁移到所有“外部记忆 + Agent”系统：检索相关性只是读路径；幂等提交、可重复组装和当前 turn 的可见边界才决定状态能不能相信。</p>
+            <h3>2.2 对话账本、长期记忆和本轮输入各管一摊</h3>
+            <figure class="hero-image">
+              <img
+                src="../assets/context-state-owners.png"
+                alt="对话账本保存持久会话历史，长期记忆按需检索，经会话过滤的项目上下文与选出历史合拼成本轮临时模型输入"
+              />
+              <figcaption>三份数据分属不同职责：账本管如实留档，记忆管跨天提炼，模型输入管本轮视野。</figcaption>
+            </figure>
+            <p>
+              <strong>对话账本（transcript）</strong>按真实发生顺序记录这个 <code>sessionId</code> 里的每句话、每次工具请求和返回；<strong>长期记忆</strong>把精选决定写进 <code>MEMORY.md</code>、把每日流水记进 <code>memory/YYYY-MM-DD.md</code>，供私聊主会话加载或按权限检索；<strong>本轮模型输入</strong>是 <code>assemble</code> 现拼的一次性视图，用完即止。跨会话回忆（recall）也严守边界：只从获准读取的其他私有账本里捞相关片段，原封不动保留各自的 <code>sessionKey</code> 和权限归属。
+            </p>
 
-      <h3>2.3 Transcript、Memory 与本轮模型输入分别保存不同内容</h3>
-      <figure class="hero-image"><img src="../assets/context-state-owners.png" alt="Transcript 保存持久会话记录，Memory 按需检索，Project Context 经会话过滤后进入临时组装的本轮模型输入；保存内容不等于本轮可见内容" /><figcaption>图示区分持久来源与临时输入，不表示自动互写。虚线只画按需检索；允许的会话也可通过 Project Context 加载根 MEMORY.md，具体过滤见 1.3。</figcaption></figure>
-      <p>Transcript 按顺序记录某个 sessionId 里真实发生的消息、tool call 与 result。Memory 保存经过筛选、希望长期复用的事实与决定。本轮模型输入则是 <code>assemble</code> 临时选出的消息序列；请求结束后，这份临时序列不需要再次写成历史。</p>
-      <p><code>MEMORY.md</code> 用于 curated long-term memory，<code>memory/YYYY-MM-DD.md</code> 用于每日记录。main private session 可以把长期 memory 作为受信上下文或检索来源；群组与其他 session 不应无条件拿到同一份私人画像。memory retrieval 是一次有权限边界的选择性桥接，不是“把所有记忆文件 concat 进 prompt”。</p>
-      <p>上一章提到的跨会话 recall 也遵循同样边界：它可以从其他获准 transcript 中检索片段，但不会合并 session key，不会改变原 transcript owner。否则“记得相关事实”就会意外变成“继承另一个会话的全部权限”。</p>
-
-      <h2>三、历史变长后怎样缩减模型输入</h2>
-      <h3>3.1 Pruning 只缩本轮输入，Compaction 写入持久摘要</h3>
-      <figure class="hero-image"><img src="../assets/context-compaction-pruning.png" alt="OpenClaw pruning 与 compaction：pruning 只裁剪本轮输入中的较旧工具结果；compaction 追加摘要与保留起点，后续输入使用摘要和近期消息，两条路径都保留原始历史" /><figcaption>图中 compaction 展示客户端成功生成摘要的路径。两条路径对照不同持久语义：裁剪改变本轮副本；压缩追加记录并保留原历史。自动压缩的无新摘要超时恢复见 3.4。</figcaption></figure>
-      <p>两者都让模型输入变小，但持久语义完全不同。Pruning 在组装时丢弃旧 tool result 的大块内容，只影响 in-memory prompt；磁盘 transcript 仍保留完整结果，之后可以审计或在不同策略下重新组装。它适合处理可复现、已失去即时价值的工具输出。</p>
-      <p>默认客户端 compaction 把旧 conversation 总结成摘要，并<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/sessions/session-manager-entries.ts">追加 compaction 记录</a>，其中 <code>firstKeptEntryId</code> 标出保留消息的起点。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/packages/agent-core/src/harness/session/session.ts">下次重建上下文</a>时，运行时用最新摘要加保留的近期消息继续推理。<strong>原始历史仍然保存在磁盘；有损的是摘要代表的模型视图，而不是压缩把旧记录直接抹掉。</strong>摘要与切分点持久化，因此其影响会延续到后续请求。</p>
-      <div class="table-wrap"><table><thead><tr><th>机制</th><th>本轮 context</th><th>持久 transcript</th><th>适合解决</th></tr></thead><tbody>
-        <tr><td>Pruning</td><td>移除较旧 tool results。</td><td>不改写。</td><td>工具输出占用过大，但仍需保留审计记录。</td></tr>
-        <tr><td>Compaction</td><td>summary + recent messages。</td><td>追加 summary 与保留起点，原始历史仍在。</td><td>对话本身长期增长，必须越过窗口边界。</td></tr>
-      </tbody></table></div>
-      <p>所以“context 里没看到”不能直接推出“数据被删除”：assembly 可能没有选中，pruning 可能只裁掉本轮结果，compaction 则可能让摘要漏掉了细节。下面是简化的状态形状，省略记录 id、父节点和时间；关键是追加压缩记录，而不是覆盖 Alice 原来的决定。</p>
-
-      <pre><code class="language-text">持久历史：旧消息 … + 近期消息 …
-追加记录：{ type: "compaction", summary: "已确定方案 …",
+            <h2>三、聊久了窗口快满，怎么给输入瘦身</h2>
+            <h3>3.1 临时裁剪只瘦本轮，历史压缩追加持久摘要</h3>
+            <figure class="hero-image">
+              <img
+                src="../assets/context-compaction-pruning.png"
+                alt="临时裁剪只在内存里缩减较旧的工具结果，不改磁盘记录；历史压缩在账本末尾追加摘要和保留起点，原始旧消息继续保留在磁盘"
+              />
+              <figcaption>两条减重路线都保留原始历史账本：裁剪只影响当前这一发请求，压缩追加的摘要则服务后续所有轮次。</figcaption>
+            </figure>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>瘦身方式</th>
+                    <th>本轮模型看到什么</th>
+                    <th>硬盘账本变不变</th>
+                    <th>最适合解决什么</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>临时裁剪（Pruning）</td>
+                    <td>删去或缩略较早的大段工具输出。</td>
+                    <td>原样不动。</td>
+                    <td>跑完测试或读大日志留下的冗长输出，仍需留档备查。</td>
+                  </tr>
+                  <tr>
+                    <td>历史压缩（Compaction）</td>
+                    <td>最新摘要 + 从保留起点往后的近期消息。</td>
+                    <td>末尾追加压缩记录（含 <code>firstKeptEntryId</code>），旧消息原封不动留在盘上。</td>
+                    <td>连续聊了几天，纯靠裁工具输出仍装不下。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              执行客户端压缩时，系统把旧对话浓缩成一段摘要，通过
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/sessions/session-manager-entries.ts#L57-L125"><code>appendCompactionAsync</code></a>
+              在账本末尾追加一条带 <code>firstKeptEntryId</code> 的压缩记录；下一轮
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/packages/agent-core/src/harness/session/session.ts#L31-L105">重建上下文</a>
+              时，运行时直接从最新摘要加保留尾部起步。所以<strong>原始聊天记录一直保存在磁盘上，只是模型后续看到的视野换成了“摘要 + 近期原文”</strong>。
+            </p>
+            <pre><code class="language-text">硬盘账本：旧消息 … + 近期消息 …
+追加记录：{ type: "compaction", summary: "上周已定好折扣计算方案 …",
             firstKeptEntryId: "recent-user-entry", tokensBefore: 42000 }
-下轮输入：摘要 + 从 recent-user-entry 开始的保留消息
-原始历史：仍可从会话存储读取</code></pre>
+下轮输入：摘要 + 从 recent-user-entry 开始的近期原文</code></pre>
 
-      <h3>3.2 Memory flush 与可选维护何时运行</h3>
-      <p>Memory flush 是一次静默 housekeeping turn，提醒 Agent 把值得长期复用的事实追加到 memory 文件。摘要延续当前会话，memory 服务更长期的检索，两者不互相替代。但“压缩前先 flush”并不等于每次用户提问都必须同步等待一次记忆整理。</p>
-      <p>内建运行时把<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/command/maintenance.ts">必要的推理前维护</a>与<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/session-maintenance/run.ts">可选的回复后维护</a>分开。需要先缩减历史才能推理时，前台仍执行必要 compaction，并可在它前面尝试 flush。持续运行的 Gateway 则把额外 flush/compaction 放到回复投递已结束、前台写入者已退出之后，使用独立会话写入许可和本轮剩余时间；一次性 <code>openclaw agent --local</code> 不启动这种返回后的可选工作。</p>
-      <p>例如 Alice 收到回复后马上发来下一条消息，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/session-maintenance/coordinator.ts">前台协调器</a>会取消可抢占的维护，并等待它真正结束后才读取会话。取消信号不是“写入已经停止”的证明，也不会撤销已经提交的摘要。可选维护失败只记录故障，不能把已经完成的回复替换成失败。</p>
+            <h3>3.2 压缩前抢救记忆，以及回复后的后台整理</h3>
+            <p>
+              压缩生成的摘要帮当前会话轻装前行，却难免丢掉某些细枝末节。Memory flush 是一轮静默整理的回合，在压缩把旧细节概括掉之前，提醒 Agent 把真正值得长期保存的决定追加写进记忆文件（此时工具被收窄为只读加指定记忆文件追加写，仍要通过工具策略检查）。
+            </p>
+            <p>
+              为了不让每次聊天都白白干等整理，运行时把维护拆成两段：模型推理前如果历史必须缩减，前台先完成必要压缩（见
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/command/maintenance.ts#L19-L60"><code>maintenance.ts</code></a>）；
+              而在常驻 Gateway 里，可选的回复后记忆整理与预防性压缩会排在回信送达、前台写手退出之后，由
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/session-maintenance/run.ts#L50-L70">独立维护任务</a>
+              利用剩余预算悄悄完成。如果你紧接着又发来新消息，
+              <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/session-maintenance/coordinator.ts#L113-L135">协调器</a>
+              会取消可抢占的后台维护，并等它真正落盘收手后再交出读取权，避免两股写手撞在一起；后台整理就算偶发失败，也只记日志，保持已经送出的回复完好无损。
+            </p>
 
-      <div class="table-wrap"><table><thead><tr><th>时刻</th><th>谁执行</th><th>保证与限制</th></tr></thead><tbody>
-        <tr><td>模型请求前，历史必须缩减</td><td>前台运行</td><td>必要 compaction 成功后再推理；失败保留会话并报告。</td></tr>
-        <tr><td>回复投递与前台写入结束后</td><td>独立维护运行</td><td>有条件地 flush、compact；可能没有工作或剩余时间。</td></tr>
-        <tr><td>下一条消息到达</td><td>前台协调器</td><td>取消并等待维护结束，避免两个写入者同时改变历史。</td></tr>
-      </tbody></table></div>
-      <p>flush 的单独模型 override 是精确选择，不继承 session fallback chain。其工具只保留读和针对指定 memory 文件的 append-only 写入，之后仍须通过正常 tool policy；若写工具最终被移除，运行时会警告无法保存。最可靠的实践仍是及时记下决定，而不是依赖窗口将满时的一次抢救。</p>
+            <details>
+              <summary>展开看细节：防超时、防截断、质量守卫与超时确定性切分</summary>
+              <p>
+                <strong>工具配对与有界选材：</strong>压缩切分点始终把“助手工具请求”和“工具返回结果”成对保留在同一侧。按
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/concepts/compaction.md#L19-L55">最新压缩规范</a>，
+                内建总结器将单次总结输入上限控制在 160,000 字符（约 4 万 token），优先按比例分配给最新原文、较早用户指令与分散历史片段，并标出省略条数；图片等非文本内容替换为明确占位符。如果跑完工具后撞上供应商窗口溢出，内建运行时还能基于已落盘的工具结果就地压缩续跑，避免重复执行已经完成的外部修改。
+              </p>
+              <p>
+                <strong>空闲窗口超时与截断拒绝：</strong>
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/compaction-safety-timeout.ts#L9-L45">安全超时器</a>
+                默认提供 180 秒空闲窗口，有实质进度即可续期，总时长封顶十个窗口。如果总结输出撞到 <code>stopReason === "length"</code> 被截断，
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/packages/agent-core/src/harness/compaction/summarization-completion.ts#L212-L234"><code>summarization-completion.ts</code></a>
+                会直接拒收残缺摘要（推理模型把输出额度全耗在思考上时，报错还会明确提示关闭压缩思考等级或更换摘要模型）。
+              </p>
+              <p>
+                <strong>质量守卫与超时确定性兜底：</strong>开启 <code>safeguard</code> 质量守卫时，
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/agent-hooks/compaction-safeguard.ts#L495-L530"><code>compaction-safeguard.ts</code></a>
+                会核查未完成需求与精确标识符，多次纠正仍塞不下时才启用降级摘要并记下 <code>qualityDegraded: true</code>。而在自动压缩里，如果总结请求超时或收到 HTTP 408/504 且没有现成摘要可复用，
+                <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/compaction-session-execution.ts#L565-L605"><code>compaction-session-execution.ts</code></a>
+                会切换到确定性缩减路径（<code>"deterministic"</code>）：直接提交安全的近期消息与完整工具配对边界，让卡死的长会话顺利脱困，同时原始记录继续留在账本里备查。
+              </p>
+            </details>
 
-      <h3>3.3 窗口溢出时仍要保留消息与工具结果的配对</h3>
-      <p>运行前会估算 prompt 是否接近 provider context window；运行中也可能从 provider 收到 overflow。legacy engine 可触发 compaction 并重试，拥有 compaction 的 custom engine 则负责自己的 compact 合同。无论哪条路径，都要保住 tool call/result 配对、当前用户 turn 和可继续的 recent history。</p>
-      <p>compaction 受<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/embedded-agent-runner/compaction-safety-timeout.ts#L9-L32">空闲窗口与总时长上限</a>保护：默认空闲窗口 180 秒，实质进度可以续期，总时长最多十个窗口；自定义 engine 需要声明接收 <code>onProgress</code>。取消整个运行后停止启动恢复工作，已提交摘要继续保留。工具调用尤其需要保留配对：assistant tool call 与对应 result 不能裁成孤儿。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/concepts/compaction.md">当前内建运行时</a>还能在工具结果已经落定后遇到 provider overflow 时，基于已记录结果压缩并继续，保留当前模型、账户和原请求，避免重新执行已经完成的外部动作；待执行工具、审批等待与取消不能借此路径继续。</p>
-      <p>因此缩减上下文不只是 token 算术。系统还要修复 transcript 结构、满足 provider 约束，并保证重试不会打乱已经发生的工具副作用。</p>
+            <h2>四、真遇到 Agent “忘了”，按这五步查准根因</h2>
+            <p>
+              排查之前，先用内置命令看清上一轮真正发给模型的账单，省得靠猜：
+            </p>
+            <pre><code class="language-text">/context list      # 看系统提示、历史、工具定义各自占了多少
+/context detail    # 展开体积最大的提示词块和工具 Schema
+/context map       # 一眼看清预算分布比例
+/compact 重点保留上周定好的折扣方案、改过的文件路径和待办项</code></pre>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>症状</th>
+                    <th>优先排查哪一层</th>
+                    <th>对症处理</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>同一聊天突然像开了新对话</td>
+                    <td>路由 / <code>lifecycleRevision</code> / 重置边界</td>
+                    <td>核对 <code>sessionKey</code> 与最近一次重置记录，别只看 <code>sessionId</code> 没变就以为上下文连续。</td>
+                  </tr>
+                  <tr>
+                    <td><code>AGENTS.md</code> 后半段规则好像没生效</td>
+                    <td>工作区引导文件</td>
+                    <td>检查 <code>/context detail</code> 里有没有截断标记、注入模式是否为 <code>continuation-skip</code>，把长规则精简拆分。</td>
+                  </tr>
+                  <tr>
+                    <td>刚才工具打出的日志模型说没看见</td>
+                    <td>本轮视图 / 临时裁剪</td>
+                    <td>检查临时裁剪策略；原始日志仍在硬盘账本里。</td>
+                  </tr>
+                  <tr>
+                    <td>上周敲定的方案被摘要一带而过</td>
+                    <td>历史压缩</td>
+                    <td>给 <code>/compact</code> 明确焦点，以后把关键决定趁早写进 <code>MEMORY.md</code>。</td>
+                  </tr>
+                  <tr>
+                    <td>另一段私聊里提过的事没召回</td>
+                    <td>长期记忆与检索</td>
+                    <td>核查文件是否写盘、来源分类是否放行、检索权限是否匹配当前会话。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
 
-      <h3>3.4 摘要生成、质量检查与提交分别完成</h3>
-      <p>Alice 的旧决定可能在摘要生成前就超出总结请求的输入预算。<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/docs/concepts/compaction.md#L18-L22">内建总结器会有界选择历史</a>：优先保留近期消息，并为较早的用户要求、开头消息与分散历史片段分配空间；遗漏区间带标记。原始 transcript 继续保存，摘要只能依据实际送入总结器的材料。</p>
-      <p>生成过程被输出 token 上限截断时，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/packages/agent-core/src/harness/compaction/summarization-completion.ts#L190-L210">总结器拒绝该输出</a>。启用 safeguard quality guard 时还会核查结构、未完成要求与精确标识符；修正次数耗尽或必要事实无法装入预算时，<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/agent-hooks/compaction-safeguard.ts#L914-L945">可采用已生成的降级摘要</a>并记录 <code>details.qualityDegraded</code>。此时会话继续，但后续模型可能失去旧细节；<code>/status</code> 与可见警告用于提示这一状态。一般生成错误、模型或凭据解析失败且没有可用摘要时，保留当前历史视图；用户取消会停止恢复。新配置的 compaction 默认采用 <code>safeguard</code>，已有配置仍需检查有效 mode。</p>
+            <div class="note key-point">
+              <p>
+                <strong>带走六条上下文治理经验：</strong>
+                第一，硬盘留档、长期记忆和本轮模型输入各司其职；
+                第二，工作区引导文件定死名单、设好上限，并按私聊/群聊做隐私过滤；
+                第三，技能按需读文档，工具参数定义紧盯实际出站预算；
+                第四，宿主对出站请求独立算总账，不被插件的局部估算蒙蔽；
+                第五，临时裁剪省本轮，历史压缩追加持久摘要，两者都留住原始账本；
+                第六，重要决定趁早写进长期记忆，把压缩前整理留作最后一道保险。
+              </p>
+            </div>
 
-      <p>自动压缩另有<a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/embedded-agent-runner/compaction-session-execution.ts#L540-L568">摘要超时恢复</a>：总结期限到达或收到 HTTP 408/504，运行仍活跃且没有可复用摘要时，可以确定性地提交缩减边界。它保留近期消息、完整工具配对、待处理请求与已有摘要，并记录跳过的旧消息数量；尚未总结的旧事实会离开后续模型输入，原 transcript 仍可检索。此路径记录诊断日志，不额外发聊天通知。手动 <code>/compact</code>、停止与整轮超时继续按各自失败或取消语义处理。</p>
+            <nav class="chapter-pager" aria-label="上下篇导航">
+              <a href="../routing-sessions/">
+                <span class="pager-label">上一篇 · 第三篇</span>
+                <span class="pager-title">← 消息进来后，怎样分给对应的 Agent、会话和队列</span>
+              </a>
+              <a class="pager-next" href="../capability-assembly/">
+                <span class="pager-label">下一篇 · 第五篇</span>
+                <span class="pager-title">工具、技能、插件和 Hooks 怎样装进当前回合 →</span>
+              </a>
+            </nav>
 
-      <h2>四、怎样确认 Agent 为什么“忘记”</h2>
-      <h3>4.1 用报告检查实际请求，而不是猜聊天页</h3>
-      <p><code>/context list</code> 先看总贡献，<code>/context detail</code> 展开最大的 system prompt 与 tool schema，<code>/context map</code> 用更直观的分布观察预算。报告优先使用上一次 embedded run 真正捕获的 system prompt；没有 run report 时才现场估算。</p>
-      <p>排查顺序可以固定为：先确认 route、sessionId 与 lifecycleRevision 是否正确，再确认 transcript 是否有原始事实，再看 Project Context 是否截断、memory 是否写入/检索，最后看 pruning/compaction 与工具 schema 占比。这样不会一见“忘记”就盲目扩大窗口。</p>
-      <pre><code class="language-text">/context list
-/context detail
-/context map
-/compact Focus on decisions, constraints, and unfinished work</code></pre>
-      <p><code>/compact</code> 的 focus 提示应描述希望摘要保留的结构，而不是让它编造新事实。压缩前后最好用可验证的任务状态、文件路径、决定与未完成项做检查点。</p>
-
-      <h3>4.2 五种“忘记”对应五个检查位置</h3>
-      <div class="table-wrap"><table><thead><tr><th>症状</th><th>可能 owner</th><th>正确动作</th></tr></thead><tbody>
-        <tr><td>同一聊天突然像新会话</td><td>route / lifecycleRevision / sessionId</td><td>检查 key 与 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/auto-reply/reply/session.ts">reset 边界</a>：普通持久会话保留 sessionId，推进 lifecycleRevision 并追加边界；不要仅凭 sessionId 判断上下文是否延续。</td></tr>
-        <tr><td>规则文件后半段不生效</td><td>Project Context</td><td>检查 bootstrap cap、截断标记，拆短稳定规则。</td></tr>
-        <tr><td>工具输出仍在磁盘但模型看不到</td><td>Runtime View</td><td>检查 pruning 和当前 assembly；不要认定 transcript 丢失。</td></tr>
-        <tr><td>旧决定被摘要概括掉</td><td>Compaction</td><td>改进 focus/summary 质量，并把耐久决定提前写入 memory。</td></tr>
-        <tr><td>跨会话事实没有召回</td><td>Memory/retrieval</td><td>检查是否写入、索引、权限和检索命中；不要合并 transcripts。</td></tr>
-      </tbody></table></div>
-
-      <h3>4.3 七条可以迁移的上下文规则</h3>
-      <ol>
-        <li><strong>持久记录与模型视野分开。</strong>保存成功不代表每轮都应完整注入。</li>
-        <li><strong>每类信息都有明确保存位置。</strong>transcript、memory、workspace 与本轮模型输入不互相冒充。</li>
-        <li><strong>bootstrap 要显式且有界。</strong>递归吞目录既昂贵，也让注入来源无法审计。</li>
-        <li><strong>能力有双重成本。</strong>skill 目录适合按需展开，tool schema 必须精确但应保持紧凑。</li>
-        <li><strong>assembly 与 rewrite 分权。</strong>选择本轮材料不等于获得任意改历史的权限。</li>
-        <li><strong>pruning 是视图优化，compaction 是持久迁移。</strong>两者的恢复和审计承诺不同。</li>
-        <li><strong>有损压缩前先提炼长期事实。</strong>memory flush 是最后防线，不应是唯一写记忆时机。</li>
-      </ol>
-      <p>下一篇不再问“模型看到了什么”，而是问“模型为什么能做这些事”。我们会把 tools、skills、plugins 与 hooks 拆成一条能力装配链，分清说明、发现、注册、策略过滤和执行分别发生在哪一层。</p>
-
-      <h2 id="sources">参考源码与文档</h2>
-      <ul>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/session-maintenance/run.ts">session-maintenance/run.ts</a> · <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/session-maintenance/coordinator.ts">coordinator.ts</a> · <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/agent-tools.ts">agent-tools.ts</a>：回复后维护、前台抢占与 memory-flush 工具限制。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/workspace.ts">workspace.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/embedded-agent-helpers/bootstrap.ts">bootstrap.ts</a>：workspace 文件创建、加载、截断与 Project Context 注入。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/system-prompt.ts">system-prompt.ts</a>：工具、skills、runtime、workspace 与 bootstrap 的 system prompt 组装。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/context-engine/types.ts">context-engine/types.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/context-engine/registry.ts">registry.ts</a>：生命周期合同、slot 与 engine 注册。</li>
-        <li><a href="https://github.com/openclaw/openclaw/blob/f4e384450c45656b76ce9f8831117a5bd94b9bcc/src/agents/agent-hooks/compaction-safeguard.ts">compaction-safeguard.ts</a>：压缩前的安全保护。</li>
-        <li><a href="https://docs.openclaw.ai/concepts/context">Context</a>、<a href="https://docs.openclaw.ai/concepts/context-engine">Context engine</a>、<a href="https://docs.openclaw.ai/concepts/compaction">Compaction</a>、<a href="https://docs.openclaw.ai/concepts/memory">Memory</a>：官方语义与配置。</li>
-      </ul>
-    </section>
-  </article></main></div>
-  <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script><script defer src="../../../assets/code-highlight.js?v=1"></script><script defer src="../../article.js?v=1"></script>
-</body></html>
+            <h2 id="sources">参考源码与文档</h2>
+            <ul class="source-list">
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/workspace.ts">workspace.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/bootstrap-files.ts">bootstrap-files.ts</a>：工作区引导加载、会话隐私过滤、来源核查与注入模式。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/system-prompt.ts">system-prompt.ts</a>：系统提示词、技能目录与运行现场装配。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/context-engine/types.ts">context-engine/types.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/harness/context-engine-lifecycle.ts">context-engine-lifecycle.ts</a>：上下文引擎生命周期与装配合同。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/run/attempt-prompt-preflight.ts">attempt-prompt-preflight.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/run/attempt-stream.ts">attempt-stream.ts</a>：宿主请求前与回合中预算核算。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/sessions/session-manager-entries.ts">session-manager-entries.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/packages/agent-core/src/harness/session/session.ts">harness/session/session.ts</a>：压缩记录追加与上下文重建。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/session-maintenance/run.ts">session-maintenance/run.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/session-maintenance/coordinator.ts">coordinator.ts</a>：回复后维护与前台抢占协调。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/agent-hooks/compaction-safeguard.ts">compaction-safeguard.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/embedded-agent-runner/compaction-session-execution.ts">compaction-session-execution.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/concepts/compaction.md">Compaction 文档</a>：质量守卫与超时确定性恢复。</li>
+            </ul>
+          </section>
+        </article>
+      </main>
+    </div>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../article.js?v=1"></script>
+  </body>
+</html>
