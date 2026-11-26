@@ -1,104 +1,188 @@
-<!doctype html><html lang="en"><head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>DeepSeek Harness Source Notes V: compaction and request reconstruction</title>
-  <meta name="description" content="Follow token pressure, text pruning, image offload, summary replacement, and system/message reconstruction to see how DeepSeek Harness shrinks model history without deleting event facts." />
-  <meta property="og:title" content="DeepSeek Harness Source Notes V: compaction and request reconstruction" /><meta property="og:type" content="article" /><meta property="og:image" content="../assets/compaction-control-loop.png" />
-  <link rel="canonical" href="https://rememorio.github.io/blog/deepseek-harness/en/compaction-reconstruction/" /><link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/deepseek-harness/zh/compaction-reconstruction/" /><link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/deepseek-harness/en/compaction-reconstruction/" /><link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/deepseek-harness/" />
-  <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" /><link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" /><link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-</head><body id="top"><header class="site-header"><a class="brand" href="../../../en/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a><nav class="local-nav"><a href="../">DSH series</a><a href="../governed-effects/">Previous</a><a href="../multi-agent-runtime/">Next</a><a href="#sources">Source references</a></nav><nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a href="../../zh/compaction-reconstruction/">中文</a><a class="active" href="./">English</a></span></nav></header>
-<div class="article-shell"><aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">Contents</div><nav id="toc" class="toc-nav"></nav></aside><main class="article-main"><article class="article-card">
-<section class="article-hero"><p class="eyebrow">DeepSeek Harness source notes · Part V</p><h1>Compaction and request reconstruction: retain logs, shorten model input</h1>
-  <p class="lead">DSH keeps original events, prices the actual request, reserves output and compaction headroom, and optionally prunes oversized tool results before replacing the oldest balanced message span with a sourced summary. Later requests are reconstructed from events, current messages, and tool history.</p>
-  <div class="meta-line"><span>Part 5 / 7</span><span>Source checked: 2026-10-22</span><span>Topic: compaction and reconstruction</span><span>Core: Measure → Prune → Replace → Reconstruct</span></div>
-  <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> Runtime</a><a href="../cordis-composition/"><strong>02</strong> Cordis</a><a href="../event-sourced-session/"><strong>03</strong> Session events</a><a href="../governed-effects/"><strong>04</strong> Effects</a><span class="series-current"><strong>05</strong> Compaction</span><a href="../multi-agent-runtime/"><strong>06</strong> Multi-agent</a><a href="../self-referential-runtime/"><strong>07</strong> Persistent plugins</a><a href="../"><strong>Route map</strong></a></nav>
-  <figure class="hero-image"><img src="../assets/compaction-control-loop.png" alt="Automatic pressure compaction: threshold qualifies optional text pruning and remeasurement; safe requests bypass summary, otherwise the old balanced span is replaced; system head and recent tail remain, and original events are retained" /></figure>
-</section><section class="article-body">
-  <p>Compaction must price a concrete request, select a range with balanced tool calls and results, commit a summary replacement, and reconstruct system text, tools, provider config, and the session prefix after restoration.</p>
-  <p>DSH makes compaction an auditable state transition. <code>ctx.tokenMeter</code> prices the actual request envelope and current surface. A pruner may address pure bulk first. The compaction backend opens a bracket in the log, and one sourced <code>user/message</code> replacement commits each successful summary.</p>
-  <div class="note"><p><strong>Reading contract.</strong>After this chapter, you should be able to explain what 0.8 and 0.16 control; why a below-pressure step must not opportunistically prune; how surface positions determine range membership; how the summary request reuses old KV cache while a future request invalidates it; and which reconstruction job belongs to raw log, current surface, and request/header.</p></div>
-  <p><strong>Source scope.</strong>This chapter follows compaction-basic, image offload, and Session request reconstruction at <a href="https://github.com/deepseek-ai/deepseek-harness/commit/687f282e8625c6b8d11ff58211a90524be2e4317"><code>687f282</code></a>. Budgets use the routed capacity and output cap; cache hits and billing depend on provider declarations and responses.</p>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Compaction and Request Reconstruction Without Losing History | DeepSeek Harness Source Notes (Part V)</title>
+    <meta name="description" content="Follow budget math, model-switch compaction, text pruning, image offload, summary replacement, KV-cache boundaries, and request reconstruction in DeepSeek Harness." />
+    <meta name="theme-color" content="#fffaf0" />
+    <meta property="og:title" content="Compaction and Request Reconstruction Without Losing History" />
+    <meta property="og:type" content="article" />
+    <meta property="og:image" content="../assets/compaction-control-loop.png" />
+    <link rel="canonical" href="https://rememorio.github.io/blog/deepseek-harness/en/compaction-reconstruction/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/deepseek-harness/zh/compaction-reconstruction/" />
+    <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/deepseek-harness/en/compaction-reconstruction/" />
+    <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/deepseek-harness/" />
+    <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
+    <style>
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note, .note.key-point { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
+      .hero-image figcaption { margin-top: 9px; color: var(--muted); font-size: 14px; line-height: 1.6; text-align: center; }
+      .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
+      .chapter-pager { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 44px 0 12px; padding-top: 28px; border-top: 1px solid var(--line); }
+      .chapter-pager a { display: flex; flex-direction: column; gap: 4px; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.86); color: var(--navy); text-decoration: none; }
+      .chapter-pager a:hover { border-color: var(--teal); background: rgba(31, 119, 123, 0.06); }
+      .chapter-pager .pager-label { color: var(--gold); font-size: 12px; font-weight: 850; }
+      .chapter-pager .pager-title { font-size: 16px; font-weight: 800; line-height: 1.4; }
+      .chapter-pager .pager-next { text-align: right; }
+      @media (max-width: 760px) { .chapter-pager { grid-template-columns: 1fr; } .chapter-pager .pager-next { text-align: left; } }
+    </style>
+  </head>
+  <body id="top">
+    <header class="site-header">
+      <a class="brand" href="../../../en/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a>
+      <nav class="local-nav"><a href="../">DSH series</a><a href="../governed-effects/">Previous: Side Effects</a><a href="../multi-agent-runtime/">Next: Multi-Agent</a><a href="#sources">Sources</a></nav>
+      <nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a href="../../zh/compaction-reconstruction/" lang="zh-CN">中文</a><a class="active" href="./" lang="en" aria-current="page">English</a></span></nav>
+    </header>
+    <div class="article-shell">
+      <aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">Contents</div><nav id="toc" class="toc-nav"></nav></aside>
+      <main class="article-main">
+        <article class="article-card">
+          <section class="article-hero">
+            <p class="eyebrow">DeepSeek Harness source notes · Part V</p>
+            <h1>Compaction and Request Reconstruction Without Losing History</h1>
+            <p class="lead">DeepSeek Harness keeps every original event on disk: it prices the real request against window, output reserve, and headroom, optionally trims oversized tool outputs or offloads old images first, then replaces the oldest balanced span with one sourced summary. Later requests reconstruct cleanly from messages, headers, and tool history.</p>
+            <div class="meta-line"><span>Part 5 / 7</span><span>Commit: 4b399c3 (2026-11-22)</span><span>Topic: compaction and reconstruction</span><span>Core: Measure → Prune → Replace → Reconstruct</span></div>
+            <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> Runtime</a><a href="../cordis-composition/"><strong>02</strong> Cordis</a><a href="../event-sourced-session/"><strong>03</strong> Session Log</a><a href="../governed-effects/"><strong>04</strong> Side Effects</a><span class="series-current"><strong>05</strong> Compaction</span><a href="../multi-agent-runtime/"><strong>06</strong> Multi-Agent</a><a href="../self-referential-runtime/"><strong>07</strong> Extensions</a><a href="../"><strong>Route Map</strong></a></nav>
+            <figure class="hero-image">
+              <img src="../assets/compaction-control-loop.png" alt="Automatic pressure compaction: threshold qualifies optional text pruning and remeasurement; safe requests bypass summary, otherwise the old balanced span is replaced; system head and recent tail remain, and original events are retained" />
+              <figcaption>Automatic control loop: qualify pressure first, prune bulk tool text before calling a summarizer, and preserve raw history.</figcaption>
+            </figure>
+          </section>
+          <section class="article-body">
+            <p>Keeping long conversations inside a context window takes four disciplined steps: measure the full outgoing request accurately, choose a balanced span that keeps tool calls paired with their results, commit the summary transactionally, and reconstruct system text, tools, and config after model switches or restarts.</p>
+            <p>DeepSeek Harness builds compaction as an auditable state transition. <code>ctx.tokenMeter</code> prices the canonical envelope and active surface; the pruner trims oversized tool text cheaply; image offload handles image-budget errors; and the compaction backend brackets each summary commit with one sourced <code>user/message</code> replacement.</p>
 
-  <h2>1. Price the complete request before deciding to compact</h2>
-  <h3>1.1 Compute pressure from window, output, and headroom</h3>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/README.md#L112-L129"><code>BasicCompactionEngine</code></a> reads the latest canonical logged envelope and current surface at the same consumed-log revision. Measurement therefore covers system prompt, tool schemas, routing, assistant completion, tool results, and context or steering already admitted to the log.</p>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/src/config.ts#L143-L208">Budget resolution</a> reads the adapter’s window <code>W</code> and reserves output <code>O</code> from the latest effective request/header <code>maxTokens</code>, falling back to the adapter default and then 0. Additional <code>B = headroomTokens</code> defaults to 65,536. The trigger is <code>floor(min(W × thresholdRatio, W − O − B))</code>, with thresholdRatio 0.8 by default. Recent-history retention is <code>floor((W − O) × retainRatio)</code>, with retainRatio 0.16 by default; explicit <code>retainTokens</code> overrides this ratio calculation. Exact provider/model policies may override these settings.</p>
-  <table><thead><tr><th>Shape-level budget example</th><th>Value</th></tr></thead><tbody><tr><td>Window W / output reservation O / headroom B</td><td>1,000,000 / 256,000 / 65,536</td></tr><tr><td>Pressure trigger</td><td>min(800,000, 678,464) = 678,464</td></tr><tr><td>Recent history retained</td><td>floor(744,000 × 0.16) = 119,040</td></tr></tbody></table>
-  <p>These values match the <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts#L430-L455">budget tests</a>. The summary call’s own <code>maxTokens</code> defaults to resolved headroom; an explicit model cap takes precedence over an explicit global cap. Small-window deployments must lower headroom, and zero headroom requires a positive explicit summary cap. Missing capacity, output plus headroom exhausting the window, or retention reaching the trigger makes manual pressure checks throw. The automatic listener warns once per target and skips proactive compaction; provider-confirmed overflow recovery remains available.</p>
+            <div class="reading-contract">
+              <p><strong>What you will walk away with:</strong> What <code>0.8</code>, <code>0.16</code>, and the default <code>65,536</code> headroom control; how model-switch pre-compaction works; why below-pressure runs skip pruning; how summarization and subsequent turns move KV cache in opposite directions; and how messages, headers, and tool history rebuild requests.</p>
+            </div>
 
-  <h3>1.2 Select only whole, balanced, replaceable surface units</h3>
-  <p>Range selection starts at the oldest non-system-head nodes, reserves a recent tail, and uses the <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction/README.md#tool-pairing-boundaries">tool-pairing boundary helpers</a> so no unanswered call crosses a cut. A <code>system/message</code> at surface position 0 never enters the compacted range; later system updates are compactable history. Turn boundaries do not protect old steps in one runaway turn. An open indivisible tail instead makes compaction decline until it closes.</p>
-  <p>A range selects members by surface position. After replacement, the new high-seq event occupies the shadowed range's old position. Later compaction reads that current membership; <code>start &lt;= seq &lt;= end</code> can select a different set.</p>
+            <div class="evidence-note">
+              <p><strong>Source baseline:</strong> Verified against commit <a href="https://github.com/deepseek-ai/deepseek-harness/commit/4b399c39a6d1479cd84ca591b4d7c88e24d38a96"><code>4b399c3</code></a> (<code>0.2.3-alpha.2</code>) covering <code>compaction-basic</code>, <code>compaction-tool-result-pruner</code>, <code>compaction-image-offload</code>, and Session reconstruction.</p>
+            </div>
 
-  <h2>2. Apply model-free pruning before paying for summarization</h2>
-  <h3>2.1 The tool-result pruner changes only the model surface</h3>
-  <figure class="hero-image"><img src="../assets/tool-result-pruning.png" alt="Tool-result pruning: ctx.toolResultPruner turns a complete result into head, fixed omission marker, and tail on current surface, citing originalSeq through surfaceOp replace and sourceEventSeqs while the append-only log retains the complete original event" /></figure>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82"><code>ctx.toolResultPruner</code></a> acts when text blocks exceed 8192 Unicode code points by default, retaining 4096 at the head, a fixed marker, and 1024 at the tail. Non-text blocks keep relative order. Slicing never splits a UTF-16 surrogate pair, though it may split a grapheme cluster.</p>
-  <p>The new <code>tool/result</code> copies original data except content and replaces the old surface node. Its <code>sourceEventSeqs: [originalSeq]</code> cite the replaced result. Pruning reads that node's current message projection, so previously logged image-offload marks remain in the replacement content. Each replacement is immediately preceded by <code>compaction/prune</code>, recording the shadowed node and heuristic token price so the metering projection can subtract the old price. The original event remains in the append-only log. New text is strictly smaller and within threshold, so another scan does not trim it again.</p>
+            <h2>1. Price the full request before deciding to compact</h2>
+            <h3>1.1 Compute thresholds from window, output reserve, and headroom</h3>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/README.md#L112-L129"><code>BasicCompactionEngine</code></a> prices the latest canonical request header alongside the current surface through <code>ctx.tokenMeter</code>. System instructions, tool schemas, completions, tool results, and admitted context or steering all count toward pressure.</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/config.ts#L143-L208">Budget resolution</a> pulls the adapter's context window <code>W</code>, output reserve <code>O</code> from the latest effective header <code>maxTokens</code> (falling back to adapter default, then 0), and headroom <code>B = headroomTokens</code> (default <code>65,536</code>). The trigger is <code>floor(min(W × thresholdRatio, W − O − B))</code> with default <code>thresholdRatio = 0.8</code>. Recent history retained verbatim is <code>floor((W − O) × retainRatio)</code> with default <code>retainRatio = 0.16</code>, or an explicit <code>retainTokens</code> cap. Individual routes can override settings through <code>modelPolicies</code>.</p>
+            <div class="table-wrap"><table><thead><tr><th>1M-window budget example</th><th>Resolved value</th></tr></thead><tbody>
+              <tr><td>Window W / output reserve O / headroom B</td><td>1,000,000 / 256,000 / 65,536</td></tr>
+              <tr><td>Pressure trigger</td><td>min(800,000, 678,464) = 678,464</td></tr>
+              <tr><td>Recent history retained</td><td>floor(744,000 × 0.16) = 119,040</td></tr>
+            </tbody></table></div>
+            <p>The summary call's own <code>maxTokens</code> defaults to resolved headroom, with per-model caps overriding global caps (see <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts#L315-L360">budget tests</a>). Small-window models must lower <code>headroomTokens</code>, and zero headroom requires an explicit positive <code>maxTokens</code>. Missing capacity or an exhausted budget makes manual checks throw; automatic listeners warn once per target and skip proactive compaction while keeping provider overflow recovery active.</p>
+            <p><strong>Model-switch compaction:</strong> Before committing a switch to a new provider/model, an <code>agent/request</code> listener prices existing history against the destination model's window and policy. Once a session contains an assistant message, automatic compaction, <code>/compact</code>, and overflow recovery summarize on the model that produced the latest assistant message (tracked by host projection <code>compactionAnsweredRoute</code>, unless an explicit summary target is configured) until the new model answers once. Failure rejects the switch with <code>MODEL_SWITCH_COMPACTION_FAILED</code> and preserves the prior header.</p>
 
-  <h3>2.2 Qualify pressure before invoking the pruner</h3>
-  <p>A below-pressure step check never prunes. Once pressure or canonical overflow qualifies, the basic backend invokes the optional pruner and remeasures through the token meter. If the request is now safe, it skips summarization. Cheap deterministic shrink comes first without invalidating a reusable prefix merely because a result “looks large.”</p>
-  <p>Pruning limits count Unicode code points; compaction pressure counts tokens. Image nodes use route-declared image pricing while logged shadow prices keep the fixed heuristic: prune events record the old node’s heuristic price, then the backend remeasures the complete request. Surface compaction cannot fix a tool unit whose non-text or non-prunable remainder is still too large, or an envelope where system and tools alone approach the window.</p>
+            <h3>1.2 Pick balanced, replaceable surface spans</h3>
+            <p>Range selection starts at the oldest non-head nodes, preserves a recent tail on the right, and relies on <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction/README.md#tool-pairing-boundaries">tool-pairing boundary helpers</a> so no cut splits a call from its result. A <code>system/message</code> at surface index 0 stays outside every compacted range, while later in-history system updates remain compactable. Old steps in a long turn can compact; an indivisible open tail causes compaction to defer until it closes.</p>
+            <p>Selection operates on current surface positions. Because replacements carry higher seqs while occupying older positions, later passes always read current surface membership.</p>
 
-  <h3>2.3 Image-budget overflow has its own offload event</h3>
-  <figure class="hero-image"><img src="../assets/image-offload-recovery.png" alt="Image offload: an adapter reports IMAGE_OFFLOAD_REQUIRED, image/offload selects old input-image occurrences, later requests replace them with attachment text and available read-only paths, and retry; original message events and surface identities remain" /></figure>
-  <p>A tool result can contain only a few hundred characters but several costly images; text pruning cannot resolve that pressure. The <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload plugin</a> handles only <code>IMAGE_OFFLOAD_REQUIRED</code> carrying an <code>offloadImages</code> count. It walks the failed request in message order, selecting the oldest user/tool input images while skipping assistant output and already-offloaded occurrences. An <code>image/offload</code> event stores message seqs and image-occurrence indexes in the current content array.</p>
-  <p>Current tool results use first-class <code>role: 'tool'</code> messages, with text and images directly in content. Both pruning and offload read that message’s current projection. If the agent request is already cancelled, the offload listener delegates without appending an omission decision or requesting a retry.</p>
-  <pre><code class="language-typescript">// Shape-level example: select the first image of current message node 42
+            <h2>2. Run model-free pruning before calling a summarizer</h2>
+            <h3>2.1 Tool-result pruning shrinks only the model surface</h3>
+            <figure class="hero-image">
+              <img src="../assets/tool-result-pruning.png" alt="Tool-result pruning: ctx.toolResultPruner turns a complete result into head, fixed omission marker, and tail on current surface, citing originalSeq through surfaceOp replace and sourceEventSeqs while the append-only log retains the complete original event" />
+              <figcaption>Deterministic text shrink: keep head and tail with a fixed omission marker on the surface while raw logs stay intact.</figcaption>
+            </figure>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82"><code>ctx.toolResultPruner</code></a> activates when text blocks exceed <code>8192</code> Unicode code points by default, keeping the first <code>4096</code>, a fixed marker, and the last <code>1024</code> while preserving non-text blocks and UTF-16 surrogate pairs.</p>
+            <p>The replacement <code>tool/result</code> copies original fields except <code>content</code>, uses <code>surfaceOp: replace</code>, and records <code>sourceEventSeqs: [originalSeq]</code>. Because it reads the node's current projection, prior image-offload marks carry forward. A preceding <code>compaction/prune</code> event logs the old heuristic token price so metering deducts it accurately. Trimmed text drops strictly below the threshold, preventing repeated trims.</p>
+
+            <h3>2.2 Qualify pressure before pruning</h3>
+            <p>Below-pressure steps leave tool outputs untouched. Only after pressure or canonical overflow qualifies does the backend run optional pruning and remeasure through <code>ctx.tokenMeter</code>. If pruning alone brings the request under budget, summarization is skipped—avoiding both an extra LLM call and unnecessary prefix invalidation.</p>
+
+            <h3>2.3 Image-budget overflow uses dedicated offload events</h3>
+            <figure class="hero-image">
+              <img src="../assets/image-offload-recovery.png" alt="Image offload: an adapter reports IMAGE_OFFLOAD_REQUIRED, image/offload selects old input-image occurrences, later requests replace them with attachment text and available read-only paths, and retry; original message events and surface identities remain" />
+              <figcaption>Image offload: message projections replace the oldest user/tool input images with attachment placeholders without rewriting nodes.</figcaption>
+            </figure>
+            <p>Short tool results carrying many large images bypass text pruning. The <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload plugin</a> handles <code>IMAGE_OFFLOAD_REQUIRED</code> with an <code>offloadImages</code> count, calling <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/image-offload.ts#L16-L45"><code>offloadOldestImages()</code></a> to select the oldest user/tool input images (skipping assistant outputs and already-offloaded items) and log one <code>image/offload</code> event.</p>
+            <pre><code class="language-typescript">// Select image index 0 on message node 42
 { type: 'image/offload', data: { targets: [{ seq: 42, imageIndexes: [0] }] } }
-// Later requests: attachment name and available read-only path replace the image
-// Original message events and surface node identities stay unchanged</code></pre>
-  <p>This path creates no replacement node. Message projection marks selected images, the adapter sends text placeholders, and token measurement follows the same selections. The agent logs a fresh request/header and retries without spending provider retry budget or emitting <code>llm/retry</code>. A larger route, resume, or later compaction never automatically restores an old occurrence; reading the attachment again creates a new one. The cost is an initial adapter rejection, and cache reuse ends at the first changed message.</p>
+// Later requests emit attachment metadata and read-only paths as text
+// Original message events and surface node identities stay intact</code></pre>
+            <p>Message projection swaps selected images for text placeholders and updates token metering without creating replacement nodes. The loop emits a fresh <code>request/header</code> and retries without spending provider retry budget or logging <code>llm/retry</code>. Offloads are permanent lossy choices: switching to a larger model or restoring a session preserves them until an attachment is read anew.</p>
 
-  <h2>3. A successful summary commits one region replacement</h2>
-  <h3>3.1 A five-step bracket ties source, replacement, and lock together</h3>
-  <figure class="hero-image"><img src="../assets/compaction-two-ledgers.png" alt="Two ledgers: append-only SessionEvent history retains old user, assistant, and tool events plus compaction start, summary, replacement, and end; current surface shadows the old range, places the high-seq replacement at the old position, and keeps the recent tail" /></figure>
-  <ol>
-    <li><code>compaction/start</code> appends synchronously and acquires the log-recorded lock.</li>
-    <li>The backend creates a summary and revalidates that the selected span has not drifted.</li>
-    <li><code>compaction/summary</code> records raw summary, range, shadowed seqs, token measurement, summary-call target, and usage; it is log-only.</li>
-    <li>One <code>user/message</code> carries checkpoint content, <code>compactCheckpointSource(compactionId)</code>, and <code>surfaceOp: replace</code>. The source kind is <code>compact-checkpoint</code>; its <code>sourceEventSeqs</code> cite start, summary, and every shadowed seq in that order. This is the summary commit's only surface replacement.</li>
-    <li><code>compaction/end</code> releases the lock last.</li>
-  </ol>
-  <p>The next model request retains the system head and sees one <code>&lt;compacted-summary&gt;</code> checkpoint followed by the recent tail. Human transcript and exact audit still read old append-origin events. The checkpoint replaces that span; <code>compaction/*</code> stays log-only.</p>
+            <h2>3. One successful summary commits one surface replacement</h2>
+            <h3>3.1 A five-step bracket links lock, summary, and provenance</h3>
+            <figure class="hero-image">
+              <img src="../assets/compaction-two-ledgers.png" alt="Two ledgers: append-only SessionEvent history retains old user, assistant, and tool events plus compaction start, summary, replacement, and end; current surface shadows the old range, places the high-seq replacement at the old position, and keeps the recent tail" />
+              <figcaption>Two ledgers: raw events stay append-only while one checkpoint replaces the compacted span on the model surface.</figcaption>
+            </figure>
+            <p>In <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/region.ts#L174-L240"><code>compactSurfaceRegion()</code></a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/region.ts#L477-L535"><code>commitCompactionBody()</code></a>, every compaction runs five ordered steps:</p>
+            <ol>
+              <li>Append <code>compaction/start</code> synchronously to acquire the log-recorded lock.</li>
+              <li>Generate the summary and verify the selected span stayed stable.</li>
+              <li>Append log-only <code>compaction/summary</code> storing raw summary text, range bounds, shadowed seqs, metering, target, and usage.</li>
+              <li>Append one <code>user/message</code> wrapping the summary in <code>&lt;compacted-summary&gt;</code> with <code>source.kind: 'compact-checkpoint'</code>, <code>surfaceOp: replace</code>, and <code>sourceEventSeqs</code> citing start, summary, and every shadowed node.</li>
+              <li>Append <code>compaction/end</code> to release the lock.</li>
+            </ol>
 
-  <h3>3.2 Convergence and changed spans fail explicitly</h3>
-  <p>The basic backend rejects a summary that is not smaller than its source. After a successful reduction, continued pressure may trigger extra checkpoint compactions under <code>compactionRetries</code>, throwing when exhausted. The automatic pre-step listener catches operational failures, warns, and continues the turn. Canonical overflow recovery permits a retry only after replacement generation advances; pruning that lands before a later summary failure can satisfy that requirement. Without reduction progress, the original provider error remains authoritative.</p>
-  <p>Failed summary requests also reach synchronous <code>compaction/summary-error</code>. Image offload selects only occurrences inside that summary region; once recorded, the backend re-derives and re-prices the input before retrying inside the same bracket. Those omissions remain if later work fails or is cancelled. These durable omission selections change later model input. Unrelated span drift rejects a stale summary; a failed bracket close still leaves an orphan start blocking the current lifecycle.</p>
+            <h3>3.2 Explicit failure on non-shrinking summaries or drifted spans</h3>
+            <p>Summaries larger than their source span are rejected. After a valid shrink, remaining pressure can trigger extra passes up to <code>compactionRetries</code> before throwing. The automatic <code>pre-step</code> listener logs a warning and continues; overflow recovery authorizes a retry once <code>replaceGeneration</code> advances (including when pruning landed before a later summary error).</p>
+            <p>Summary failures dispatch synchronous <code>compaction/summary-error</code>: image offload can omit images strictly inside that span, re-derive inputs, and retry inside the same bracket. Unrelated edits to the span reject stale summaries cleanly.</p>
 
-  <h2>4. Summarization and future requests move cache in opposite directions</h2>
-  <h3>4.1 The summarizer replays recorded history</h3>
-  <figure class="hero-image"><img src="../assets/compaction-kv-cache.png" alt="Two KV-cache effects: replaying an identical prefix allows provider cache reuse for the summary request before its new instruction; subsequent requests can reuse the unchanged prefix but must recompute the checkpoint and recent tail from the first replacement; actual hits depend on the provider contract" /></figure>
-  <p>The default <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/src/summarizer.ts#L120-L177">summarizer</a> calls <code>ctx.llm.stream()</code> with the derived system head, shadowed-region messages, the header’s active tools, and <code>Session.toolHistory()</code>, then appends the summary instruction. An empty system head contributes no message while remaining outside the compacted span. That instruction is a frozen <code>RequestUserInput</code> without durable id/source; replayed history and the resulting checkpoint retain durable message identities. Before dispatch, the LLM layer projects tool definitions and developer updates for the route. Cache reuse depends on an identical route and projected prefix.</p>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/llm/llm/README.md#L181">Tool-update projection</a> follows model capability: <code>in-history</code> retains removed definitions and updates; <code>addition-only</code> omits removed definitions and removal messages; unsupported routes receive current active tools. Missing toolHistory or a request span omitting recorded updates also falls back to active definitions. A different summary route, a non-head region, or image offload can change the reusable prefix.</p>
-  <p>The call sets <code>purpose: 'compaction'</code> without changing the model-visible body. Only returned text enters the checkpoint. Reasoning and tool calls are excluded, while image output fails with <code>UNSUPPORTED_CONTENT</code>.</p>
+            <h2>4. Summarization and future turns affect KV cache in opposite ways</h2>
+            <h3>4.1 Summarization replays the warm prefix</h3>
+            <figure class="hero-image">
+              <img src="../assets/compaction-kv-cache.png" alt="Two KV-cache effects: replaying an identical prefix allows provider cache reuse for the summary request before its new instruction; subsequent requests can reuse the unchanged prefix but must recompute the checkpoint and recent tail from the first replacement; actual hits depend on the provider contract" />
+              <figcaption>Opposite cache mechanics: summary calls chase warm-prefix reuse; subsequent turns recompute from the first replaced token.</figcaption>
+            </figure>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/summarizer.ts#L124-L177"><code>summarizeWithLlm()</code></a> invokes <code>ctx.llm.stream()</code> with the derived system head, the shadowed messages, active tools from the latest header, and <code>Session.toolHistory()</code>, appending a frozen <code>RequestUserInput</code> summary prompt at the end. On the same route and projection, the provider can reuse its warm KV prefix up to that trailing prompt. The request carries <code>purpose: 'compaction'</code>, admits only text output, excludes reasoning and tool calls, and fails with <code>UNSUPPORTED_CONTENT</code> on image output.</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/llm/llm/README.md#L189">Tool-update projection</a> adapts to route support: <code>in-history</code> keeps removed definitions and messages, <code>addition-only</code> drops removals, and unsupported routes fall back to active tool lists. Switching routes, compacting non-head spans, or offloading images changes the projected prefix.</p>
 
-  <h3>4.2 Replacement invalidates future requests from the first changed token</h3>
-  <p>A future conversation request may reuse system, tools, and unchanged history before the replacement. From the first shadowed token onward, the old cache no longer matches, so checkpoint and recent tail are recomputed. KV cache matches request bytes; retained original events continue to serve audit.</p>
+            <h3>4.2 Replacement invalidates future turns from the first changed token</h3>
+            <p>After a checkpoint lands, future turns reuse system text (if unchanged), tools, and untouched messages ahead of the replacement. From the first replaced token onward, the checkpoint and recent tail recompute. Cache hits follow outgoing bytes; raw logs remain preserved for audit and UI.</p>
 
-  <h2>5. Reconstruct from messages, headers, and tool history</h2>
-  <h3>5.1 Reconstruct messages, config, and tool history</h3>
-  <figure class="hero-image"><img src="../assets/compaction-request-reconstruction.png" alt="Request reconstruction: one Session log supplies system, developer, user, assistant, and tool messages through deriveMessages, current config and tools through foldRequestHeader, and tool history through toolHistory; route projection assembles the LLM request" /></figure>
-  <p><code>deriveMessages()</code> produces the current system, developer, user, assistant, and tool sequence. System text comes from <code>system/message</code>; surface position 0 stays the stable head and later system updates may enter history. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/request-header.ts#L15-L28"><code>request/header</code></a> stores config, adapterDefaults, and active tools. <code>developer/message</code> records tool changes: additions reference their complete historical definitions through <code>headerSeq</code>, while removals name the tool.</p>
-  <p><code>foldRequestHeader()</code> selects the last canonical snapshot in a log prefix. Session rejects empty optional tools arrays and adapterDefaults objects; tool schemas compare in order. Reasons include initial, resume, change, and series. Surface replacement or an explicit message series records a boundary, with <code>startsSeries</code> when the header also changes. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/tool-history.ts#L24-L73"><code>toolHistory()</code></a> incrementally folds historical headers and developer messages, resolving each addition against its historical headerSeq. Request reconstruction combines message projections, the effective header, and tool history before route-specific projection. Restoration also registers used message-projection definitions, such as image/offload, so Session can reconstruct their content changes.</p>
+            <h2>5. Reconstructing requests from messages, headers, and tool history</h2>
+            <h3>5.1 Three inputs reassemble every restored request</h3>
+            <figure class="hero-image">
+              <img src="../assets/compaction-request-reconstruction.png" alt="Request reconstruction: one Session log supplies system, developer, user, assistant, and tool messages through deriveMessages, current config and tools through foldRequestHeader, and tool history through toolHistory; route projection assembles the LLM request" />
+              <figcaption>Request reconstruction: combine derived surface messages, folded request header, and tool history before route projection.</figcaption>
+            </figure>
+            <p>Restoring a request combines three sources: <code>deriveMessages()</code> produces the five-role message sequence; <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/request-header.ts#L15-L69"><code>foldRequestHeader()</code></a> recovers the latest canonical <code>request/header</code> (config, adapter defaults, active tools, plus <code>initial</code>/<code>resume</code>/<code>change</code>/<code>series</code> reasons and <code>startsSeries</code>); and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/tool-history.ts#L24-L73"><code>toolHistory()</code></a> folds headers and developer messages using historical <code>headerSeq</code> bindings. Used message-projection plugins such as <code>image/offload</code> must stay mounted so restored messages project identically.</p>
 
-  <h3>5.2 end-seed distinguishes a live lock from old crash evidence</h3>
-  <p>The latest unmatched <code>compaction/start</code> after the newest <code>session/end-seed</code> belongs to this lifecycle and returns <code>busy</code>. A start before that boundary is stale evidence from a prior process and does not block. Restoration makes this decision from the logged lock and lifecycle boundary.</p>
+            <h3>5.2 <code>session/end-seed</code> separates live locks from crash leftovers</h3>
+            <p>An unmatched <code>compaction/start</code> appearing after the newest <code>session/end-seed</code> represents a live lock and returns <code>busy</code>. One appearing before <code>session/end-seed</code> is stale evidence from an exited process and permits new compaction immediately.</p>
 
-  <h2>6. Engineering consequences of the protocol</h2>
-  <ol>
-    <li><strong>Keep original events.</strong>Summary replacement changes the model-visible span while audit, recovery, and human history continue reading the original records.</li>
-    <li><strong>Measure the envelope before history.</strong>No number of summaries fixes a system prompt or schema set that already fills the window.</li>
-    <li><strong>Prefer deterministic pruning first.</strong>It may avoid a model call, but the automatic pressure path must first qualify pressure and remeasure after pruning.</li>
-    <li><strong>Record replacement sources.</strong>A checkpoint without compactionId and sourceEventSeqs cannot prove what it displaced.</li>
-    <li><strong>Judge cache by request bytes.</strong>Cache reuse follows the unchanged request prefix.</li>
-    <li><strong>Summaries are lossy.</strong>Summaries may omit semantic details; critical workflows should rely on structured state and external facts. Image offload is also a durable lossy choice; a larger route does not restore old occurrences.</li>
-  </ol>
-  <p>Part VI follows spawn, fork, workflows, and the Ralph loop through child-session catalogs, tool scope, concurrency, and delegation-depth controls.</p>
+            <h2>6. Six engineering takeaways</h2>
+            <ol>
+              <li><strong>Keep raw logs intact.</strong> Summaries shrink model input while audit and human timelines keep full history.</li>
+              <li><strong>Price the envelope before history.</strong> If system prompts and tool schemas already saturate the window, summarizing history solves nothing.</li>
+              <li><strong>Run deterministic pruning first, only under pressure.</strong> It can skip a summarizer call without breaking warm prefixes prematurely.</li>
+              <li><strong>Cite every shadowed event.</strong> <code>compactionId</code> and <code>sourceEventSeqs</code> keep every checkpoint auditable.</li>
+              <li><strong>Measure cache reuse by outgoing bytes.</strong> Route changes, rebuilt prompts, and image offloads shift the prefix boundary.</li>
+              <li><strong>Treat summaries and image offloads as lossy.</strong> Keep critical state in workspace files or structured records.</li>
+            </ol>
+            <p>Part VI opens the multi-agent runtime: unified activations, named subagents, shared capacity, PTC workflows, Ralph relays, and Team shared task boards.</p>
 
-  <h2 id="sources">Source references</h2><ul>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/README.md#L112-L129">compaction-basic README</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/src/region.ts#L387-L522">region transaction</a>: pressure, retention, summary replay, transaction, and overflow recovery.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction/README.md#L89-L116">compaction seam README</a>: service boundary, tool pairing, surface contract, and durable bracket.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82">tool-result-pruner README</a>: code-point budgets, content-only replacement, and limitations.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/request-header.ts#L15-L69">request-header.ts</a> and the <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/README.md#L42-L56">Session README</a>: envelope reconstruction, surface replacement, and KV-cache semantics.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload recovery</a> / <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-image-offload/src/image-offload.ts#L16-L45">offloadOldestImages</a>: image selection, durable projection, and both retry entry points.</li>
-  </ul>
-</section></article></main></div><script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script><script defer src="../../../assets/code-highlight.js?v=1"></script><script defer src="../../../openclaw/article.js?v=1"></script></body></html>
+            <h2 id="sources">Source references</h2>
+            <ul>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/README.md#L112-L129">compaction-basic README</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/region.ts#L174-L240">region transaction</a>: pressure, model-switch compaction, summary replay, and brackets.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction/README.md#L89-L116">compaction seam README</a>: service contract, tool pairing, and durable brackets.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82">tool-result-pruner README</a>: code-point limits, content replacement, and boundaries.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/request-header.ts#L15-L69">request-header.ts</a>, <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/tool-history.ts#L24-L73">tool-history.ts</a>, and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/README.md#L42-L56">Session README</a>: request headers, tool history, and reconstruction.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload plugin</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/image-offload.ts#L16-L45">offloadOldestImages</a>: image selection, durable projection, and retry paths.</li>
+            </ul>
+
+            <nav class="chapter-pager" aria-label="Chapter navigation">
+              <a href="../governed-effects/"><span class="pager-label">Previous · Part IV</span><span class="pager-title">← How Tool Side Effects Are Persisted, Approved, Sandboxed, and Repaired</span></a>
+              <a class="pager-next" href="../multi-agent-runtime/"><span class="pager-label">Next · Part VI</span><span class="pager-title">Multi-Agent Runtime: Unified Activations, Child Sessions, and Team Task Boards →</span></a>
+            </nav>
+          </section>
+        </article>
+      </main>
+    </div>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../openclaw/article.js?v=1"></script>
+  </body>
+</html>

@@ -1,104 +1,188 @@
-<!doctype html><html lang="zh-CN"><head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>DeepSeek Harness 源码笔记（五）：压缩与请求重建</title>
-  <meta name="description" content="从 token pressure、文本裁剪、图片卸载、summary replacement 与 system/message 重建，读懂 DeepSeek Harness 怎样压缩模型表面而不删除事件事实。" />
-  <meta property="og:title" content="DeepSeek Harness 源码笔记（五）：压缩与请求重建" /><meta property="og:type" content="article" /><meta property="og:image" content="../assets/compaction-control-loop.png" />
-  <link rel="canonical" href="https://rememorio.github.io/blog/deepseek-harness/zh/compaction-reconstruction/" /><link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/deepseek-harness/zh/compaction-reconstruction/" /><link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/deepseek-harness/en/compaction-reconstruction/" /><link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/deepseek-harness/" />
-  <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" /><link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" /><link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-</head><body id="top"><header class="site-header"><a class="brand" href="../../../zh/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a><nav class="local-nav"><a href="../">DSH 系列</a><a href="../governed-effects/">上一篇</a><a href="../multi-agent-runtime/">下一篇</a><a href="#sources">参考源码</a></nav><nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a class="active" href="./">中文</a><a href="../../en/compaction-reconstruction/">English</a></span></nav></header>
-<div class="article-shell"><aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside><main class="article-main"><article class="article-card">
-<section class="article-hero"><p class="eyebrow">DeepSeek Harness 源码笔记 · 第五篇</p><h1>压缩与请求重建：保留日志，缩短模型输入</h1>
-  <p class="lead">DSH 保留原始事件，先计量当前实际请求、预留输出和压缩余量，再按需裁剪超大工具结果，把最老的平衡消息区间替换成有来源的摘要。后续请求继续从事件、当前消息视图和工具历史重建。</p>
-  <div class="meta-line"><span>系列 5 / 7</span><span>源码核实：2026-10-22</span><span>主题：压缩与重建</span><span>核心：Measure → Prune → Replace → Reconstruct</span></div>
-  <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> 运行主线</a><a href="../cordis-composition/"><strong>02</strong> Cordis</a><a href="../event-sourced-session/"><strong>03</strong> 事件会话</a><a href="../governed-effects/"><strong>04</strong> 副作用</a><span class="series-current"><strong>05</strong> 压缩</span><a href="../multi-agent-runtime/"><strong>06</strong> 多 Agent</a><a href="../self-referential-runtime/"><strong>07</strong> 持久插件</a><a href="../"><strong>路线图</strong></a></nav>
-  <figure class="hero-image"><img src="../assets/compaction-control-loop.png" alt="自动 pressure 压缩：压力达到阈值后运行可选文本裁剪，再计量；足够安全则直接继续，否则摘要替换旧平衡区间；system head 与最近尾部保留，原始事件不删除" /></figure>
-</section><section class="article-body">
-  <p>压缩需要为具体请求计价，选择 tool call/result 平衡的区间，提交摘要替换，再在恢复时重建 system、tools、provider config 和 session prefix。</p>
-  <p>DSH 把它建成一条可审计的状态转换。<code>ctx.tokenMeter</code> 为真实 request envelope 和 current surface 定价；pruner 可先处理纯体积问题；compaction backend 在日志里建立 bracket；一次摘要替换只提交一条带 provenance 的 <code>user/message</code> replacement。</p>
-  <div class="note"><p><strong>阅读契约。</strong>读完以后，你应该能解释：0.8 和 0.16 分别控制什么；为什么低于 pressure 时不能顺手 prune；surface position 怎样决定区间成员；summary request 怎样复用旧 KV cache、未来 request 又从哪里失效；以及 raw log、current surface、request/header 各自负责哪一部分重建。</p></div>
-  <p><strong>源码范围。</strong>本文依据提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/687f282e8625c6b8d11ff58211a90524be2e4317"><code>687f282</code></a> 的 compaction-basic、图片卸载与 Session 请求重建。预算来自实际 route 的容量和输出上限；缓存命中与计费取决于 provider 的声明和返回值。</p>
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>上下文快满时怎样压缩，又怎样重建请求 | DeepSeek Harness 源码笔记（五）</title>
+    <meta name="description" content="从窗口预算、切模型预压、无模型文本裁剪、图片卸载、摘要替换到 KV 缓存边界与请求重建，读懂 DeepSeek Harness 怎样在不删日志的前提下缩短模型输入。" />
+    <meta name="theme-color" content="#fffaf0" />
+    <meta property="og:title" content="上下文快满时怎样压缩，又怎样重建请求" />
+    <meta property="og:type" content="article" />
+    <meta property="og:image" content="../assets/compaction-control-loop.png" />
+    <link rel="canonical" href="https://rememorio.github.io/blog/deepseek-harness/zh/compaction-reconstruction/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/deepseek-harness/zh/compaction-reconstruction/" />
+    <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/deepseek-harness/en/compaction-reconstruction/" />
+    <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/deepseek-harness/" />
+    <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
+    <style>
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note, .note.key-point { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
+      .hero-image figcaption { margin-top: 9px; color: var(--muted); font-size: 14px; line-height: 1.6; text-align: center; }
+      .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
+      .chapter-pager { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 44px 0 12px; padding-top: 28px; border-top: 1px solid var(--line); }
+      .chapter-pager a { display: flex; flex-direction: column; gap: 4px; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.86); color: var(--navy); text-decoration: none; }
+      .chapter-pager a:hover { border-color: var(--teal); background: rgba(31, 119, 123, 0.06); }
+      .chapter-pager .pager-label { color: var(--gold); font-size: 12px; font-weight: 850; }
+      .chapter-pager .pager-title { font-size: 16px; font-weight: 800; line-height: 1.4; }
+      .chapter-pager .pager-next { text-align: right; }
+      @media (max-width: 760px) { .chapter-pager { grid-template-columns: 1fr; } .chapter-pager .pager-next { text-align: left; } }
+    </style>
+  </head>
+  <body id="top">
+    <header class="site-header">
+      <a class="brand" href="../../../zh/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a>
+      <nav class="local-nav"><a href="../">DSH 系列</a><a href="../governed-effects/">上一篇：副作用治理</a><a href="../multi-agent-runtime/">下一篇：多 Agent</a><a href="#sources">参考源码</a></nav>
+      <nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a class="active" href="./" lang="zh-CN" aria-current="page">中文</a><a href="../../en/compaction-reconstruction/" lang="en">English</a></span></nav>
+    </header>
+    <div class="article-shell">
+      <aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside>
+      <main class="article-main">
+        <article class="article-card">
+          <section class="article-hero">
+            <p class="eyebrow">DeepSeek Harness 源码笔记 · 第五篇</p>
+            <h1>上下文快满时怎样压缩，又怎样重建请求</h1>
+            <p class="lead">DeepSeek Harness 始终保留原始事件日志：先按真实窗口、输出预留与余量算出触发线，必要时先无模型裁掉超大工具文本或卸载旧图片，再把最老的配对历史区间替换成带来源记录的摘要。后续请求照常由消息、请求头和工具历史拼装出来。</p>
+            <div class="meta-line"><span>系列 5 / 7</span><span>源码基线：4b399c3（2026-11-22）</span><span>主题：压缩与请求重建</span><span>主链：计量 → 裁剪 → 替换 → 重建</span></div>
+            <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> 运行主线</a><a href="../cordis-composition/"><strong>02</strong> Cordis 装配</a><a href="../event-sourced-session/"><strong>03</strong> 事件会话</a><a href="../governed-effects/"><strong>04</strong> 副作用治理</a><span class="series-current"><strong>05</strong> 压缩与重建</span><a href="../multi-agent-runtime/"><strong>06</strong> 多 Agent</a><a href="../self-referential-runtime/"><strong>07</strong> 持久扩展</a><a href="../"><strong>路线图</strong></a></nav>
+            <figure class="hero-image">
+              <img src="../assets/compaction-control-loop.png" alt="自动压缩控制循环：压力达线后先运行可选文本裁剪再重新计量；已安全则跳过摘要，否则摘要替换最老的平衡区间；保留系统头部、近期尾部与全部原始日志" />
+              <figcaption>自动压缩控制环：先确定压力过线，再依次尝试无模型裁剪与摘要替换，系统头部与原始日志保持原样。</figcaption>
+            </figure>
+          </section>
+          <section class="article-body">
+            <p>把长对话缩进模型窗口，光靠“把前面几轮丢给模型总结一下”远远不够。运行时必须先给整份发包精准估价、挑出工具调用和结果两头配平的区间、以事务方式把摘要落进日志，还要保证中途换模型或重启恢复时能还原当时的系统提示词、工具定义与模型配置。</p>
+            <p>DeepSeek Harness 把整件事做成一套可审计的状态转换：<code>ctx.tokenMeter</code> 统一计量真实请求头和当前模型视图；文本裁剪器先处理纯体积膨胀；图片卸载插件接管图片超限；压缩引擎在日志里用起止标记锁住区间，成功时只提交一条带来源序号的 <code>user/message</code> 替换事件。</p>
 
-  <h2>一、先为完整请求定价，再决定是否压缩</h2>
-  <h3>1.1 按窗口、输出与余量计算触发预算</h3>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/README.md#L112-L129"><code>BasicCompactionEngine</code></a> 读取最近一次 canonical logged envelope 和同一 log revision 的 current surface。计量因此覆盖 system prompt、tool schemas、routing、assistant completion、tool results，以及已进入日志的 context 与 steering。</p>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/src/config.ts#L143-L208">预算解析</a>读取 adapter 声明的窗口 <code>W</code>，从最近 request/header 的有效 <code>maxTokens</code> 取得输出预留 <code>O</code>；缺省时用 adapter 默认值，再缺省为 0。额外余量 <code>B = headroomTokens</code> 默认 65,536。触发值为 <code>floor(min(W × thresholdRatio, W − O − B))</code>，默认 thresholdRatio 为 0.8；近期历史预算为 <code>floor((W − O) × retainRatio)</code>，默认 retainRatio 为 0.16；显式 <code>retainTokens</code> 会覆盖这个比例计算。每个精确 provider/model 可以覆盖策略。</p>
-  <table><thead><tr><th>形状级预算示例</th><th>值</th></tr></thead><tbody><tr><td>窗口 W / 输出预留 O / 余量 B</td><td>1,000,000 / 256,000 / 65,536</td></tr><tr><td>压力触发值</td><td>min(800,000, 678,464) = 678,464</td></tr><tr><td>保留近期历史</td><td>floor(744,000 × 0.16) = 119,040</td></tr></tbody></table>
-  <p>这组数字对应<a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts#L430-L455">预算测试</a>。摘要调用自身的 <code>maxTokens</code> 默认跟随解析后的 headroom；显式按模型上限优先于显式全局上限。小窗口部署须下调余量，设为 0 时还须提供正数摘要上限。容量缺失、输出加余量耗尽窗口，或保留预算不小于触发值都会让手动 pressure 检查抛错；自动 listener 按目标警告一次并跳过主动压缩，provider 确认的 overflow 恢复仍可尝试。</p>
+            <div class="reading-contract">
+              <p><strong>这篇帮你搞清什么：</strong>读完以后，你能算清 <code>0.8</code>、<code>0.16</code> 和默认 <code>65,536</code> 余量分别控制什么；切到小窗口模型前怎样提前预压；为什么未超压时不顺手裁剪工具输出；摘要调用怎样复用旧 KV 缓存、后续请求又从哪一个字开始失效；以及原始日志、当前视图和请求头各负责哪块重建工作。</p>
+            </div>
 
-  <h3>1.2 只选择完整、平衡、可替换的 surface units</h3>
-  <p>Range selection 从最老的非 system-head 节点开始，把 recent tail 留在右侧，并用 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction/README.md#tool-pairing-boundaries">tool-pairing boundary helpers</a> 防止 unanswered call 穿过切口。surface 第 0 项若是 <code>system/message</code>，永不进入压缩范围；之后追加的 system 更新则属于可压缩历史。turn boundary 不会保护一次 runaway turn 里的旧 step；相反，一个仍开放、不可分割的尾部会让 compaction 暂时 decline，等它闭合。</p>
-  <p>区间按 surface position 选择成员。旧范围被 replacement 后，新事件虽然拥有更高 seq，却占回被遮蔽区间的位置；再次压缩必须按当前位置读取，不能用 <code>start &lt;= seq &lt;= end</code> 猜成员。</p>
+            <div class="evidence-note">
+              <p><strong>资料基线：</strong>本文核对自提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/4b399c39a6d1479cd84ca591b4d7c88e24d38a96"><code>4b399c3</code></a>（<code>0.2.3-alpha.2</code>）中的 <code>compaction-basic</code>、<code>compaction-tool-result-pruner</code>、<code>compaction-image-offload</code> 与 Session 请求重建代码。</p>
+            </div>
 
-  <h2>二、先做无模型裁剪，再付摘要调用成本</h2>
-  <h3>2.1 tool-result pruner 只改模型表面</h3>
-  <figure class="hero-image"><img src="../assets/tool-result-pruning.png" alt="Tool result pruning：完整 tool result 经过 ctx.toolResultPruner 后，current surface 只保留 head、固定 omission marker 和 tail，并用 surfaceOp replace 与 sourceEventSeqs 引用 originalSeq；append-only log 仍保存完整原事件" /></figure>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82"><code>ctx.toolResultPruner</code></a> 默认只在 text blocks 合计超过 8192 个 Unicode code points 时动作，保留前 4096、固定 marker 和后 1024。非文本 block 保持相对顺序；切片不会拆 UTF-16 surrogate pair，但可能拆 grapheme cluster。</p>
-  <p>新 <code>tool/result</code> 复制原 data，仅改 content，并用 <code>surfaceOp: replace</code> 遮蔽原节点；<code>sourceEventSeqs: [originalSeq]</code> 引用被替换结果。裁剪输入来自原节点的当前消息投影，因此已经记录的图片卸载标记也保留在替换内容中。每次 replacement 之前还紧邻追加 <code>compaction/prune</code>，记录被遮蔽节点与启发式 token 价格，供计量投影扣除旧价格。原事件仍在 append-only log；新文本严格变小且不再超过阈值，所以重复扫描不会继续裁剪同一文本。</p>
+            <h2>一、先给完整发包估价，再决定要不要压</h2>
+            <h3>1.1 按窗口、输出预留与余量算出触发线</h3>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/README.md#L112-L129"><code>BasicCompactionEngine</code></a> 通过 <code>ctx.tokenMeter</code> 在同一个日志版本上计量最近一次标准请求头与当前模型视图。系统提示词、工具定义、模型回复、工具结果以及已经入账的上下文和中途插话全部计入总价。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/config.ts#L143-L208">预算公式</a>很直观：取适配器声明的窗口 <code>W</code>，从最近请求头的有效 <code>maxTokens</code> 拿到输出预留 <code>O</code>（缺省取适配器默认值，再缺省为 0），加上额外压缩余量 <code>B = headroomTokens</code>（默认 <code>65,536</code>）。触发线是 <code>floor(min(W × thresholdRatio, W − O − B))</code>（<code>thresholdRatio</code> 默认 <code>0.8</code>）；右侧原样留给近期对话的预算是 <code>floor((W − O) × retainRatio)</code>（<code>retainRatio</code> 默认 <code>0.16</code>，也可改用绝对值 <code>retainTokens</code>）。针对特定 <code>provider/model</code> 可以单独配置 <code>modelPolicies</code> 覆盖。</p>
+            <div class="table-wrap"><table><thead><tr><th>百万窗口预算示例</th><th>计算结果</th></tr></thead><tbody>
+              <tr><td>窗口 W / 输出预留 O / 额外余量 B</td><td>1,000,000 / 256,000 / 65,536</td></tr>
+              <tr><td>自动压缩触发线</td><td>min(800,000, 678,464) = 678,464</td></tr>
+              <tr><td>右侧保留的近期对话预算</td><td>floor(744,000 × 0.16) = 119,040</td></tr>
+            </tbody></table></div>
+            <p>摘要模型自身的输出上限默认跟随解析后的余量 <code>B</code>，并优先采纳按模型设置的上限（见<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts#L315-L360">预算配置测试</a>）。小窗口模型部署时必须调低 <code>headroomTokens</code>；如果把余量设为 0，还要显式给出正数 <code>maxTokens</code>。如果适配器没报窗口大小，或输出加余量已经把窗口吃干，手动检查直接报错；自动监听则对同一目标告警一次后跳过主动压缩，把溢出恢复留给后续 provider 报错兜底。</p>
+            <p><strong>切换模型时的预压规则：</strong>在会话中途换到一个新 <code>provider/model</code> 时，<code>agent/request</code> 监听会在新请求头落账前，先按目标模型的窗口与策略检查当前历史是否超线。只要会话里已经有过助手回复，自动摘要、<code>/compact</code> 和溢出恢复默认把摘要请求发给“上一条真正回复过的模型”（通过宿主投影 <code>compactionAnsweredRoute</code> 记录，显式配置了摘要目标时优先用配置），直到新模型回答过一次才交棒。预压过不了目标窗口时，请求报 <code>MODEL_SWITCH_COMPACTION_FAILED</code> 并保留旧请求头。</p>
 
-  <h3>2.2 达到压力条件后才调用 pruner</h3>
-  <p>低于 pressure 的 step check 不 prune。只有 pressure 或 canonical overflow 已经成立，basic backend 才调用可选 pruner，随后重新用 token meter 测量；若已经安全，就跳过摘要调用。这个顺序把便宜、确定的 syntactic shrink 放在模型调用前，又避免仅因“工具输出看起来大”就破坏仍可复用的 KV prefix。</p>
-  <p>裁剪限制按 Unicode code point 计算，压缩压力按 token 计量。图片节点使用路由声明的图片价格，日志中的 shadow price 继续使用固定启发式；prune 事件记录旧节点的启发式价格，随后仍要重新计量完整请求。若 pruned tool unit 仍因非文本内容或不可裁部分超窗，或者 system/tools envelope 本身过大，surface compaction 无法修复。</p>
+            <h3>1.2 只挑两头配平、可完整替换的视图区间</h3>
+            <p>选区间时从最老的非头部系统节点往右扫，把近期尾巴留出来，并借助 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction/README.md#tool-pairing-boundaries">工具配对边界辅助函数</a> 确保切口处不把一对工具调用与结果拦腰斩断。视图第 0 项若是 <code>system/message</code>，永远留在压缩范围外；后续追加的增量系统指令则可以照常参与压缩。单回合跑太长时，旧步骤照样会被压掉；但如果尾部正处于不可切分的开放状态，压缩会先礼貌退出，等它闭合再处理。</p>
+            <p>注意选区按“当前视图位置”决定成员。旧区间被摘要替换后，新摘要虽然 <code>seq</code> 很大，位置却嵌回了原来那段区间；下次再压时必须读当前位置表，用序号大小区间 <code>start &lt;= seq &lt;= end</code> 去猜成员一定会算错。</p>
 
-  <h3>2.3 图片预算溢出由独立的 offload 事件处理</h3>
-  <figure class="hero-image"><img src="../assets/image-offload-recovery.png" alt="图片卸载：adapter 报告 IMAGE_OFFLOAD_REQUIRED 后，记录 image/offload 选择旧输入图片，后续请求用附件文字与只读路径替代这些图片，再尝试请求；原消息节点与日志仍保留" /></figure>
-  <p>一条工具结果可能只有几百字，却含有多张高成本图片；文本 pruner 无法处理这种压力。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload 插件</a> 只响应带 <code>offloadImages</code> 数量的 <code>IMAGE_OFFLOAD_REQUIRED</code>。它按失败请求的消息顺序选最老的 user/tool 输入图片，跳过 assistant 输出与已卸载图片，把消息 seq 和当前 content 数组中的图片出现索引记为 <code>image/offload</code>。</p>
-  <p>当前工具结果使用一等 <code>role: 'tool'</code> 消息，content 直接容纳文本和图片；pruner 与 offload 都读取该消息的当前投影。agent 请求已经取消时，offload listener 直接交给后续处理，不再追加卸载决定或发起重试。</p>
-  <pre><code class="language-typescript">// 形状级示例：选择当前消息节点 42 的第一张图片
+            <h2>二、能不动用模型裁剪，就先不花摘要调用费</h2>
+            <h3>2.1 工具结果裁剪器只改模型看到的文本</h3>
+            <figure class="hero-image">
+              <img src="../assets/tool-result-pruning.png" alt="工具结果裁剪：超大 tool/result 经过 ctx.toolResultPruner 后在模型视图里保留首尾文本与固定省略标记，以 replace 遮蔽原节点并记录 sourceEventSeqs，原日志完整保留" />
+              <figcaption>无模型瘦身：裁剪器把超长文本缩成“头 + 省略标记 + 尾”，原始完整日志丝毫不动。</figcaption>
+            </figure>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82"><code>ctx.toolResultPruner</code></a> 默认盯着纯文本合计超过 <code>8192</code> 个 Unicode 码点的工具结果，保留前 <code>4096</code>、固定省略标记和后 <code>1024</code>，非文本块保持原有顺序；切片避免拆断 UTF-16 代理对。</p>
+            <p>裁剪时复制原工具结果数据、只替换 <code>content</code>，用 <code>surfaceOp: replace</code> 遮蔽旧节点并在 <code>sourceEventSeqs</code> 里指回原序号。因为裁剪读取的是原节点的当前投影，之前已经记录的图片卸载标记也会顺带保留下来。每次替换紧挨着先写一条 <code>compaction/prune</code> 记录旧节点的启发式价格，方便计量投影扣除旧账。裁剪后的文本严格低于阈值，重复扫描不会反复剪同一段。</p>
+
+            <h3>2.2 达到压力线才启动裁剪</h3>
+            <p>只要当前请求低于压力触发线，自动检查不会触碰任何旧工具结果。只有确认超压或遇到模型窗口溢出，压缩引擎才先叫裁剪器瘦身，再重新计量一次；瘦完身已经落回安全线内，直接省掉一整次摘要模型调用。这样既先赚了零模型成本的便宜，又避免因为某条输出看着长就白白打废本来能命中的 KV 缓存前缀。</p>
+
+            <h3>2.3 图片超限走单独的卸载事件</h3>
+            <figure class="hero-image">
+              <img src="../assets/image-offload-recovery.png" alt="图片卸载恢复：适配器报 IMAGE_OFFLOAD_REQUIRED 后，写入 image/offload 选中最老的用户或工具输入图片，后续请求改成附件文字和只读路径占位并重试" />
+              <figcaption>图片卸载：不新建替换节点，直接通过消息投影把最老的输入图片换成附件文字占位。</figcaption>
+            </figure>
+            <p>一条工具返回可能只有寥寥数十字，却塞了十几张高成本截图，文本裁剪器拿它没办法。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">图片卸载插件</a>专门接住带 <code>offloadImages</code> 计数的 <code>IMAGE_OFFLOAD_REQUIRED</code> 错误，按失败请求顺序挑出最老的用户或工具输入图片（跳过助手输出和已卸载项），调用 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/image-offload.ts#L16-L45"><code>offloadOldestImages()</code></a> 把目标节点序号和图片索引写成一条 <code>image/offload</code> 事件。</p>
+            <pre><code class="language-typescript">// 选中消息节点 42 里的第 0 张图片
 { type: 'image/offload', data: { targets: [{ seq: 42, imageIndexes: [0] }] } }
-// 后续模型请求：该图片变成附件名称和可用只读路径的文字占位
-// 原消息事件及其 surface 节点身份不变</code></pre>
-  <p>这条路径没有新建 replacement 节点：消息投影标记被选中的图片，adapter 发出文字占位，token meter 也按这个选择重新计价。Agent 重新生成 request/header 后重试，不消耗 provider retry budget，也不记录 <code>llm/retry</code>。换大模型、恢复会话或后续压缩不会自动还原这些图片；重新读取附件只能创建一次新的图片出现。代价是本次必须先经历 adapter 拒绝，而且缓存从第一条变化消息处不再匹配。</p>
+// 后续模型请求中，该图位置改为附件名与只读路径占位文字
+// 原消息事件和视图节点序号保持不变</code></pre>
+            <p>这条路径靠上一篇讲的消息投影生效：不换节点序号，适配器发出文字占位，计量器按新内容重算价格。主循环刷新请求头后直接重试，不消耗普通网络重试额度，也不写 <code>llm/retry</code>。注意图片卸载属于持久化有损决定：后面换到大模型、恢复会话或再次压缩都不会自动把旧图还原回来，想重看只能再次读取文件产生新事件。</p>
 
-  <h2>三、一份成功摘要只提交一次区间替换</h2>
-  <h3>3.1 五步 bracket 把来源、替换和锁串在一起</h3>
-  <figure class="hero-image"><img src="../assets/compaction-two-ledgers.png" alt="两条账本：append-only SessionEvent 日志保留旧 user、assistant、tool 事件和 compaction start、summary、replacement、end；current surface 遮蔽旧区间，让高 seq replacement 占据旧位置并保留 recent tail" /></figure>
-  <ol>
-    <li><code>compaction/start</code> 同步追加，获取 log-recorded lock。</li>
-    <li>backend 生成 summary，并重新验证选择的 span 没漂移。</li>
-    <li><code>compaction/summary</code> 记录原始 summary、range、shadowed seqs、token 计量、摘要调用目标及 usage；它是 log-only。</li>
-    <li>一条 <code>user/message</code> 携带 checkpoint 内容、<code>compactCheckpointSource(compactionId)</code> 与 <code>surfaceOp: replace</code>；source 的 kind 为 <code>compact-checkpoint</code>，其 <code>sourceEventSeqs</code> 依次引用 start、summary 和全部 shadowed seq，这是摘要提交唯一的 surface replacement。</li>
-    <li><code>compaction/end</code> 最后释放 lock。</li>
-  </ol>
-  <p>因此模型下一次保留 system head，并看见一个 <code>&lt;compacted-summary&gt;</code> checkpoint 和 recent tail；人类 transcript 与精确审计仍能读旧 append-origin 事件。checkpoint 替换该区间，<code>compaction/*</code> 保持 log-only。</p>
+            <h2>三、一次成功摘要只提交一条区间替换</h2>
+            <h3>3.1 五步事务把锁、原始摘要和替换串成闭环</h3>
+            <figure class="hero-image">
+              <img src="../assets/compaction-two-ledgers.png" alt="两条账本：原始日志保留旧消息与 compaction start、summary、replacement、end；当前视图用高序号摘要顶替旧区间，并保留近期尾部" />
+              <figcaption>双账本机制：原始事件日志持续追加留痕，当前视图用一条摘要节点覆盖旧区间。</figcaption>
+            </figure>
+            <p>在 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/region.ts#L174-L240"><code>compactSurfaceRegion()</code></a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/region.ts#L477-L535"><code>commitCompactionBody()</code></a> 中，每轮摘要严格走完五步：</p>
+            <ol>
+              <li>同步追加 <code>compaction/start</code>，在日志里拿下压缩锁。</li>
+              <li>调用摘要模型生成摘要，并复核待替换区间期间没有发生变动。</li>
+              <li>追加纯日志事件 <code>compaction/summary</code>，保存原始摘要文本、区间范围、被遮蔽序号、估价和用量。</li>
+              <li>追加一条 <code>user/message</code>，正文用 <code>&lt;compacted-summary&gt;</code> 包住摘要，<code>source.kind</code> 为 <code>compact-checkpoint</code>，<code>surfaceOp</code> 为区间替换，<code>sourceEventSeqs</code> 依次引用 <code>start</code>、<code>summary</code> 与全部被遮蔽节点。这是摘要提交唯一动到模型视图的事件。</li>
+              <li>最后写入 <code>compaction/end</code> 释放锁。</li>
+            </ol>
 
-  <h3>3.2 Convergence 和 changed-span 都必须显式失败</h3>
-  <p>Basic backend 拒绝不比 source 更小的 summary；已成功缩减但压力仍高时，才按 <code>compactionRetries</code> 继续压缩 checkpoint，耗尽后抛错。自动 pre-step listener 捕获操作错误并警告、继续 turn；canonical overflow 恢复则只有 replacement generation 前进才允许重试，即使先完成 pruning、后面的摘要失败也可满足这一条件。没有任何缩减进展时，原 provider 错误保持有效。</p>
-  <p>摘要请求失败时还有同步 <code>compaction/summary-error</code> waterfall。图片卸载插件只选择这次摘要区间内的图片；一旦记录选择，backend 重新派生消息与计价，再在同一个 bracket 内调用摘要。若之后失败或取消，已经记录的图片卸载仍有效。这些已持久化的卸载选择会改变后续模型输入。待替换区间的其他变化会拒绝过期摘要；关闭 bracket 失败仍会留下阻塞当前 lifecycle 的 orphan start。</p>
+            <h3>3.2 缩不小或区间漂移时明确失败</h3>
+            <p>如果生成的摘要算下来还不如原区间短，引擎直接拒绝提交。单轮确实缩减了、但整体仍高于触发线时，才会按 <code>compactionRetries</code> 继续压缩，耗尽后抛错。自动 <code>pre-step</code> 监听捕获操作失败后打告警并放行本步；溢出恢复则要求视图的 <code>replaceGeneration</code> 确实往前推进了一步（哪怕只是文本裁剪先落了地、后面摘要挂了也算数），否则保留原始模型错误。</p>
+            <p>摘要请求自身失败时还会触发同步 <code>compaction/summary-error</code> 瀑布链：图片卸载插件只挑本次摘要区间里的图片落账卸载，引擎重算输入与基线后在同一对起止锁内重试。如果期间区间被其他写入改歪，过期摘要直接作废。</p>
 
-  <h2>四、摘要调用和未来请求有相反的 cache 方向</h2>
-  <h3>4.1 摘要调用重放已记录的历史</h3>
-  <figure class="hero-image"><img src="../assets/compaction-kv-cache.png" alt="KV 缓存的两种影响：摘要请求重放相同前缀，让 provider 有机会复用缓存，再追加新指令；后续会话请求在首次替换位置之前仍可复用旧前缀，此后摘要与近期尾部需重新计算；实际命中取决于 provider 合同" /></figure>
-  <p>默认 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/src/summarizer.ts#L120-L177">summarizer</a>直接调用 <code>ctx.llm.stream()</code>：先派生 surface 第 0 项 system 消息，再接被遮蔽区间，传入 header 的 active tools 和 <code>Session.toolHistory()</code>，最后追加摘要指令；空 system head 不产生消息，但仍留在压缩范围之外。指令是无 durable id/source 的冻结 <code>RequestUserInput</code>；重放历史与最终 checkpoint 保持 durable 消息身份。派发前，LLM 层按 route 投影工具定义和 developer 更新；同 route、相同投影前缀才有复用缓存的机会。</p>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/llm/llm/README.md#L181">工具更新投影</a>会按模型能力选择内容：<code>in-history</code> 保留移除过的定义和更新；<code>addition-only</code> 去掉移除定义与移除消息；不支持更新的 route 使用当前 active tools。缺少 toolHistory，或请求区间没有包含对应更新时，也回到当前定义。换摘要 route、选择非头部区间或卸载图片都可能改变可复用前缀。</p>
-  <p>调用设置 <code>purpose: 'compaction'</code>，但不改变 model-visible body。只有返回的 text 进入 checkpoint；reasoning 与 tool calls 不进入，image output 以 <code>UNSUPPORTED_CONTENT</code> 失败。</p>
+            <h2>四、摘要调用和后续对话的 KV 缓存走向正好相反</h2>
+            <h3>4.1 摘要调用重放原前缀，争取蹭到热缓存</h3>
+            <figure class="hero-image">
+              <img src="../assets/compaction-kv-cache.png" alt="KV 缓存的两种效果：摘要调用原样重放系统头、工具和旧对话前缀以复用热缓存，只在末尾加摘要指令；后续对话在首个替换点前可复用缓存，从摘要起须重算" />
+              <figcaption>缓存方向：摘要请求尽量贴齐刚跑过的热前缀；替换落地后，未来对话则从替换点起重新计算缓存。</figcaption>
+            </figure>
+            <p>默认摘要函数 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/summarizer.ts#L124-L177"><code>summarizeWithLlm()</code></a> 直接调用 <code>ctx.llm.stream()</code>：原封不动重放视图第 0 项系统提示词、待压缩区间里的消息、最近请求头里的工具定义与 <code>Session.toolHistory()</code>，只在最后补一条冻结的摘要指令 <code>RequestUserInput</code>。只要路由和投影前缀一致，前面整段历史都有机会命中服务商的 Prompt Cache，真正未命中的只有末尾指令和输出。调用标记 <code>purpose: 'compaction'</code>，只收正文文本入账，丢弃思考链与工具调用，遇到图片输出报 <code>UNSUPPORTED_CONTENT</code>。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/llm/llm/README.md#L189">工具更新投影</a>按目标路由能力适配：<code>in-history</code> 保留被删定义与增量消息，<code>addition-only</code> 去掉删除记录，不支持增量的路由退回当前活跃工具列表。换了摘要路由、压缩非头部区间或卸载图片，都会改变可复用的字节前缀。</p>
 
-  <h3>4.2 Replacement 让未来请求从第一个变化 token 起失效</h3>
-  <p>未来 conversation request 的 system、tools 和 replacement 前未改变的 history 仍可复用；从第一个被遮蔽的 token 起，旧 cache 不再匹配，checkpoint 与 recent tail 需要重新计算。KV cache 根据请求字节匹配；保留的原始日志继续服务审计。</p>
+            <h3>4.2 摘要落地后，未来请求从第一个改动位置起重建缓存</h3>
+            <p>等下一轮正常对话发出时，系统提示词（若未变）、工具定义和替换点之前没动过的历史仍可复用旧缓存；从摘要替换点往后，摘要块和近期尾部都要重新算一遍 KV 缓存。KV 缓存只认发给服务商的字节前缀，原始日志继续安安静静躺在磁盘上服务审计与人类界面。</p>
 
-  <h2>五、从消息、请求头和工具历史重建请求</h2>
-  <h3>5.1 重建消息、配置与工具历史</h3>
-  <figure class="hero-image"><img src="../assets/compaction-request-reconstruction.png" alt="请求重建：同一会话日志经 deriveMessages 产生 system、developer、user、assistant、tool 消息，foldRequestHeader 恢复配置和当前工具，toolHistory 恢复工具历史；三者经路由投影组成 LLM 请求" /></figure>
-  <p><code>deriveMessages()</code> 从 system、developer、user、assistant 和 tool 消息生成当前序列。system prompt 来自 <code>system/message</code>；surface 第 0 项保持稳定头部，后续 system 更新可进入历史。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/request-header.ts#L15-L28"><code>request/header</code></a>保存 config、adapterDefaults 和 active tools。工具增减由 <code>developer/message</code> 记录：addition 通过 <code>headerSeq</code> 指向当时的完整定义，removal 记录工具名。</p>
-  <p><code>foldRequestHeader()</code> 选择日志前缀中的最后一个 canonical snapshot。Session 拒绝空的 optional tools 数组和 adapterDefaults 对象；工具 schema 按顺序比较。reason 支持 initial、resume、change 和 series；surface replacement 或显式新消息系列会记录边界，同时发生 header 变化时带 <code>startsSeries</code>。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/tool-history.ts#L24-L73"><code>toolHistory()</code></a>增量折叠历史 header 与 developer 消息，按历史 headerSeq 还原添加时的定义。重建请求因此要组合消息投影、有效 header 和工具历史，再由目标 route 完成投影。恢复时还要注册 image/offload 等已使用的消息投影定义，Session 才能还原对应内容。</p>
+            <h2>五、恢复后怎样拼回完整请求</h2>
+            <h3>5.1 三路数据源合力还原一次 LLM 请求</h3>
+            <figure class="hero-image">
+              <img src="../assets/compaction-request-reconstruction.png" alt="请求重建：同一会话日志经 deriveMessages 输出五类消息，经 foldRequestHeader 还原配置和当前工具，经 toolHistory 还原工具声明历史，最后经路由投影拼成请求" />
+              <figcaption>三路汇合：消息序列、最新请求头和工具演变史一起交给路由投影，还原发给模型的完整请求。</figcaption>
+            </figure>
+            <p>进程重启后，恢复一次完整模型请求靠三块数据拼齐：<code>deriveMessages()</code> 从当前视图输出五类规范消息；<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/request-header.ts#L15-L69"><code>foldRequestHeader()</code></a> 取出日志前缀里最后一条规范 <code>request/header</code>（含模型配置、适配器默认值和当前工具清单，同时支持 <code>initial</code>、<code>resume</code>、<code>change</code>、<code>series</code> 原因与 <code>startsSeries</code> 标记）；<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/tool-history.ts#L24-L73"><code>toolHistory()</code></a> 增量折叠历次请求头与开发者消息，按历史 <code>headerSeq</code> 找回每次加工具时的完整 Schema。别忘了把用过的消息投影插件（例如 <code>image/offload</code>）一起挂载好，Session 才能准确还原投影内容。</p>
 
-  <h3>5.2 end-seed 区分 live lock 和旧 crash evidence</h3>
-  <p>最新 unmatched <code>compaction/start</code> 若位于最近 <code>session/end-seed</code> 之后，就是当前 lifecycle 的 live lock，返回 <code>busy</code>；若在 boundary 之前，只是上一进程留下的 stale evidence，不阻塞新 compaction。恢复端根据日志中的锁与生命周期边界完成判断。</p>
+            <h3>5.2 用 <code>session/end-seed</code> 分清“正在跑的锁”和“上次崩溃遗留”</h3>
+            <p>如果日志里留着一条还没配对 <code>compaction/end</code> 的 <code>compaction/start</code>，怎么判断能不能发起新压缩？规则很干净：那条未闭合的 <code>start</code> 出现在最新一条 <code>session/end-seed</code> 之后，说明当前进程里确实有压缩在跑，立刻返回 <code>busy</code>；出现在 <code>session/end-seed</code> 之前，说明那是上一个已退出进程留下的旧痕迹，直接放行新压缩。</p>
 
-  <h2>六、这套压缩协议带来的工程判断</h2>
-  <ol>
-    <li><strong>保留原始事件。</strong>摘要替换模型可见区间，审计、恢复和人类历史继续读取原始记录。</li>
-    <li><strong>先量 envelope，再量 history。</strong>system prompt 或 schemas 已经吃满窗口时，摘要再多轮也救不了。</li>
-    <li><strong>优先确定性 pruning。</strong>它可能免掉一次模型调用；自动 pressure 路径必须先确认压力，再裁剪并重新计量。</li>
-    <li><strong>Replacement 必须记录来源。</strong>checkpoint 没有 compactionId 与 sourceEventSeqs，就无法证明自己替代了什么。</li>
-    <li><strong>缓存判断以 request bytes 为准。</strong>缓存复用依赖未改变的请求前缀。</li>
-    <li><strong>摘要是有损的。</strong>摘要可能遗漏语义细节；关键路径仍应依赖结构化状态和外部事实。图片 offload 也是持久化的有损选择，换到更大路由后仍保留卸载选择。</li>
-  </ol>
-  <p>下一篇跟踪多个 agent 的 spawn、fork、workflow 与 Ralph loop，观察子会话目录、工具范围、并发和委派深度如何协作。</p>
+            <h2>六、这套压缩协议留下的六条实践判断</h2>
+            <ol>
+              <li><strong>始终保留原始日志。</strong>摘要只替模型瘦身，审计、恢复和人类时间线继续读原记录。</li>
+              <li><strong>先给外壳估价，再怪对话太长。</strong>系统提示词和工具定义本身就把窗口占满时，压多少轮对话都没救。</li>
+              <li><strong>无模型裁剪永远排在摘要前面。</strong>但自动路径必须确认超压才动手，防止白白打碎热缓存。</li>
+              <li><strong>每条替换必须写齐来源。</strong>没有 <code>compactionId</code> 和 <code>sourceEventSeqs</code>，就查不清摘要到底盖掉了哪几轮。</li>
+              <li><strong>看字节前缀判断缓存命中。</strong>切模型、重算系统提示词或卸图片都会让前缀从改动点起失效。</li>
+              <li><strong>牢记摘要和图片卸载都有损。</strong>关键事实应落在结构化状态或工作区文件里，不要指望摘要记住所有细节。</li>
+            </ol>
+            <p>下一篇从单 Agent 走向多 Agent：当主会话派生出子 Agent、跑脚本工作流或打开团队共享任务板时，上下文、并发槽和清理责任分别归谁。</p>
 
-  <h2 id="sources">参考源码</h2><ul>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/README.md#L112-L129">compaction-basic README</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-basic/src/region.ts#L387-L522">区间事务</a>：pressure、retention、summary replay、transaction 与 overflow recovery。</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction/README.md#L89-L116">compaction seam README</a>：服务边界、tool pairing、surface contract 与 durable bracket。</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82">tool-result-pruner README</a>：code-point budget、content-only replacement 与限制。</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/request-header.ts#L15-L69">request-header.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/README.md#L42-L56">Session README</a>：envelope 重建、surface replacement 与 KV-cache 语义。</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload recovery</a> / <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/compaction/compaction-image-offload/src/image-offload.ts#L16-L45">offloadOldestImages</a>: 图片选择、持久化投影与两条重试入口。</li>
-  </ul>
-</section></article></main></div><script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script><script defer src="../../../assets/code-highlight.js?v=1"></script><script defer src="../../../openclaw/article.js?v=1"></script></body></html>
+            <h2 id="sources">参考源码</h2>
+            <ul>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/README.md#L112-L129">compaction-basic README</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-basic/src/region.ts#L174-L240">区间事务</a>：预算、切模型预压、摘要重放与锁事务。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction/README.md#L89-L116">compaction 契约 README</a>：服务边界、工具配对切口与事务标记。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-tool-result-pruner/README.md#L42-L82">tool-result-pruner README</a>：码点预算、纯内容替换与限制。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/request-header.ts#L15-L69">request-header.ts</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/tool-history.ts#L24-L73">tool-history.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/README.md#L42-L56">Session README</a>：请求头、工具历史与视图重建。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/index.ts#L25-L41">image-offload 插件</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/compaction/compaction-image-offload/src/image-offload.ts#L16-L45">offloadOldestImages</a>：图片选择、持久化投影与两条重试入口。</li>
+            </ul>
+
+            <nav class="chapter-pager" aria-label="章节导航">
+              <a href="../governed-effects/"><span class="pager-label">上一篇 · 04</span><span class="pager-title">← 工具副作用怎样被落盘、审批、隔离与恢复</span></a>
+              <a class="pager-next" href="../multi-agent-runtime/"><span class="pager-label">下一篇 · 06</span><span class="pager-title">多 Agent 运行时：统一激活、子会话与团队任务板 →</span></a>
+            </nav>
+          </section>
+        </article>
+      </main>
+    </div>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../openclaw/article.js?v=1"></script>
+  </body>
+</html>

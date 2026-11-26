@@ -1,104 +1,189 @@
-<!doctype html><html lang="en"><head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>DeepSeek Harness Source Notes IV: persisting and recovering side effects</title>
-  <meta name="description" content="Trace DeepSeek Harness tool/call, flush checkpoints, approval, sandboxing, JSONL, and crash repair to separate side-effect intent, durability, permission, confinement, and unknown outcomes." />
-  <meta property="og:title" content="DeepSeek Harness Source Notes IV: persisting and recovering side effects" /><meta property="og:type" content="article" /><meta property="og:image" content="../assets/effects-governed-route.png" />
-  <link rel="canonical" href="https://rememorio.github.io/blog/deepseek-harness/en/governed-effects/" /><link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/deepseek-harness/zh/governed-effects/" /><link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/deepseek-harness/en/governed-effects/" /><link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/deepseek-harness/" />
-  <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" /><link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" /><link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
-</head><body id="top"><header class="site-header"><a class="brand" href="../../../en/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a><nav class="local-nav"><a href="../">DSH series</a><a href="../event-sourced-session/">Previous</a><a href="../compaction-reconstruction/">Next</a><a href="#sources">Source references</a></nav><nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a href="../../zh/governed-effects/">中文</a><a class="active" href="./">English</a></span></nav></header>
-<div class="article-shell"><aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">Contents</div><nav id="toc" class="toc-nav"></nav></aside><main class="article-main"><article class="article-card">
-<section class="article-hero"><p class="eyebrow">DeepSeek Harness source notes · Part IV</p><h1>Persisting and recovering side effects: from flush to outcome</h1>
-  <p class="lead">The model can propose an action. The runtime records the call, checks policy and guards, and flushes before the tool body receives control. Confined executors then constrain the operation. Crash recovery must distinguish “not started” from “outcome unknown”.</p>
-  <div class="meta-line"><span>Part 4 / 7</span><span>Source checked: 2026-10-22</span><span>Topic: governed effects</span><span>Core: Intent → Checkpoint → Effect → Repair</span></div>
-  <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> Runtime</a><a href="../cordis-composition/"><strong>02</strong> Cordis</a><a href="../event-sourced-session/"><strong>03</strong> Session events</a><span class="series-current"><strong>04</strong> Effects</span><a href="../compaction-reconstruction/"><strong>05</strong> Compaction</a><a href="../multi-agent-runtime/"><strong>06</strong> Multi-agent</a><a href="../self-referential-runtime/"><strong>07</strong> Persistent plugins</a><a href="../"><strong>Route map</strong></a></nav>
-  <figure class="hero-image"><img src="../assets/effects-governed-route.png" alt="DeepSeek Harness governed effect route: the model proposes a tool call, Session records the call, pre-execute and guards decide, flush precedes the body, and confined executors constrain execution, and the runtime records a tool result or enters crash repair" /></figure>
-</section><section class="article-body">
-  <p>A payment, message, or file mutation has at least four moments: the model emits a call; the runtime durably records that it is preparing the call; the external world receives the action; and the runtime durably records the result. A process can exit between any two.</p>
-  <p>DSH records intent and outcomes in SessionEvents, completes persistence checkpoints before effects, applies approval and sandbox constraints, and classifies unanswered calls as not started or outcome unknown.</p>
-  <div class="note"><p><strong>Reading contract.</strong>After this chapter, you should be able to explain why durable <code>tool/call</code> precedes the tool body; how in-memory <code>append()</code> crosses the storage boundary; where <code>ask</code>, <code>never</code>, and <code>allowed-once</code> take effect; how approval and sandboxing each constrain an action; and why <code>TOOL_OUTCOME_UNKNOWN</code> must never trigger a blind side-effect replay.</p></div>
-  <p><strong>Source scope.</strong>This chapter follows the first-party JSONL backend and checkpoint policy at <a href="https://github.com/deepseek-ai/deepseek-harness/commit/687f282e8625c6b8d11ff58211a90524be2e4317"><code>687f282</code></a>. External idempotency keys and state queries determine whether an unknown outcome can be retried safely.</p>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How Tool Side Effects Are Persisted, Approved, Sandboxed, and Repaired | DeepSeek Harness Source Notes (Part IV)</title>
+    <meta name="description" content="Trace DeepSeek Harness's scoped tool executors, batch scheduler, three flush checkpoints, approval seam, OS sandboxing, JSONL durability, and crash repair." />
+    <meta name="theme-color" content="#fffaf0" />
+    <meta property="og:title" content="How Tool Side Effects Are Persisted, Approved, Sandboxed, and Repaired" />
+    <meta property="og:type" content="article" />
+    <meta property="og:image" content="../assets/effects-governed-route.png" />
+    <link rel="canonical" href="https://rememorio.github.io/blog/deepseek-harness/en/governed-effects/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/deepseek-harness/zh/governed-effects/" />
+    <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/deepseek-harness/en/governed-effects/" />
+    <link rel="alternate" hreflang="x-default" href="https://rememorio.github.io/blog/deepseek-harness/" />
+    <link rel="stylesheet" href="../../../hermes-agent/styles.css?v=site-nav-series" />
+    <link rel="stylesheet" href="../../../assets/code-highlight.css?v=1" />
+    <link rel="icon" type="image/png" href="https://rememorio.github.io/blog/Eyjafjalla.png" />
+    <style>
+      .article-body strong { color: var(--navy); font-weight: 850; }
+      .reading-contract, .evidence-note, .note.key-point { margin: 24px 0; padding: 16px 20px; border-radius: 8px; }
+      .reading-contract { border: 1px solid rgba(31, 119, 123, 0.28); background: rgba(31, 119, 123, 0.08); }
+      .evidence-note { border: 1px solid rgba(183, 121, 31, 0.28); background: rgba(183, 121, 31, 0.08); color: var(--muted); font-size: 15px; line-height: 1.7; }
+      .reading-contract p:first-child, .evidence-note p:first-child { margin-top: 0; }
+      .reading-contract p:last-child, .evidence-note p:last-child { margin-bottom: 0; }
+      .hero-image figcaption { margin-top: 9px; color: var(--muted); font-size: 14px; line-height: 1.6; text-align: center; }
+      .article-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .article-body details { margin: 22px 0; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.85); }
+      .article-body details summary { cursor: pointer; color: var(--navy); font-size: 16px; font-weight: 800; line-height: 1.5; list-style-position: outside; margin-left: 14px; }
+      .article-body details[open] summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(24, 55, 82, 0.1); }
+      .article-body details > p:last-child, .article-body details > ul:last-child { margin-bottom: 0; }
+      .chapter-pager { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 44px 0 12px; padding-top: 28px; border-top: 1px solid var(--line); }
+      .chapter-pager a { display: flex; flex-direction: column; gap: 4px; padding: 14px 18px; border: 1px solid rgba(24, 55, 82, 0.16); border-radius: 8px; background: rgba(255, 253, 246, 0.86); color: var(--navy); text-decoration: none; }
+      .chapter-pager a:hover { border-color: var(--teal); background: rgba(31, 119, 123, 0.06); }
+      .chapter-pager .pager-label { color: var(--gold); font-size: 12px; font-weight: 850; }
+      .chapter-pager .pager-title { font-size: 16px; font-weight: 800; line-height: 1.4; }
+      .chapter-pager .pager-next { text-align: right; }
+      @media (max-width: 760px) { .chapter-pager { grid-template-columns: 1fr; } .chapter-pager .pager-next { text-align: left; } }
+    </style>
+  </head>
+  <body id="top">
+    <header class="site-header">
+      <a class="brand" href="../../../en/"><span class="brand-mark">R</span><span>Rememorio Blog</span></a>
+      <nav class="local-nav"><a href="../">DSH series</a><a href="../event-sourced-session/">Previous: Session Log</a><a href="../compaction-reconstruction/">Next: Compaction</a><a href="#sources">Sources</a></nav>
+      <nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a href="../../zh/governed-effects/" lang="zh-CN">中文</a><a class="active" href="./" lang="en" aria-current="page">English</a></span></nav>
+    </header>
+    <div class="article-shell">
+      <aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">Contents</div><nav id="toc" class="toc-nav"></nav></aside>
+      <main class="article-main">
+        <article class="article-card">
+          <section class="article-hero">
+            <p class="eyebrow">DeepSeek Harness source notes · Part IV</p>
+            <h1>How Tool Side Effects Are Persisted, Approved, Sandboxed, and Repaired</h1>
+            <p class="lead">The model proposes an action. The runtime logs the call, enforces policy, approval, and monotonic guards, flushes before handing control to the tool body, and confines execution inside an OS sandbox. After a crash, repair distinguishes unstarted calls from unknown external outcomes.</p>
+            <div class="meta-line"><span>Part 4 / 7</span><span>Commit: 4b399c3 (2026-11-22)</span><span>Topic: governed effects</span><span>Core: Intent → Checkpoint → Effect → Repair</span></div>
+            <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> Runtime</a><a href="../cordis-composition/"><strong>02</strong> Cordis</a><a href="../event-sourced-session/"><strong>03</strong> Session Log</a><span class="series-current"><strong>04</strong> Side Effects</span><a href="../compaction-reconstruction/"><strong>05</strong> Compaction</a><a href="../multi-agent-runtime/"><strong>06</strong> Multi-Agent</a><a href="../self-referential-runtime/"><strong>07</strong> Extensions</a><a href="../"><strong>Route Map</strong></a></nav>
+            <figure class="hero-image">
+              <img src="../assets/effects-governed-route.png" alt="DeepSeek Harness governed effect route: the model proposes a tool call, Session records the call, pre-execute and guards decide, flush precedes the body, and confined executors constrain execution, and the runtime records a tool result or enters crash repair" />
+              <figcaption>Governed dispatch: logging, policy, approval, guard checks, durability flush, and sandboxing precede external effects.</figcaption>
+            </figure>
+          </section>
+          <section class="article-body">
+            <p>Every file edit, API request, or payment passes four points in time: the model emits a call; the runtime persists that it is preparing the call; the external system receives the effect; and the runtime persists the result. A process can crash between any two points, so recovery relies strictly on durable log evidence.</p>
+            <p>DeepSeek Harness splits side-effect safety across four clear layers: <code>ToolsService</code> with scoped executors and a batch scheduler; semantic durability checkpoints; separate approval and sandboxing boundaries; and conservative crash repair.</p>
 
-  <h2>1. Record the call before allowing execution</h2>
-  <h3>1.1 The assistant message and tool/call prove different things</h3>
-  <p>The agent loop first appends the assistant message that contains tool calls. Then <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/agent-loop/src/tool-calls.ts#L146-L174"><code>executeToolCalls()</code></a> appends a <code>tool/call</code> event for each item before prepare and guard. Immediately before the actual tool body receives control, the <code>tools/execute</code> checkpoint makes that prefix durable. Once execution settles, <code>tool/result</code> enters the same event source.</p>
-  <p>The assistant message records the model proposal; <code>tool/call</code> records a call the scheduler began processing. Its log fields retain the raw argument string, while parsed arguments enter the execution context. The body cannot run before a successful flush, but background batching may persist the call earlier. <strong>A durable call records processed intent.</strong> Recovery must conservatively acknowledge that the action might have happened.</p>
-  <figure class="hero-image"><img src="../assets/checkpoint-three-barriers.png" alt="Three independent Agent Session durability checkpoints: agent/pre-step, before first consuming each llm/stream, and outermost tools/execute each call session/flush; nested tools reuse the outer checkpoint and flush failure blocks downstream dispatch" /></figure>
+            <div class="reading-contract">
+              <p><strong>What you will walk away with:</strong> Why durable <code>tool/call</code> precedes every tool body; how scoped executors and <code>executeToolBatch()</code> overlap parallel calls while committing results in model order; where the three flush barriers sit; how approval and sandboxing enforce distinct guarantees; and how crash repair handles <code>TOOL_OUTCOME_UNKNOWN</code>.</p>
+            </div>
 
-  <h3>1.2 The tool pipeline preserves a non-bypassable order</h3>
-  <p>The <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/tools/src/index.ts#L1501-L1545">tools runtime</a> runs the <code>tools/pre-execute</code> waterfall first. A gate may allow, deny, ask, or cancel; the approval seam maps interaction into <code>allowed-once</code>, rejected, cancelled, or unavailable. A monotonic guard follows pre-execute so a weaker later decision cannot reopen a closed gate. Only then does <code>tools/execute</code> run, followed by the post hook.</p>
-  <p>The checkpoint policy intercepts only a top-level call: <code>exec.agent</code> is present while <code>exec.parent</code> is absent. Nested dispatch shares the outer checkpoint, avoiding repeated flushes without giving child tools a way around the top-level fact boundary.</p>
-  <pre><code class="language-typescript">ctx.on('tools/execute', async (exec, next) =&gt; {
+            <div class="evidence-note">
+              <p><strong>Source baseline:</strong> Verified against commit <a href="https://github.com/deepseek-ai/deepseek-harness/commit/4b399c39a6d1479cd84ca591b4d7c88e24d38a96"><code>4b399c3</code></a> (<code>0.2.3-alpha.2</code>), tracing <code>dsh-tools</code>, first-party JSONL persistence, and checkpoint policy.</p>
+            </div>
+
+            <h2>1. Log the call first, then enter the shared execution pipeline</h2>
+            <h3>1.1 Scoped executors and the batch scheduler</h3>
+            <p>Tool registration and execution are decoupled. After appending the assistant message, the loop delegates the batch to <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/index.ts#L326-L378"><code>ToolsService.execute()</code></a>, which resolves the calling scope's <code>ToolExecutor</code>—<code>tool-executor-native</code> by default, or <code>tool-executor-ptc</code> for programmatic tool calling.</p>
+            <p>Native batching runs through <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/batch.ts#L50-L96"><code>executeToolBatch()</code></a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/batch.ts#L117-L285"><code>runGroup()</code> / <code>BatchSettlement</code></a>. Consecutive concurrency-safe calls (<code>isConcurrencySafe === true</code>) run in a bounded rolling pool, while exclusive calls form serial barriers. Before starting each call, <code>BatchSettlement.start()</code> logs <code>tool/call</code> with the raw argument string. After bodies settle, results pass through <code>complete()</code> and commit as <code>tool/result</code> in model-call order with <code>sourceEventSeqs</code> citing the corresponding <code>tool/call</code>.</p>
+            <p>The assistant message records the model proposal; <code>tool/call</code> records scheduler admission. Tool bodies run only after a successful flush, and background batching may persist <code>tool/call</code> even earlier. A durable <code>tool/call</code> therefore establishes processed intent, so recovery assumes the external side effect may have occurred.</p>
+            <figure class="hero-image">
+              <img src="../assets/checkpoint-three-barriers.png" alt="Three independent Agent Session durability checkpoints: agent/pre-step, before first consuming each llm/stream, and outermost tools/execute each call session/flush; nested tools reuse the outer checkpoint and flush failure blocks downstream dispatch" />
+              <figcaption>Three durability checkpoints: before each step, before first consuming an LLM stream, and before any outermost tool body.</figcaption>
+            </figure>
+
+            <h3>1.2 One shared pipeline enforces non-bypassable ordering</h3>
+            <p>Both native batches and nested PTC dispatches run through <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/pipeline.ts#L191-L384"><code>ToolExecutionPipeline</code></a> in three strict stages:</p>
+            <ol>
+              <li><strong>Prepare (<code>prepare</code>):</strong> snapshot and freeze JSON arguments, run the ordered <code>tools/pre-execute</code> waterfall (allow, deny, ask, or cancel), route <code>ask</code> through user approval, then run <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/index.ts#L385-L402">monotonic <code>checkGuards()</code></a> so later hooks can tighten—never reopen—a closed gate.</li>
+              <li><strong>Dispatch (<code>dispatch</code>):</strong> run the <code>tools/execute</code> waterfall (where the durability checkpoint hooks in) and execute the registered body with a fused cancellation signal.</li>
+              <li><strong>Complete (<code>complete</code>):</strong> run <code>tools/post-execute</code> and tool-owned content finalizers, freeze the result, and notify <code>tools/result</code> observers.</li>
+            </ol>
+            <p>The checkpoint policy intercepts only outermost calls (<code>exec.agent !== undefined &amp;&amp; exec.parent === undefined</code>). Nested dispatches reuse the outer barrier, preventing redundant flushes while keeping child tools behind the top-level checkpoint.</p>
+            <pre><code class="language-typescript">ctx.on('tools/execute', async (exec, next) =&gt; {
   if (exec.agent === undefined || exec.parent !== undefined) return next()
   await ctx.sessions.flush(exec.agent.session)
   if (exec.signal.aborted) return abortedBeforeDispatchResult()
   return next()
 })</code></pre>
 
-  <h2>2. Persist committed events</h2>
-  <h3>2.1 The persistence backend and checkpoint policy are separate capabilities</h3>
-  <p>Session <code>append()</code> creates an atomic in-memory event commit; a persistence plugin may write behind. The backend can batch these commits; a crash can lose events still waiting in its buffer. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-checkpoint-policy/README.md#L46-L54">session-checkpoint-policy</a> independently defines semantic checkpoints: which prior events must cross storage before downstream work proceeds.</p>
+            <h2>2. Separate in-memory commits from durable checkpoints</h2>
+            <h3>2.1 Persistence backends and checkpoint policies own different concerns</h3>
+            <p><code>Session.append()</code> commits events atomically in memory; a persistence backend may batch writes asynchronously for throughput, leaving buffered tail events vulnerable to sudden process exit. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-checkpoint-policy/README.md#L46-L54"><code>session-checkpoint-policy</code></a> defines the exact points where prior events must cross storage before downstream execution continues.</p>
 
-  <h3>2.2 Three barriers protect three irreversible advances</h3>
-  <ol>
-    <li><code>agent/pre-step</code>: the preceding facts become durable before another reasoning step starts.</li>
-    <li>Each <code>llm/stream</code> associated with a valid Session: first consuming the returned stream triggers a lazy flush immediately before the actual provider request, avoiding synchronization when no network action occurs.</li>
-    <li>The outermost <code>tools/execute</code>: the prefix containing <code>tool/call</code> is durable before the tool body sees control.</li>
-  </ol>
-  <p><code>session/flush</code> finishes before the downstream adapter or tool body; failure is fail-closed. Cancellation while a flush is pending returns <code>ABORTED_BEFORE_DISPATCH</code> instead of pretending the tool ran. That order gives “durable call, no result” a stable meaning.</p>
+            <h3>2.2 Three barriers guard three irreversible steps</h3>
+            <ol>
+              <li><code>agent/pre-step</code>: prior step facts reach storage before the next reasoning step begins.</li>
+              <li>Session-backed <code>llm/stream</code>: first consumption of the returned stream triggers a lazy flush immediately before the outbound network request.</li>
+              <li>Outermost <code>tools/execute</code>: the prefix containing <code>tool/call</code> reaches storage before the tool body gains control.</li>
+            </ol>
+            <p>Any flush failure stops dispatch fail-closed. Cancellation while awaiting flush returns <code>ABORTED_BEFORE_DISPATCH</code>, establishing cleanly that the tool body never ran.</p>
 
-  <h2>3. Approval and sandboxing solve different problems</h2>
-  <h3>3.1 Approval decides whether this occurrence is allowed</h3>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/interaction/user-approval/README.md#L30-L86">user-approval</a> exposes the channel-neutral one-shot request <code>ctx.approval.request(req)</code>. <code>ApprovalPolicy</code> has <code>ask</code> and <code>never</code>: ask dispatches <code>approval/request</code>, while never rejects before interactive dispatch. The request requires an open turn and records paired <code>approval/asked</code> and <code>approval/decided</code> audit events. The model does not read those events, but sees the tool outcome and the current policy snapshot appended after retained history.</p>
-  <p>A missing or failing answerer and cancellation deny authorization. The last logged <code>approval/policy</code> controls policy; an audit append failure rejects the request. Policy changes append a notification for the next step. Callers can supply localized <code>displayReason</code> while the audit keeps the original <code>reason</code>, giving presentation text and recorded evidence explicit sources.</p>
+            <h2>3. Approval and sandboxing guard separate boundaries</h2>
+            <h3>3.1 Approval decides whether this specific call is allowed</h3>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/interaction/user-approval/README.md#L30-L86"><code>user-approval</code></a> offers a channel-neutral one-shot request, <code>ctx.approval.request(req)</code>. Policy takes two values: <code>ask</code> dispatches <code>approval/request</code> to a live responder; <code>never</code> rejects immediately (the fixed mode for in-process subagents). Requests require an open turn and log paired <code>approval/asked</code> and <code>approval/decided</code> audit events. The model skips those audit events and observes the tool outcome plus the active policy snapshot.</p>
+            <p>Missing responders, handler errors, cancellations, and failed audit appends all deny authorization. The latest logged <code>approval/policy</code> event wins. Callers may pass localized <code>displayReason</code> text for UI rendering while audit logs keep the canonical <code>reason</code>.</p>
 
-  <h3>3.2 Sandboxing decides how an allowed action may run</h3>
-  <figure class="hero-image"><img src="../assets/approval-sandbox-boundaries.png" alt="Approval and isolation guard separate boundaries: ask sends approval/request and can reach allowed-once or denial, while never denies directly; restricted modes use ctx.sandbox.confine and return SANDBOX_UNAVAILABLE when unavailable; danger-full-access explicitly bypasses isolation" /></figure>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/sandbox/sandbox/README.md#modes-and-enforcement"><code>SandboxProvider</code></a> confines <code>read-only</code> and <code>workspace-write</code> execution; <code>ctx.sandbox.confine(argv, policy)</code> returns wrapped argv and enforcement completeness. No usable backend means <code>SANDBOX_UNAVAILABLE</code>. <code>danger-full-access</code> explicitly bypasses confinement and lets the consumer spawn the original argv.</p>
-  <p>Linux tries bubblewrap before Landlock; macOS uses Seatbelt; Windows uses the ACL/restricted-token runner. Windows shares workspace write authority while giving each live session/workspace pair a private temporary directory, SID, and revocable ACE; a fresh provider uses a new directory. Windows and older Landlock ABIs can report <code>partial</code>. Windows limits include hard-link aliases, unconfined reads, and unreadable directories protected by some AppContainer ACLs; callers should evaluate these against their required isolation.</p>
+            <h3>3.2 Sandboxing restricts what an allowed call can touch</h3>
+            <figure class="hero-image">
+              <img src="../assets/approval-sandbox-boundaries.png" alt="Approval and isolation guard separate boundaries: ask sends approval/request and can reach allowed-once or denial, while never denies directly; restricted modes use ctx.sandbox.confine and return SANDBOX_UNAVAILABLE when unavailable; danger-full-access explicitly bypasses isolation" />
+              <figcaption>Two independent controls: approval records human consent while OS sandboxing bounds filesystem access.</figcaption>
+            </figure>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/sandbox/sandbox/README.md#modes-and-enforcement"><code>SandboxProvider</code></a> enforces <code>read-only</code> and <code>workspace-write</code> execution through <code>ctx.sandbox.confine(argv, policy)</code>, returning wrapped argv and an enforcement completeness level. If no usable backend exists, confinement rejects with <code>SANDBOX_UNAVAILABLE</code>. Only explicit <code>danger-full-access</code> bypasses confinement.</p>
+            <p>Platform backends select bubblewrap then Landlock on Linux, Seatbelt on macOS, and restricted-token ACLs on Windows. Windows shares workspace write authority while allocating an isolated temp directory, SID, and revocable ACE per live session/workspace pair. Windows and older Landlock ABIs report <code>partial</code> enforcement; Windows limits include hard-link aliases, unrestricted reads, and directories protected by AppContainer ACLs.</p>
 
-  <h2>4. JSONL turns a checkpoint into a recoverable prefix</h2>
-  <h3>4.1 One header frame, then one frame per durable batch</h3>
-  <figure class="hero-image"><img src="../assets/jsonl-durability.png" alt="Current v4 JSONL logs: old formats decode and migrate; read returns logical events while write verifies and publishes the current generation; header and batches are independently encoded under one writer" /></figure>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-format-catalog/src/generated.ts#L12-L25">The format catalog</a> selects v4 for current writes: <code>session.v4.jsonl.zstd</code>, with raw JSONL available by configuration. Each generation has an independently checked header frame followed by durable batch frames. The storage handle owns its mutation chain and live-event buffer; an internal 200ms window groups events, while <code>session/flush</code> bypasses that window and waits for draining and synchronization.</p>
+            <h2>4. How JSONL turns checkpoints into recoverable prefixes</h2>
+            <h3>4.1 One header frame followed by durable batch frames</h3>
+            <figure class="hero-image">
+              <img src="../assets/jsonl-durability.png" alt="Current v4 JSONL logs: old formats decode and migrate; read returns logical events while write verifies and publishes the current generation; header and batches are independently encoded under one writer" />
+              <figcaption>JSONL storage: independently verified header and batch frames under single-writer kernel locks and atomic publication.</figcaption>
+            </figure>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-format-catalog/src/generated.ts#L12-L25">The format catalog</a> writes v4 as <code>session.v4.jsonl.zstd</code> (or raw JSONL by configuration). Each file holds an independently verified header frame plus durable batch frames. A 200ms internal window batches live writes; calling <code>session/flush</code> bypasses that window to drain and sync immediately.</p>
 
-  <h3>4.2 Initial publication, append failure, and a torn tail have explicit boundaries</h3>
-  <p><code>create(header)</code> returns a write handle without creating a file. The first append writes and fsyncs the header and events in a temporary file; explicitly flushing an empty session also publishes a header-only file. POSIX publishes by no-overwrite hard link and fsyncs the parent directory, while Windows uses write-through rename. Later batches fsync independently, and caught write or sync failures truncate to the prior length.</p>
-  <p>Reading retains complete decoded records from a torn final frame. Before its next batch, a write handle truncates torn bytes and durably rewrites those records; resume appends required synthetic closers. Checksum, decompression, or structural corruption in a complete frame refuses recovery. The write handle is exclusive in-process, with a kernel lock across instances and processes: POSIX uses <code>flock</code> on <code>session.lock</code>, while Windows uses a named semaphore. Process exit releases the lock; a live but wedged holder still excludes another writer.</p>
+            <h3>4.2 Atomic publication, append rollback, and torn tails</h3>
+            <p><code>create(header)</code> returns a write handle lazily without creating an empty file. The first append writes and fsyncs the header and batch in a temp file (explicitly flushing an empty session publishes a header-only file). POSIX publishes via no-overwrite hard link plus parent-directory fsync; Windows uses write-through rename. Subsequent batches fsync independently and truncate back to the prior length if writing fails.</p>
+            <p>Reads recover fully decoded records from a torn final frame. Before appending a new batch, a write handle truncates torn trailing bytes and rewrites those recovered records durably; resume then appends any required synthetic closers. Corruption inside a complete frame fails recovery cleanly. Write handles are exclusive in-process and guarded across processes by kernel locks (<code>flock</code> on <code>session.lock</code> for POSIX; named semaphore on Windows).</p>
 
-  <h3>4.3 Reading an old format and publishing a new one are separate operations</h3>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-persistence-jsonl/src/generation.ts#L884-L931">Migration publication</a> starts from the highest canonical generation selected by the backend. <code>open(id, 'read')</code> decodes, migrates, and validates historical input into current logical events. <code>open(id, 'write')</code> encodes the preparation into a same-directory temporary file, verifies it in a Worker, checks the source revision and related child sessions, and publishes the current generation without overwrite. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-persistence-jsonl/src/migration-verifier.ts#L159-L185">The verifier</a> accepts success only after both a successful response and the Worker’s natural zero exit; errors and cancellation terminate and join it. Source files retain their original bytes.</p>
-  <p>V4 migration collects direct-child headers and descriptors to complete the parent’s <code>subagent/catalog</code>. Missing or damaged descriptors can retain unknown-mode membership while known entries remain available; opening a damaged child still reports its error. Historical revisions include a metadata fingerprint of selected logs across the root, so child changes invalidate cached preparations. Source drift retries a read once and rejects write publication. Current V4 opens skip historical catalog discovery.</p>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-persistence-jsonl/README.md#L81-L96">Migration cost and status</a> also affect reads: <code>stat/list</code> expose <code>formatStatus</code>. Historical revision work scales with the number of sessions in the root, and cold preparation also reads direct-child bodies. Read-only access keeps the physical historical generation; successful write publication changes its status to current. Backend unload first awaits consumer cleanup triggered by its service injection, then removes listeners and drains handles.</p>
+            <h3>4.3 Reading old formats vs. publishing a new generation</h3>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/src/generation.ts">Migration publication</a> starts from the highest canonical generation on disk. <code>open(id, 'read')</code> decodes, migrates, and validates historical data in memory without touching disk. <code>open(id, 'write')</code> encodes the migrated output into a temp file, verifies it inside a dedicated Worker thread, checks source revisions and child sessions, and publishes the v4 file without overwriting old bytes. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/src/migration-verifier.ts">The verifier</a> accepts success only after both a valid response and clean exit code 0.</p>
+            <p>V4 migration also scans direct child headers and descriptors to populate the parent's <code>subagent/catalog</code>. Read-only access leaves historical files in place until a write publication promotes them; see <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/README.md#L73-L96">JSONL persistence docs</a> for revision fingerprinting and unload drain rules.</p>
 
-  <h2>5. Crash repair must distinguish not-started from outcome-unknown</h2>
-  <h3>5.1 The durable prefix supplies evidence for recovery</h3>
-  <figure class="hero-image"><img src="../assets/crash-outcome-matrix.png" alt="DeepSeek Harness crash outcome matrix: an assistant call without durable tool call becomes TOOL_NOT_STARTED and may be retried; a durable tool call without result becomes TOOL_OUTCOME_UNKNOWN; read-only or idempotent operations may be retried, otherwise verify external state first; repair never replays tools automatically; a durable result resumes normally" /></figure>
-  <table><thead><tr><th>Durable prefix before crash</th><th>Repair result</th><th>Recovery guidance</th></tr></thead><tbody>
-    <tr><td>Assistant contains a call; no <code>tool/call</code></td><td><code>TOOL_NOT_STARTED</code></td><td>Dispatch again if the action is still needed</td></tr>
-    <tr><td><code>tool/call</code> exists; no <code>tool/result</code></td><td><code>TOOL_OUTCOME_UNKNOWN</code></td><td>Retry read-only or idempotent calls; otherwise first query external state or ask the user</td></tr>
-    <tr><td>Both <code>tool/call</code> and <code>tool/result</code> exist</td><td>Completed prefix</td><td>Resume from the next step</td></tr>
-  </tbody></table>
-  <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/repair.ts#L99-L203"><code>ToolCallRecovery</code></a> synthesizes missing results in assistant order. Only a matching append-origin result in the same turn and step settles a pending call; a pruning replacement cannot settle another call. Crash recovery then closes the step and interrupted turn. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/agent-loop/src/agent.ts#L333-L360">Live step failures</a> also append these conservative results before closing the step and rethrowing the original error. The results expose uncertainty, and subsequent action follows tool semantics.</p>
-  <p>A fork seed uses the same recovery tracker with a <code>forked</code> ending. Even <code>TOOL_NOT_STARTED</code> in that branch leaves open the possibility that the parent executed the call after the fork point. Retrying side effects still requires checking external state. The table above describes a crashed session’s durable prefix; parent activity after a fork requires separate evidence.</p>
+            <h2>5. Crash repair separates unstarted calls from unknown outcomes</h2>
+            <h3>5.1 Durable prefixes supply recovery evidence</h3>
+            <figure class="hero-image">
+              <img src="../assets/crash-outcome-matrix.png" alt="DeepSeek Harness crash outcome matrix: an assistant call without durable tool call becomes TOOL_NOT_STARTED and may be retried; a durable tool call without result becomes TOOL_OUTCOME_UNKNOWN; read-only or idempotent operations may be retried, otherwise verify external state first; repair never replays tools automatically; a durable result resumes normally" />
+              <figcaption>Outcome matrix: repair never replays tools automatically; it synthesizes explicit error evidence for the next step.</figcaption>
+            </figure>
+            <div class="table-wrap"><table><thead><tr><th>Durable prefix before crash</th><th>Repair outcome</th><th>Safe next action</th></tr></thead><tbody>
+              <tr><td>Assistant call present; no <code>tool/call</code></td><td><code>TOOL_NOT_STARTED</code></td><td>Re-dispatch if the action is still needed</td></tr>
+              <tr><td><code>tool/call</code> present; no <code>tool/result</code></td><td><code>TOOL_OUTCOME_UNKNOWN</code></td><td>Retry if read-only or idempotent; otherwise verify external state or ask the user</td></tr>
+              <tr><td>Both <code>tool/call</code> and <code>tool/result</code> present</td><td>Complete prefix</td><td>Resume from the next step</td></tr>
+            </tbody></table></div>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/repair.ts#L99-L203"><code>ToolCallRecovery</code></a> synthesizes missing results in assistant order. Only a matching append-origin result in the same turn and step clears a pending call; pruning replacements never settle another call. Crash recovery follows with <code>step/end</code> and an interrupted <code>turn/end</code>. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/agent-loop/src/agent.ts#L359-L385">Live step failure handling</a> uses the exact same tracker before closing the step and rethrowing.</p>
+            <p>Fork seeds share this tracker with a <code>forked</code> ending. Because the parent can execute a call after the fork cut, side-effecting retries in a fork still check external state even after <code>TOOL_NOT_STARTED</code>.</p>
 
-  <h3>5.2 Connect callId to external idempotency</h3>
-  <p>For side-effecting tools, DSH recommends forwarding <code>exec.callId</code> as an idempotency key when the external system supports one. An unknown outcome can then converge through lookup or same-key retry. When the target offers no idempotency, query, or transaction semantics, the local log cannot prove an action occurred once. Read-only or naturally idempotent calls can recover more aggressively; payment, messaging, and deletion must remain conservative.</p>
+            <h3>5.2 Forward <code>callId</code> as an external idempotency key</h3>
+            <p>Custom side-effecting tools should forward <code>exec.callId</code> to any external API that accepts idempotency keys, turning <code>TOOL_OUTCOME_UNKNOWN</code> into a verifiable lookup or safe same-key retry. When an external target lacks idempotency or state queries, local logs alone cannot prove exactly-once execution, so irreversible actions must stay conservative.</p>
 
-  <h2>6. Engineering consequences of this route</h2>
-  <ol>
-    <li><strong>First-party durability needs both backend and policy.</strong>Persistence without checkpoints may lag the effect; a policy backed by a fake flush protects nothing.</li>
-    <li><strong>Check authorization and confinement separately.</strong>Approval confirms consent for this call; the sandbox limits the resources it can affect.</li>
-    <li><strong>Fail-closed is an availability tradeoff.</strong>A missing answerer, sandbox, or flush loses an opportunity instead of silently widening authority or creating an inexplicable action.</li>
-    <li><strong>Recover unknown outcomes according to tool semantics.</strong>An absent local result leaves the external outcome unknown.</li>
-    <li><strong>Custom tools should propagate callId.</strong>Connecting local identity to an external idempotency key is what makes at-least-once risk verifiable.</li>
-  </ol>
-  <p>Part V follows compaction as it replaces model-visible messages and prunes tool results, then reconstructs later requests from raw events, tool history, and request headers.</p>
+            <h2>6. Five engineering takeaways</h2>
+            <ol>
+              <li><strong>Mount both persistence and checkpoint policy.</strong> Persistence without checkpoints lets effects race ahead of disk; checkpoints without real syncing protect nothing.</li>
+              <li><strong>Keep approval and sandboxing distinct.</strong> Approval checks human consent; sandboxing constrains OS resource access.</li>
+              <li><strong>Fail-closed protects authority.</strong> Missing responders, sandboxes, or flush errors abort the call safely while keeping permission boundaries intact.</li>
+              <li><strong>Match retry behavior to tool semantics.</strong> Read-only and idempotent tools recover cleanly; mutations verify external state first.</li>
+              <li><strong>Propagate <code>callId</code> on custom tools.</strong> Linking local call identity to external idempotency keys closes the at-least-once gap.</li>
+            </ol>
+            <p>Part V moves to context compaction: how DeepSeek Harness computes budgets, handles model switches, prunes bulk results, offloads images, commits summaries, and reconstructs later requests.</p>
 
-  <h2 id="sources">Source references</h2><ul>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-checkpoint-policy/README.md#L46-L54">session-checkpoint-policy README</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-checkpoint-policy/src/index.ts#L63-L82">implementation</a>: three durability checkpoints, the top-level tool boundary, and cancellation semantics.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/agent-loop/src/tool-calls.ts#L146-L174">tool-calls.ts</a> and the <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/tools/src/index.ts#L1501-L1545">tools runtime</a>: call-event, gate, execute, and result ordering.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/interaction/user-approval/README.md#L30-L86">user-approval README</a>: one-shot decisions, audit events, and fail-closed outcomes.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/sandbox/sandbox/README.md#L56-L70">sandbox contract</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/sandbox/sandbox-local/README.md#L69-L83">local provider</a>: policy modes, platform backends, and limits.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/session/session-persistence-jsonl/README.md#L73-L96">session-persistence-jsonl README</a>: frames, batches, fsync, publication, and torn-tail recovery.</li>
-    <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/core/session/src/repair.ts#L99-L203">repair.ts</a>: conservative repair of open tools, steps, and turns.</li>
-  </ul>
-</section></article></main></div><script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script><script defer src="../../../assets/code-highlight.js?v=1"></script><script defer src="../../../openclaw/article.js?v=1"></script></body></html>
+            <h2 id="sources">Source references</h2>
+            <ul>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/batch.ts#L50-L285">tools/batch.ts</a>, <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/pipeline.ts#L191-L384">tools/pipeline.ts</a>, and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/index.ts#L326-L402">tools/index.ts</a>: batch scheduling, shared pipeline, scoped executors, and guards.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-checkpoint-policy/README.md#L46-L54">session-checkpoint-policy README</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-checkpoint-policy/src/index.ts#L63-L82">implementation</a>: three flush barriers and top-level tool hooks.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/interaction/user-approval/README.md#L30-L86">user-approval README</a>: one-shot consent, audit events, and fail-closed outcomes.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/sandbox/sandbox/README.md#L56-L70">sandbox contract</a> and <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/sandbox/sandbox-local/README.md#L69-L83">local provider</a>: enforcement modes, OS backends, and limits.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/README.md#L73-L96">session-persistence-jsonl README</a>: frames, fsync, migration publication, and torn-tail recovery.</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/repair.ts#L99-L203">repair.ts</a>: conservative repair for pending calls, steps, and turns.</li>
+            </ul>
+
+            <nav class="chapter-pager" aria-label="Chapter navigation">
+              <a href="../event-sourced-session/"><span class="pager-label">Previous · Part III</span><span class="pager-title">← Log First, Project for the Model: Inside the Event-Sourced Session</span></a>
+              <a class="pager-next" href="../compaction-reconstruction/"><span class="pager-label">Next · Part V</span><span class="pager-title">Compaction and Request Reconstruction Without Losing History →</span></a>
+            </nav>
+          </section>
+        </article>
+      </main>
+    </div>
+    <script defer src="../../../assets/vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="../../../assets/code-highlight.js?v=1"></script>
+    <script defer src="../../../openclaw/article.js?v=1"></script>
+  </body>
+</html>
