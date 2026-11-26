@@ -57,14 +57,14 @@
             <p class="eyebrow">Source Notes · Durable Execution</p>
             <h1>Temporal: When an AI Video Job Must Outlive Its Process</h1>
             <p class="lead">
-              An AI music video may require storyboarding, GPU scheduling, third-party models, retries, composition, and upload.
-              The hard part is preserving the identity of “this generation” after the browser closes and the worker restarts.
+              An AI music video spans storyboarding, GPU scheduling, third-party models, retries, compositing, and upload.
+              The central systems challenge is keeping “this generation” alive under the same identity after browsers disconnect and workers restart.
             </p>
             <div class="meta-line">
               <span>Series 1 / 2</span>
-              <span>Source: temporalio/temporal</span>
-              <span>Contrast: trpc-group/trpc-agent-go</span>
-              <span>Topic: durable execution</span>
+              <span>Source: temporal · 67959df</span>
+              <span>Contrast: trpc-agent-go · 6f57fd3</span>
+              <span>Updated: 2026-11-26</span>
             </div>
             <nav class="series-strip" aria-label="AI Video Production Systems">
               <span class="series-current"><strong>01</strong> Temporal: how the job outlives connections and processes</span>
@@ -79,188 +79,121 @@
           </section>
 
           <section class="article-body">
+            <div class="note evidence-note">
+              <p>
+                <strong>Source scope.</strong>
+                Temporal server internals are checked against official docs and <a href="https://github.com/temporalio/temporal/tree/67959df645b30dcc4b5c40066a451c5f5c5e11b0"><code>temporalio/temporal</code> (<code>67959df</code>, 2026-11-25)</a>;
+                tRPC-Agent-Go comparisons use <a href="https://github.com/trpc-group/trpc-agent-go/tree/6f57fd342d0813e33cd0fa762bf47856b98cc896"><code>trpc-group/trpc-agent-go</code> (<code>6f57fd3</code>)</a>.
+                External video provider deduplication, cancellation, and callbacks sit outside Temporal, so application obligations are called out explicitly.
+              </p>
+            </div>
+
             <p>
-              Consider a concrete product request. A user supplies a song and a visual direction. The system writes a treatment, splits it into eight shots,
-              submits those shots to video models or GPU workers, retries failures, normalizes color, adds subtitles, composes the final cut, uploads it, and notifies the user.
-              The path may take twenty minutes, or hours once quotas, queues, and human review enter the picture.
+              Take a concrete product flow: a user uploads a song and a visual brief; the backend drafts a treatment, fans out eight shots to video models or GPU workers, retries failures, color-grades, adds captions, composites, uploads, and notifies the user. A single run lasts twenty minutes to several hours once queues and approvals enter.
             </p>
 
-            <h2>1. First, watch an ordinary backend lose the music video</h2>
+            <h2>1. How an ordinary backend loses the music video</h2>
             <p>
-              The most direct implementation starts a goroutine after the business API receives an HTTP request: call the LLM, submit eight shots,
-              poll for results, and compose the final cut. As long as the request and process remain alive, that code can work. The trouble begins halfway through.
+              Spawning a goroutine inside the API handler—calling an LLM, dispatching eight shots, polling for completion, and compositing—works only while both request and process stay healthy. Mid-flight failures expose three gaps:
             </p>
-
             <ul>
-              <li>After a browser refresh, the generation may still be running, but the user no longer knows where to find it.</li>
-              <li>After a pod restart, the current shot, retry count, and waiting state disappear with process memory.</li>
-              <li>If the video provider accepted a request but its response vanished, the backend sees only a timeout; submitting again may pay for a duplicate job.</li>
+              <li>A browser refresh leaves the user with no reliable handle to reconnect to the running job.</li>
+              <li>A container restart wipes current shot progress, retry counts, and wait states along with process RAM.</li>
+              <li>If a video provider accepted a job right before the response dropped, a naive timeout retry submits—and bills—a duplicate job.</li>
             </ul>
-
             <p>
-              These failures look like separate frontend, process, and network problems. They share one gap: <strong>progress exists only inside this request and process</strong>.
-              More error branches can handle failures the function observes; they cannot give state back to a process that no longer exists.
+              All three trace back to one root cause: <strong>job state lives only inside that request and process</strong>. Error branches help a living process recover; they vanish the moment the process exits.
             </p>
 
-            <h2>2. Temporal in plain language: the job can live without a living process</h2>
+            <h2>2. Temporal in plain language: durable jobs, replaceable workers</h2>
             <p>
-              <strong>One-sentence definition:</strong> Temporal is a workflow platform that records long-running job progress outside the process so a new process can continue it.
-              It remembers which job this is, what has finished, what it is waiting for, and what should happen next.
+              <strong>In one line:</strong> Temporal stores a long job's progress outside application processes so replacement workers can pick up right where the last confirmed fact stopped.
             </p>
 
-            <p>Start with only four building blocks:</p>
+            <p>Four building blocks carry the model:</p>
             <ul>
-              <li><strong>Job card (Workflow Execution):</strong> the durable identity of one concrete job—here, “generate this music video for user 42.”</li>
-              <li><strong>Fact log (Event History):</strong> the job's ordered record of what started, what was scheduled, and which step completed.</li>
-              <li><strong>Flow rules (Workflow):</strong> the decisions about what comes next, such as “compose only after all eight shots finish.” They read history but do not call the outside world directly.</li>
-              <li><strong>Real action (Activity):</strong> a call to the LLM, video provider, object store, or notification API whose result goes back to the job card.</li>
+              <li><strong>Job card (Workflow Execution):</strong> durable identity of one job—“generate this MV for user 42.”</li>
+              <li><strong>Fact log (Event History):</strong> append-only log recording starts, schedules, completions, timers, and signals in order.</li>
+              <li><strong>Flow rules (Workflow):</strong> deterministic orchestration code (“compose once all eight shots finish”) that reads history and makes no direct external I/O.</li>
+              <li><strong>Real action (Activity):</strong> calls to LLMs, video providers, object storage, or notification APIs whose results return to the fact log.</li>
             </ul>
-
-            <p>
-              Put those blocks around one concrete object and the following teaching record emerges. Its fields organize the example; section 3 introduces the actual SDK request:
-            </p>
 
             <pre><code class="language-text">Job identity: mv-20260710-42
 Raw input: song://summer.wav + “neon highway, eight shots”
 Flow rules: treatment -> parallel shots -> acceptance -> compose -> notify
 Confirmed fact: treatment at object://mv-42/treatment.json
 Waiting on: provider job vid-8831 for scene-03
-Final artifact: not produced yet
-User-visible state: 6 / 8 shots complete</code></pre>
-
+Final artifact: pending
+UI progress view: 6 / 8 shots complete</code></pre>
             <p>
-              The original audio, treatment, and video bytes belong in object storage. Identity and progression facts belong in Temporal.
-              The UI derives “6 / 8” from Workflow state. These locations should not collapse into one giant state object:
-              large artifacts do not belong in history, and UI state must not become the authority for completion.
+              Large audio and video bytes stay in object storage; Temporal stores execution identity, event history, and artifact references; the UI queries Workflow state for “6 / 8.” Keeping those stores separate keeps Event History small and ensures UI views follow execution facts.
             </p>
 
             <p>
-              Business-hosted <strong>Worker</strong> processes run Workflow and Activity code. A Worker is a replaceable executor; the Service retains durable job state.
-              A useful memory aid is: <strong>Temporal Service keeps the job card and fact log; a Worker is only a temporary person doing the work.</strong>
-              Durability requires the job identity and completed facts to remain after the goroutine disappears.
-              That is the persistence described by the official <a href="https://docs.temporal.io/workflow-execution">Workflow Execution overview</a>.
+              Business-hosted <strong>Worker</strong> processes execute Workflow and Activity code. <strong>Temporal Service owns the job card and fact log; Workers are replaceable executors.</strong> A goroutine can disappear while job identity and confirmed facts remain intact (see <a href="https://docs.temporal.io/workflow-execution">Temporal Workflow Execution</a>).
             </p>
 
             <figure class="figure">
               <img src="assets/ownership-shift.png" alt="Task records move from a short-lived HTTP connection and process memory to a Workflow ID, Event History, and durable state" />
-              <figcaption>The connection starts or observes work; the Workflow Execution is the durable identity.</figcaption>
+              <figcaption>Connections start or query work; the Workflow Execution holds durable job identity.</figcaption>
             </figure>
 
-            <h3>2.1 Follow the same music video from start to finish</h3>
+            <h3>2.1 Follow the same music video start to finish</h3>
             <ol>
-              <li><strong>Create the job:</strong> the business API starts a Workflow Execution with a stable business ID, then it can return the HTTP response.</li>
-              <li><strong>Record the starting point:</strong> Temporal writes “this music video started” before handing a small decision task to a Worker.</li>
-              <li><strong>Decide the next step:</strong> the Worker runs the Workflow; seeing no treatment yet, the Workflow schedules a “write treatment” Activity.</li>
-              <li><strong>Touch the real world:</strong> an Activity Worker runs the Activity and calls the LLM or video provider; the returned result is recorded in history.</li>
-              <li><strong>Wait and hand off:</strong> separating submission from waiting leaves no Activity Worker occupied during remote generation. When a callback, timer, or poll result arrives, a compatible Worker polling the right queue can continue.</li>
-              <li><strong>Finish and observe:</strong> composition writes the video to object storage, a notification Activity sends the message, and a reopened browser queries the same execution ID.</li>
+              <li><strong>Start and return:</strong> the API creates a Workflow Execution under a stable business ID and returns immediately to the browser.</li>
+              <li><strong>Log the start:</strong> Temporal persists <code>WorkflowExecutionStarted</code> and queues the first Workflow Task.</li>
+              <li><strong>Decide next:</strong> a Worker runs Workflow code, sees no treatment yet, and schedules a “write treatment” Activity.</li>
+              <li><strong>Touch the world:</strong> an Activity Worker calls the LLM and records the structured shot list in Event History.</li>
+              <li><strong>Wait without pinning threads:</strong> separating job submission from waiting frees Activity Workers during remote rendering; when a callback, timer, or poll fires, any compatible Worker continues from history.</li>
+              <li><strong>Deliver and observe:</strong> composition writes to object storage, an idempotent Activity notifies the user, and a reopened browser queries the same business ID.</li>
             </ol>
-
-            <p>
-              Those six steps are the main route. Task Queues, replay, Signals, heartbeats, and idempotency keys are protections added when Workers can disappear
-              and external calls can time out.
-            </p>
 
             <div class="note">
               <p>
                 <strong>Reading goal.</strong>
-                We keep following this one music video. By the end, you should be able to explain Temporal in your own words, name the four building blocks,
-                replay the job in order, say what Workers and the fact log may change, explain why code upgrades must respect replay,
-                and identify which external side effects still require business idempotency.
+                By the end you can name the four building blocks, explain what Workers and Event History each control, state why code upgrades must preserve replay compatibility, and isolate external side effects that still need application idempotency.
               </p>
             </div>
 
-            <div class="note">
-              <p>
-                <strong>Source scope.</strong>
-                Temporal platform semantics come from official documentation and the fixed
-                <a href="https://github.com/temporalio/temporal/tree/e8ee627110a98501103827745aab18aedf312dd0">temporalio/temporal source snapshot</a>.
-                The tRPC-Agent-Go comparison uses its
-                <a href="https://github.com/trpc-group/trpc-agent-go/tree/d51b52bdda3f8e2c56739652c2e078d10feddfcc">public source snapshot</a>.
-                Temporal's source cannot show provider-side deduplication, cancellation, or callback internals, so this article states what the integration must handle itself.
-              </p>
-            </div>
-
-            <h3>2.2 Three overloaded uses of “frontend” and “worker”</h3>
-            <p>
-              With the main route established, the remaining name collision is easier to remove. The browser frontend is the user interface. Temporal's Frontend Service receives cluster API calls. A Temporal Worker is a user-hosted process that runs Workflow and Activity code.
-              That worker is also different from a child agent that an agent framework may call a worker.
-            </p>
-
+            <h3>2.2 Four overloaded names to keep separate</h3>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Term</th><th>Meaning here</th><th>What it stores or manages</th></tr></thead>
+                <thead><tr><th>Term</th><th>Meaning here</th><th>Owns</th></tr></thead>
                 <tbody>
-                  <tr><td>Client / UI</td><td>Browser, app, or business API.</td><td>Starts jobs, stores business IDs, and renders state.</td></tr>
-                  <tr><td>Temporal Service</td><td>Frontend, History, Matching, and persistence.</td><td>Execution identity, history, queues, and timers.</td></tr>
-                  <tr><td>Temporal Worker</td><td>A process polling Task Queues and running user code.</td><td>One transient Workflow Task or Activity attempt.</td></tr>
-                  <tr><td>Agent worker</td><td>A delegated role or background agent run.</td><td>Agent semantics, not durable execution by itself.</td></tr>
+                  <tr><td>Client / UI</td><td>Browser, mobile app, or business API.</td><td>Starts jobs, stores business IDs, displays state.</td></tr>
+                  <tr><td>Temporal Service</td><td>Frontend, History, Matching, and persistence.</td><td>Execution identity, Event History, Task Queues, timers.</td></tr>
+                  <tr><td>Temporal Worker</td><td>User-hosted process polling Task Queues.</td><td>Transient Workflow Tasks and Activity attempts.</td></tr>
+                  <tr><td>Agent worker</td><td>Child agent or background coroutine in an agent framework.</td><td>Agent logic; carries no built-in cross-process recovery.</td></tr>
                 </tbody>
               </table>
             </div>
 
             <h2>3. How a start request becomes a recoverable workflow</h2>
             <p>
-              Now map the job card to implementation. The start request does not send that whole teaching record verbatim. It answers three ordinary questions: which business job is this, which workflow rules govern it,
-              and which group of Workers can handle it. The SDK expresses those answers as Workflow ID, Workflow Type, Task Queue, and input before calling <code>StartWorkflowExecution</code>.
-              The repository README is explicit that this repository contains the
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/README.md#L64-L65">Temporal Server</a>;
-              language SDKs implement Workflows, Activities, and Workers and explicitly connect them to server scheduling.
+              To start the job, an SDK passes Workflow ID, Workflow Type, Task Queue, and input to <code>StartWorkflowExecution</code>. The <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/README.md#L64-L65">Temporal repository</a> hosts Temporal Server; language SDKs author Workflows, Activities, and Workers and connect them explicitly.
             </p>
 
             <figure class="figure">
               <img src="assets/execution-route.png" alt="Temporal execution route from Client through Frontend, History and Persistence, then Matching Task Queue to Worker" />
-              <figcaption>History/Persistence stores the accepted execution state; Workers actively poll the Task Queue. The return line points to History by responsibility; actual RPCs still enter through Frontend.</figcaption>
+              <figcaption>History/Persistence holds accepted facts; Workers poll Matching Task Queues and send RPCs back through Frontend.</figcaption>
             </figure>
 
-            <h3>3.1 Frontend creates an execution identity</h3>
+            <h3>3.1 Frontend establishes execution identity and dedup scope</h3>
             <p>
-              The service entry point
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/frontend/workflow_handler.go#L547-L586"><code>WorkflowHandler.StartWorkflowExecution</code></a>
-              prepares the request, resolves the namespace, and delegates creation to History Service. Its comment says that the call creates a
-              <code>WorkflowExecutionStarted</code> event and schedules the first Workflow Task. Once Start succeeds, a connected browser is no longer a condition for execution.
+              <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/frontend/workflow_handler.go#L543-L579"><code>WorkflowHandler.StartWorkflowExecution</code></a> prepares the request, resolves the Namespace, and delegates to History Service to append <code>WorkflowExecutionStarted</code> and schedule the first Workflow Task. Once Start returns, browser connectivity has no effect on survival.
             </p>
-
             <p>
-              Business identity differs from one run: <a href="https://docs.temporal.io/workflow-execution/workflowid-runid">Workflow ID and Run ID</a>
-              identify the business flow and a particular run respectively. Within a Namespace, only one execution with a given Workflow ID can be open at once;
-              Continue-As-New or a Workflow Retry creates a new Run ID. For another start request reusing a Workflow ID, Conflict Policy handles an open execution,
-              while Reuse Policy and retention constrain reuse after closure. Permanent business deduplication requires a separate submission record.
+              <a href="https://docs.temporal.io/workflow-execution/workflowid-runid">Workflow ID and Run ID</a> separate business identity from an individual run. One open execution may exist per Workflow ID in a Namespace; Continue-As-New or Workflow Retry allocates a fresh Run ID. Duplicate starts follow Conflict Policy while open and Reuse Policy plus retention once closed; permanent business deduplication still belongs in an application ledger.
             </p>
-
+            <details><summary>Source detail: cross-run <code>request_id</code> deduplication on Start</summary>
             <p>
-              A start request has a third identity: <code>request_id</code>, which identifies retries of the same Start.
-              Suppose the response creating run-A is lost and another request later creates run-B. Retrying the original request should find run-A.
-              The server now provides <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/common/dynamicconfig/constants.go#L3301-L3306"><code>history.enableCrossRunRequestIDDedup</code></a>, disabled by default.
-              When the flag is enabled at both creation and retry, the server
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/api/startworkflow/api.go#L198-L253">derives a Run ID from identities including namespace, Workflow ID, and a nonempty request ID within the same cluster, then returns that existing run on retry</a>, even after it stops being current.
-              With the flag off, Start request deduplication still relies on request IDs stored by the current run. This extension currently applies to ordinary Start;
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/api/multioperation/api.go#L96-L109">Update-with-Start explicitly disables derived Run IDs</a>, and SignalWithStart has a separate handler.
+              Start also carries <code>request_id</code> to deduplicate network retries. By default, deduplication checks request IDs stored on the current run. Enabling <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/common/dynamicconfig/constants.go#L3442-L3448"><code>history.enableCrossRunRequestIDDedup</code></a> (default off) lets the server <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/api/startworkflow/api.go#L241-L266">derive a deterministic UUIDv5 Run ID from namespace, Workflow ID, archetype, request ID, and cluster ID</a> so a delayed retry returns the original run even after a later run became current (while retained). Ordinary Start uses this path, whereas <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/api/multioperation/api.go#L98-L110">Update-with-Start sets <code>allowDerivedRunID: false</code></a>. Reuse the same <code>request_id</code> when retrying one submission, and mint a fresh one for a genuinely new generation.
             </p>
+            </details>
 
-            <pre><code class="language-text">Business identity: workflow_id = mv-20260710-42
-First start:  request_id = start-42-a -> run-A (response lost)
-Another start: request_id = start-42-b -> run-B (run-A closed, reuse permitted)
-Retry first:  request_id = start-42-a -> run-A
-              Requires cross-run dedup enabled at creation and retry, with run-A retained</code></pre>
-
+            <h3>3.2 History commits facts before Workers advance</h3>
             <p>
-              Retrying one request should preserve its request ID. A genuinely new generation uses a new request identity, with Conflict/Reuse Policy deciding whether it may start.
-              Deleting the original run removes this deduplication evidence. Check how the chosen SDK generates or reuses request IDs:
-              the flag and derivation above are server behavior, so a fresh manual SDK call must be checked for whether it preserves the original request identity.
-            </p>
-
-            <h3>3.2 History records facts before Workers advance them</h3>
-            <p>
-              History Service maintains mutable state and an append-only Event History for each Workflow Execution.
-              The architecture document states the central design directly: complete workflow state can be rebuilt through replay;
-              Workflow code must be deterministic and side-effect free, while Activity code must be idempotent or explicitly non-retryable.
-              See <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/docs/architecture/README.md#L17-L35"><code>docs/architecture/README.md</code></a>.
-            </p>
-
-            <p>
-              Let the same music video advance several steps. Fields and intermediate events that do not affect this explanation are simplified,
-              but the order among actors, Commands, and accepted events is the important part:
+              History Service keeps mutable state alongside append-only Event History. As <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/docs/architecture/README.md#L17-L35"><code>docs/architecture/README.md</code></a> states directly, replay rebuilds full workflow state, so Workflows must stay deterministic and side-effect free while Activities must be idempotent or non-retryable.
             </p>
 
             <pre><code class="language-text">Client -> Temporal Service
@@ -289,387 +222,245 @@ Temporal Service -> Event History
   WorkflowExecutionSignaled(scene-03-ready, artifact_ref=object://mv-42/scene-03.mp4)</code></pre>
 
             <p>
-              API calls and history events come from different actors. An Activity Worker reports completion; the server's
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/api/respondactivitytaskcompleted/api.go#L112-L128"><code>RespondActivityTaskCompleted</code> handler</a>
-              appends the completion event and requests another Workflow Task. Completion of a submission Activity means it obtained a provider job ID, not that the video exists.
-              Likewise, <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/api/signalworkflow/api.go#L97-L115">recording a Signal in history</a>
-              acknowledges delivery; processing the message, validating the artifact, and advancing Workflow state happen afterward.
+              When an Activity Worker reports completion, <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/api/respondactivitytaskcompleted/api.go#L112-L128"><code>RespondActivityTaskCompleted</code></a> appends the completion event and schedules the next Workflow Task. Finishing the submission Activity confirms a provider job ID was obtained; likewise, <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/api/signalworkflow/api.go#L97-L115">appending a Signal</a> confirms message delivery before Workflow code inspects the artifact.
             </p>
-
             <p>
-              A Worker takes the Workflow Task, replays the Workflow function until it waits on an Activity, Timer, Signal, or Child Workflow,
-              and returns Commands describing what should happen next. Matching's
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/matching/matching_engine.go#L781-L837"><code>PollWorkflowTaskQueue</code></a>
-              shows how replaceable Workers poll Matching and receive queued work.
-            </p>
-
-            <p>
-              The easy-to-miss distinction is: <strong>a Worker proposes Commands; Temporal Service accepts state transitions and appends facts.</strong>
-              A proposal that never reached the Service may disappear with the Worker. A fact already in Event History becomes input to the next Worker.
+              Workers poll Matching via <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/matching/matching_engine.go#L927-L960"><code>PollWorkflowTaskQueue</code></a>, replay Workflow code until awaiting an Activity, Timer, Signal, or Child Workflow, and send Commands back. <strong>Workers propose Commands; Temporal Service commits state transitions and appends facts.</strong>
             </p>
 
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Actor</th><th>What it can read</th><th>What it can change</th><th>What it cannot impersonate</th></tr></thead>
+                <thead><tr><th>Actor</th><th>Reads</th><th>Changes</th><th>Boundary</th></tr></thead>
                 <tbody>
-                  <tr><td>Client / business API</td><td>Business input, Workflow ID, query results.</td><td>Request start, Signal, Update, or cancellation.</td><td>It cannot rewrite Event History directly.</td></tr>
-                  <tr><td>Workflow Worker</td><td>Workflow state projected from history.</td><td>Return Commands for Timers, Activities, and Child Workflows.</td><td>Its local memory is not authoritative state.</td></tr>
-                  <tr><td>Activity Worker</td><td>One Activity input and heartbeat details.</td><td>Perform effects and return result, failure, or heartbeat.</td><td>It cannot declare the whole Workflow complete.</td></tr>
-                  <tr><td>Temporal Service</td><td>Persisted execution state, queues, and timers.</td><td>Accept events, dispatch Tasks, and drive recovery.</td><td>It does not generate video or judge content quality.</td></tr>
+                  <tr><td>Client / business API</td><td>Business input, Workflow ID, queries.</td><td>Starts, Signals, Updates, cancels.</td><td>Cannot edit Event History directly.</td></tr>
+                  <tr><td>Workflow Worker</td><td>State replayed from history.</td><td>Emits Commands for Timers, Activities, Child Workflows.</td><td>Local RAM is disposable; history is authoritative.</td></tr>
+                  <tr><td>Activity Worker</td><td>Single Activity input and heartbeat details.</td><td>Performs external I/O and returns result, failure, or heartbeat.</td><td>Owns one step; cannot declare the Workflow complete.</td></tr>
+                  <tr><td>Temporal Service</td><td>Persisted state, queues, timers.</td><td>Commits events, dispatches Tasks, drives retries.</td><td>Neither renders video nor validates media quality.</td></tr>
                 </tbody>
               </table>
             </div>
 
-            <h2>4. Workflows decide the next step; Activities touch the world</h2>
+            <h2>4. Workflows control flow; Activities touch the world</h2>
             <p>
-              Why not call the LLM, video provider, storage service, and notification API directly inside the Workflow function? Recovery depends on replay.
-              The same Workflow code may run many times and must emit the same Commands for the same history. Reading wall-clock time, choosing random values,
-              or making a direct provider call would make that path drift. Temporal SDKs therefore push non-determinism and side effects into Activities.
+              Because recovery relies on replay, re-running a Workflow against the same history must emit identical Commands. Wall-clock reads, randomness, and direct HTTP calls break determinism, so Temporal SDKs keep all I/O and non-determinism inside Activities.
             </p>
 
             <figure class="figure">
               <img src="assets/workflow-activity-boundary.png" alt="Workflow and Activity responsibilities: deterministic control in the Workflow and calls to LLMs, video providers, GPUs, object storage, and notifications in Activities" />
-              <figcaption>The Workflow decides when, how many, and what to do after failure; Activities actually call the outside world.</figcaption>
+              <figcaption>Workflows decide timing, concurrency, and failure routing; Activities execute external API calls.</figcaption>
             </figure>
 
-            <h3>4.1 Where each music-video step should run</h3>
+            <h3>4.1 Where each music-video step belongs</h3>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Step</th><th>Suggested implementation</th><th>Reason</th></tr></thead>
+                <thead><tr><th>Step</th><th>Recommended unit</th><th>Why</th></tr></thead>
                 <tbody>
-                  <tr><td>Write and split the treatment</td><td>LLM Activity returning structured shots.</td><td>The recorded result prevents repeated LLM calls during replay.</td></tr>
-                  <tr><td>Submit each shot</td><td>One Activity or Child Workflow per shot.</td><td>Independent retry, rate limits, cancellation, and visibility.</td></tr>
-                  <tr><td>Wait for generation</td><td>Signal/webhook, async completion, or short polling Activities separated by Workflow Timers.</td><td>Durable waiting occupies no Activity Worker; each poll performs one status query.</td></tr>
-                  <tr><td>Compose and upload</td><td>Long Activity writing to object storage.</td><td>History stores URIs and metadata, not video bytes.</td></tr>
-                  <tr><td>Notify the user</td><td>Separate idempotent Activity.</td><td>A composition retry should not resend notifications.</td></tr>
+                  <tr><td>Draft and split treatment</td><td>LLM Activity returning structured shots.</td><td>Recorded output replays without calling the LLM again.</td></tr>
+                  <tr><td>Submit each shot</td><td>One Activity or Child Workflow per shot.</td><td>Independent retries, rate limits, cancellation, and progress.</td></tr>
+                  <tr><td>Wait for remote render</td><td>Webhook Signal, async completion, or short poll Activities with Workflow Timers.</td><td>Waiting ties up zero Activity Workers.</td></tr>
+                  <tr><td>Compose and upload</td><td>Long Activity writing bytes to object storage.</td><td>History carries compact URIs and metadata.</td></tr>
+                  <tr><td>Notify user</td><td>Separate idempotent Activity.</td><td>Composition retries cannot double-notify users.</td></tr>
                 </tbody>
               </table>
             </div>
-
             <p>
-              Temporal's own Activity overview names media transcoding, LLM calls, and large downloads as representative use cases.
-              It recommends splitting larger functionality into smaller Activities for tighter recovery, timeouts, and idempotency.
-              See <a href="https://docs.temporal.io/activities">Temporal Activities</a>.
+              Temporal's <a href="https://docs.temporal.io/activities">Activities guide</a> cites transcoding, LLM requests, and large downloads as canonical Activities and recommends fine-grained splits for tighter timeouts and recovery.
             </p>
 
-            <h3>4.2 Durable waiting and message handling</h3>
+            <h3>4.2 Durable waiting and message passing</h3>
             <p>
-              After the video provider returns a job ID, a Workflow may wait on a Signal, Timer, or Activity Future. The wait is reconstructible from server state and needs no pinned application thread.
-              A webhook can Signal the Workflow; a user style change or cancellation can alter later control flow through Signals, Updates, or cancellation requests.
-              The documentation explains what Queries can read and how Signals and Updates can change a Workflow:
-              <a href="https://docs.temporal.io/encyclopedia/workflow-message-passing">Workflow Message Passing</a>.
+              Once a provider returns a job ID, the Workflow awaits a Signal, Timer, or Activity Future with zero pinned threads. Webhooks deliver completion via Signals, while mid-flight style changes or cancellations arrive via Signals, Updates, or cancel requests (<a href="https://docs.temporal.io/encyclopedia/workflow-message-passing">Workflow Message Passing</a>).
             </p>
-
+            <details><summary>Source detail: <code>SignalWithStart</code> and first-task backoff</summary>
             <p>
-              An integration using <code>SignalWithStart</code> must also account for the first Workflow Task's backoff when a Signal arrives.
-              The current handler <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/api/signalwithstartworkflow/signal_with_start_workflow.go#L395-L439">adds the Signal before deciding whether to schedule a Workflow Task</a>.
-              For a run with no pending Workflow Task that is not paused, an unexpired first-task backoff is bypassed by default. Enabling
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/common/dynamicconfig/constants.go#L2854-L2857"><code>history.enableSignalWithStartWorkflowTaskBackoff</code></a>, which defaults to false,
-              lets the Signal be durably recorded while the first task waits for its scheduled time.
-              The product can show “result received” after the webhook succeeds; “artifact validated” depends on subsequent Workflow processing.
+              <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/api/signalwithstartworkflow/signal_with_start_workflow.go#L483-L520"><code>signal_with_start_workflow.go</code></a> records the Signal first, then checks whether to dispatch a Workflow Task. By default, an unpaused run with no pending Workflow Task bypasses an unexpired first-task backoff; enabling <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/common/dynamicconfig/constants.go#L2993-L2997"><code>history.enableSignalWithStartWorkflowTaskBackoff</code></a> (default off) persists the Signal while letting the first task honor its scheduled delay.
             </p>
+            </details>
 
-            <h2>5. Recovery starts after the last recorded fact</h2>
+            <h2>5. Recovery resumes from the last confirmed fact</h2>
             <p>
-              Event History records state transitions accepted by the Service; Worker stacks are not persisted.
-              A new Worker starts the Workflow function from the beginning; the SDK supplies recorded Activity results, Timers, and Signals and checks generated Commands against history.
-              Completed Activity results are reused; running steps and pending retries continue according to their own recorded state.
+              Event History persists accepted transitions while Worker call stacks stay ephemeral. A replacement Worker replays Workflow code from the top, feeding recorded Activity outputs, Timers, and Signals back in while checking Command alignment: finished shots reuse saved results, while queued or retrying shots proceed under their recorded state.
             </p>
 
             <figure class="figure">
               <img src="assets/replay-recovery.png" alt="Sequential recovery example: Worker B replays Workflow code, reuses recorded Activity A and Timer outcomes, and continues Activity B after Worker A crashes" />
-              <figcaption>This is a sequential example: replay Workflow code and reuse recorded outcomes without repeating completed Activities. Parallel shots recover according to their own completed, running, or retrying state.</figcaption>
+              <figcaption>Replay reuses recorded Activity results without repeating completed work; parallel shots each resume according to their own status.</figcaption>
             </figure>
 
             <p>
-              Return to the eight parallel shots: six are complete, scene-03 is queued at the provider, and scene-08 awaits retry.
-              A new Worker neither resubmits all eight nor resumes only one “next step.” It reuses six results, keeps waiting for scene-03,
-              and lets scene-08 follow its retry policy; composition starts after every shot passes acceptance.
-              Losing a Workflow Worker alone does not require recreating an Activity that was already scheduled and is still pending.
+              With six shots done, <code>scene-03</code> queued remotely, and <code>scene-08</code> backing off for retry, a new Worker reuses the six artifacts, keeps waiting on <code>scene-03</code>, and retries <code>scene-08</code>—starting composition only once all eight pass acceptance. Losing a Workflow Worker leaves already-scheduled Activities undisturbed.
             </p>
 
-            <h3>5.1 Browser, Workflow Worker, and Activity Worker failures differ</h3>
+            <h3>5.1 Four failure modes and how each recovers</h3>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Failure</th><th>What Temporal observes</th><th>Recovery</th></tr></thead>
+                <thead><tr><th>Failure</th><th>What Temporal sees</th><th>Recovery path</th></tr></thead>
                 <tbody>
-                  <tr><td>Browser or SSE disconnect</td><td>No Workflow state change.</td><td>The client later queries or resubscribes by business ID.</td></tr>
-                  <tr><td>Workflow Worker crash</td><td>An incomplete or timed-out Workflow Task.</td><td>Another Worker replays history and emits Commands.</td></tr>
-                  <tr><td>Activity Worker crash</td><td>No completion arrives; a timeout eventually fires.</td><td>The Retry Policy schedules another Activity attempt.</td></tr>
-                  <tr><td>Temporary Service outage</td><td>Committed history remains in persistence.</td><td>Dispatch resumes; actual guarantees depend on cluster and storage deployment.</td></tr>
+                  <tr><td>Browser / SSE disconnect</td><td>Zero change to Workflow state.</td><td>Client queries or resubscribes by Workflow ID later.</td></tr>
+                  <tr><td>Workflow Worker crash</td><td>Workflow Task times out.</td><td>Another compatible Worker replays history and emits Commands.</td></tr>
+                  <tr><td>Activity Worker crash</td><td>Activity times out with no completion.</td><td>Retry Policy schedules another Activity attempt.</td></tr>
+                  <tr><td>Brief Service outage</td><td>Committed history stays in persistence.</td><td>Dispatch resumes once healthy; durability matches storage setup.</td></tr>
                 </tbody>
               </table>
             </div>
 
             <p>
-              For a long Activity, heartbeats provide liveness, cancellation delivery, and application-level progress checkpoints.
-              A compositor processing 8,000 frames may heartbeat its latest completed chunk so the next attempt can continue after a Worker loss.
-              The official failure guide explains Start-To-Close timeout and heartbeat payload recovery:
-              <a href="https://docs.temporal.io/encyclopedia/detecting-activity-failures">Detecting Activity Failures</a>.
-              The server entry point documents the same liveness/progress split in
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/history_engine.go#L668-L677"><code>RecordActivityTaskHeartbeat</code></a>.
+              Long Activities use heartbeats for liveness detection, cancellation delivery, and chunk checkpoints (<a href="https://docs.temporal.io/encyclopedia/detecting-activity-failures">Detecting Activity Failures</a>; server entry <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/history_engine.go#L680-L689"><code>RecordActivityTaskHeartbeat</code></a>). Because SDKs may coalesce rapid heartbeats, a retry reads only the last payload the Server received, so compositors must safely redo their final chunk.
             </p>
 
+            <h3>5.2 Replace processes freely; evolve Workflow code with replay compatibility</h3>
             <p>
-              A heartbeat provides the latest reported recovery hint. SDKs may coalesce reports, so a later attempt can read only details the Service actually received.
-              The compositor must still safely repeat its last chunk. Record live UI progress separately; a heartbeat is not a Workflow business-completion event.
+              A new Worker can take over an in-flight run only when its Workflow code stays compatible with existing history. Inserting an unguarded moderation Activity between shot readiness and composition breaks replay for older runs.
             </p>
+            <pre><code class="language-text">Old history:       scene-ready -> compose
+Unsafe rollout:    scene-ready -> moderate -> compose (replay mismatch)
 
-            <h3>5.2 Processes may change; the Workflow semantics behind old executions cannot change arbitrarily</h3>
+Safe rollout checklist:
+1. Pin old runs via Worker Versioning or keep compatible branches?
+2. Gate new branches behind SDK patching / versioning?
+3. Replay real production Event Histories in CI before deploy?
+4. Define independent rollback paths for old and new runs?</code></pre>
             <p>
-              “Any Worker can take over” has one more condition: its Workflow code must still be able to interpret existing history.
-              Suppose old history says “compose after a shot becomes ready,” while a new build unconditionally inserts a moderation Activity at that point.
-              During replay, the new Command sequence may no longer match history. Process replacement solves machine failure; it does not automatically solve an incompatible code rollout.
+              Temporal's <a href="https://docs.temporal.io/production-deployment/worker-deployments">Worker Deployments guide</a> recommends Worker Versioning by default and keeps SDK patching as a compatibility fallback.
             </p>
 
-            <pre><code class="language-text">Old execution history: scene-ready -> compose
-Unsafe direct replacement: scene-ready -> moderate -> compose
-
-A safe rollout must answer:
-1. Does compatible code keep handling old executions, or are they pinned by version routing?
-2. Is the new branch introduced through the SDK's patch / version mechanism?
-3. Can real Event Histories pass replay tests before rollout?
-4. How do old and new executions roll back if the release fails?</code></pre>
-
+            <details><summary>Source detail: built-in request-ID deduplication on operator Reset</summary>
             <p>
-              Temporal's current
-              <a href="https://docs.temporal.io/production-deployment/worker-deployments">Worker Deployments guide</a>
-              recommends Worker Versioning as the default for safely deploying new Workflow code and keeps patching as a compatibility path when versioned deployments are unavailable.
-              For AI jobs that span tens of minutes or hours, version compatibility determines whether durable executions remain replayable across releases.
+              Operator-driven <code>ResetWorkflowExecution</code> starts a new Run ID from an earlier history point. If the reply drops, retrying with the same <code>request_id</code> hits built-in deduplication in <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/service/history/api/resetworkflow/api.go#L124-L135"><code>resetworkflow/api.go</code></a> (the older dynamic config toggle was removed): matching the current run's <code>CreateRequestId</code> returns that reset run directly. That check applies to the current run; if Reset re-enters an already-billed shot submission, provider idempotency keys still guard external spend.
             </p>
+            </details>
 
-            <h3>5.3 An operator Reset also needs a stable request identity</h3>
+            <h2>6. The costly seam: remote success with a lost reply</h2>
             <p>
-              Compatible code uses replay to take over an existing run. An operator's <code>ResetWorkflowExecution</code> creates a new Run ID from a selected history position.
-              If the Reset response is lost, the client should retry with the same reset request ID. The currently enabled-by-default
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/common/dynamicconfig/constants.go#L3286-L3292"><code>history.enableResetWorkflowRequestIdDeduplication</code></a>
-              makes the new run retain this Reset request's identity. The handler compares it with the
-              <a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/service/history/api/resetworkflow/api.go#L124-L136">current run's CreateRequestId</a> and returns that reset run on a match.
-              A network retry can therefore reuse the recovery execution already created. This check covers the current run; once another operation advances it,
-              Start's optional cross-run deduplication rule does not apply to Reset.
+              History gives Workflow orchestration effectively-once semantics, while Activities still cross an unreliable network to external APIs:
             </p>
-            <p>
-              For this music video, the Reset request identity might be <code>reset-mv-42-review-1</code>; the scene-submission side-effect key still identifies its logical action.
-              If Reset revisits a scene submission that has already incurred a charge, stable provider idempotency keys and existing job records handle reuse.
-              Deduplicating one Reset request and deduplicating one paid provider operation rely on separate records.
-            </p>
-
-            <h2>6. The dangerous gap: the provider succeeded, but the reply vanished</h2>
-            <p>
-              Workflow control can produce an effectively-once execution effect through history,
-              but an Activity still enters an uncertain interaction with an external system.
-            </p>
-
             <ol>
-              <li><code>submit_scene(scene-03)</code> creates a paid provider job.</li>
-              <li>The Worker or network fails before receiving the job ID.</li>
-              <li>Temporal only knows that the Activity did not complete and retries it.</li>
-              <li>Without a stable external identity, the second request may create another job.</li>
+              <li><code>submit_scene(scene-03)</code> creates a paid job at the video provider.</li>
+              <li>The Worker or network drops before receiving the provider job ID.</li>
+              <li>Temporal observes an unfinished Activity and schedules a retry.</li>
+              <li>Without a shared idempotency key, the provider bills a second job.</li>
             </ol>
 
             <figure class="figure">
-              <img src="assets/activity-idempotency.png" alt="With provider idempotency, a retry uses the same key to recover the accepted job after its first reply is lost; accepted does not mean the video is complete" />
-              <figcaption>Temporal decides reliably whether to try again; provider deduplication and the business key decide whether the external action repeats.</figcaption>
+              <img src="assets/activity-idempotency.png" alt="With provider idempotency, a retry uses the same key to recover the accepted job after its first reply is lost" />
+              <figcaption>Temporal reliably schedules retries; provider deduplication and business keys prevent duplicate external spend.</figcaption>
             </figure>
 
-            <h3>6.1 Bind idempotency to the logical action</h3>
+            <h3>6.1 Bind idempotency keys to logical actions and wire end-to-end cancellation</h3>
             <p>
-              A practical design derives a stable key from <code>workflowId + sceneId + operation</code> and asks the provider, or an internal submission table, to deduplicate on it.
-              Persist the returned provider job ID as the Activity result and perform later waits and reads against that ID.
-              Without provider idempotency, a local submission record narrows the window but cannot erase the “remote success before local record” ambiguity on its own.
+              Derive a deterministic key from <code>workflowId + sceneId + operation</code>, deduplicate at the provider or an internal submission table, and persist the provider job ID immediately as the Activity output so later waits operate on that ID.
             </p>
-
             <pre><code class="language-json">{
   "workflow_id": "mv-20260710-42",
   "scene_id": "scene-03",
   "operation": "submit-video",
   "idempotency_key": "mv-20260710-42:scene-03:submit-video"
 }</code></pre>
-
-            <h3>6.2 Cancellation requires cooperation across layers</h3>
             <p>
-              Workflow cancellation can stop unscheduled work and propagate cancellation to running Activities.
-              The remote long-running Activities used here receive server cancellation through heartbeats; business code must then observe its context and exit. Checking a local context alone does not replace heartbeating, and heartbeat throttling may delay delivery. The provider must also expose a cancellation API before business code can stop the remote GPU job.
-              “Canceled in Temporal” therefore does not automatically mean “all external compute stopped instantly.”
+              Cancellation likewise requires cooperation: long Activities receive cancellation through heartbeats, exit promptly on context cancellation, and explicitly invoke the provider's cancel API to halt remote GPU billing.
             </p>
 
-            <h3>6.3 Provider success, Workflow completion, and product delivery are three states</h3>
+            <h3>6.2 Provider callback, Workflow completion, and product delivery are three gates</h3>
             <p>
-              The provider's <code>succeeded</code> callback records its claim that the job ended. Business code still needs to verify that the object is readable, format and duration are valid,
-              every requested shot exists, cancellation did not win the race, and the accepted artifact reference was recorded in the Workflow.
-              Only then should the product mark the music video downloadable or publishable and decide when to notify the user.
+              A provider's <code>succeeded</code> callback initiates verification: check object readability, codecs, duration, complete shot coverage, and cancellation races before recording accepted artifact references in the Workflow and marking the MV deliverable:
             </p>
+            <pre><code class="language-text">provider reports done
+  -> Activity verifies artifact readability, specs, and spend
+  -> Temporal persists accepted artifact_ref
+  -> Workflow confirms every completion condition
+  -> product marks MV downloadable/publishable
+  -> idempotent user notification
 
-            <pre><code class="language-text">provider produced
--> Activity verifies artifact and cost
--> Temporal records artifact_ref
--> Workflow satisfies every completion condition
--> product marks the music video deliverable
--> notification is sent idempotently
+any gate fails
+  -> withhold delivery; retry, compensate, or escalate</code></pre>
 
-if any acceptance gate fails
--> do not claim delivery
--> retry, compensate, or route to human review</code></pre>
-
+            <h2>7. tRPC-Agent-Go runs the Agent; Temporal carries the job across crashes</h2>
             <p>
-              This separates “an external file exists,” “the flow has completion evidence,” and “the product authorizes delivery.”
-              Temporal can preserve and recover these checks, but business code still defines quality rules, budget limits, and final publication authority.
-            </p>
-
-            <h2>7. tRPC-Agent-Go runs the Agent; Temporal lets the job outlive a Worker</h2>
-            <p>
-              tRPC-Agent-Go runs models, tools, subagents, event streams, and graph nodes.
-              Temporal preserves long-running identity, state, timers, retries, messages, and recovery after a process disappears.
+              tRPC-Agent-Go executes models, tools, child agents, event streams, and graph nodes inside a process; Temporal preserves identity, history, timers, retries, and external signals across process restarts.
             </p>
 
             <figure class="figure">
               <img src="assets/trpc-temporal-layers.png" alt="Integration design: an Activity Worker runs the tRPC-Agent-Go graph, models, and tools; Temporal preserves history and dispatches tasks, while the deployment platform replaces Workers" />
-              <figcaption>This is an integration design, not a bundled Temporal adapter: Temporal preserves job identity, retries, and waits; tRPC-Agent-Go runs models, tools, and the Agent graph. The deployment platform replaces Worker processes.</figcaption>
+              <figcaption>Conceptual layering: Temporal preserves identity, retries, and waits; tRPC-Agent-Go runs models, tools, and graphs; the platform replaces crashed Workers.</figcaption>
             </figure>
 
-            <h3>7.1 The durable-looking pieces already in tRPC-Agent-Go</h3>
+            <h3>7.1 Exact boundaries of existing tRPC-Agent-Go primitives</h3>
             <p>
-              First separate what is actually connected in the fixed snapshot. <code>agent/taskrun</code> defines a replaceable Controller interface,
-              while the bundled implementation used by the examples is <code>inprocess.Service</code>. Products must implement a distributed durable controller separately;
-              the interface alone does not make the main path distributed. Graph checkpoints and detached cancellation are implemented, but each handles only the cases below.
+              In snapshot <code>6f57fd3</code>, <code>agent/taskrun</code> exposes a pluggable Controller interface while shipping an in-process <code>inprocess.Service</code> implementation. Multi-node durability requires an external backend:
             </p>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Capability</th><th>Status in the snapshot</th><th>What it solves now</th><th>What it does not automatically solve</th></tr></thead>
+                <thead><tr><th>Primitive</th><th>Status in <code>6f57fd3</code></th><th>Handles now</th><th>Requires an outer durable layer</th></tr></thead>
                 <tbody>
-                  <tr><td><code>WithDetachedCancel</code></td><td>An implemented RunOption.</td><td>A run can survive parent cancellation inside the current process.</td><td>Process restart and multi-node recovery.</td></tr>
-                  <tr><td>Dynamic Workflow</td><td>Implemented; still foreground and one-shot, with local and sandbox Runtimes.</td><td>Temporary Python orchestration across Agents, with optional guest process isolation.</td><td>It does not persist execution state for cross-process recovery.</td></tr>
-                  <tr><td>Graph checkpoint</td><td>An implemented checkpoint / resume mechanism.</td><td>State/frontier persistence, explicit resume, and time travel.</td><td>Detecting a dead executor, assigning its work elsewhere, and retrying external Activities.</td></tr>
-                  <tr><td><code>taskrun.Controller</code></td><td>The interface exists; the bundled controller is in-process.</td><td>Run ID, status, wait, cancel, and child sessions.</td><td>Distributed storage, queue, lease, and takeover belong to the product.</td></tr>
+                  <tr><td><a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/agent/invocation.go#L682-L692"><code>WithDetachedCancel</code></a></td><td>Implemented RunOption.</td><td>Survives parent request cancel in the same process.</td><td>Process restarts and multi-node takeover.</td></tr>
+                  <tr><td>Dynamic Workflow</td><td>Implemented as <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/docs/mkdocs/en/dynamic-workflow.md#L470-L493">foreground, one-shot execution</a> with <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/tool/dynamicworkflow/sandbox.go#L21-L66">sandboxed Python guests</a>.</td><td>Isolated temporary multi-agent Python scripts.</td><td>Cross-process line resumption and <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/docs/mkdocs/en/dynamic-workflow.md#L490-L493">external rollback</a>.</td></tr>
+                  <tr><td>Graph checkpoint</td><td>Implemented for <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/docs/mkdocs/en/graph.md#L104-L109">explicit resume and time travel</a>.</td><td>Persisting graph state and resuming by ID.</td><td>Crash detection, lease takeover, and Activity retries.</td></tr>
+                  <tr><td><code>taskrun.Controller</code></td><td>Interface plus in-process FileStore (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/agent/taskrun/inprocess/store.go#L163-L180"><code>normalizeLoadedRuns</code></a> marks unfinished runs interrupted on reload).</td><td>Single-process run IDs, status, wait, cancel, child sessions.</td><td><a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/docs/mkdocs/en/taskrun.md#L7-L23">External storage, queues, leases, cross-node cancel</a>.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <details><summary>Source detail: mapping <code>run_outcome.status</code> when wrapping <code>runner.Run</code></summary>
+            <p>
+              Runner completion events include <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/runner/runner.go#L3127-L3138"><code>run_outcome.status</code></a>: explicit cancellation sets <code>cancelled</code> (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/server/agui/runner/runner.go#L44-L49">shared with AG-UI Cancel</a>), and deadlines set <code>timed_out</code>, while <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/event/event.go#L103-L107">normal completion and generic context cancel leave the field unset</a>. An Activity wrapper should combine this field with errors and section 6.2 artifact verification before reporting business success.
+            </p>
+            </details>
+
+            <h3>7.2 Coarse versus fine-grained integration</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Granularity</th><th>Durable unit</th><th>Recorded in Temporal</th><th>After a mid-run Worker crash</th></tr></thead>
+                <tbody>
+                  <tr><td>Coarse</td><td>Whole <code>runner.Run</code> invocation.</td><td>One Activity schedule/complete and final output reference.</td><td>Entire invocation repeats if unfinished; tools need strong idempotency.</td></tr>
+                  <tr><td>Fine-grained</td><td>Each shot, model call, or human wait.</td><td>Every step's reference, wait point, and completion.</td><td>Completed steps reuse history; agent loop becomes a replayable state machine.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h2>8. Match the orchestrator to your recovery pressure</h2>
+            <p>
+              Pick tools by concrete workload: one idempotent async video endpoint often fits a database job table and queue; Kubernetes GPU batch DAGs align with Argo Workflows; AWS-native teams save cluster ops with Step Functions; code-first long workflows with Signals, HITL, and complex recovery fit Temporal.
+            </p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Option</th><th>Best-fit workload</th><th>Primary tradeoff</th></tr></thead>
+                <tbody>
+                  <tr><td>Temporal / Cadence</td><td>Code-first long flows, Signals/HITL, complex recovery.</td><td>Determinism rules, Worker versioning, cluster or Cloud spend.</td></tr>
+                  <tr><td><a href="https://docs.restate.dev/">Restate</a> / <a href="https://docs.dbos.dev/">DBOS</a> / <a href="https://www.inngest.com/docs/learn/how-functions-are-executed">Inngest</a></td><td>Lighter service, Postgres-backed, or step-model durability.</td><td>Different SDK ecosystems and operational models.</td></tr>
+                  <tr><td><a href="https://docs.aws.amazon.com/step-functions/latest/dg/welcome.html">AWS Step Functions</a> / <a href="https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-overview">Azure Durable Functions</a></td><td>Deep cloud integration and managed operations.</td><td>Cloud lock-in, state-machine limits, per-transition pricing.</td></tr>
+                  <tr><td>Argo / Airflow / Prefect / Dagster</td><td>GPU, data, media, and ML batch DAGs.</td><td>Built for batch DAGs; less ergonomic for interactive app flows.</td></tr>
+                  <tr><td>Queue + DB</td><td>Short flows with minimal branching.</td><td>Team builds cancellation, timeouts, idempotency, and orphan recovery.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h2>9. Eight rules to carry from this music video</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>State category</th><th>Where it belongs</th><th>Invariant protected</th></tr></thead>
+                <tbody>
+                  <tr><td>Browser view</td><td>Business API, reconnectable stream, query endpoint.</td><td>Disconnects leave execution untouched.</td></tr>
+                  <tr><td>Control flow</td><td>Workflow state and Event History.</td><td>Next step rebuilds cleanly after crashes.</td></tr>
+                  <tr><td>External side effects</td><td>Activity, idempotency key, provider job table.</td><td>Retries avoid silent duplicate spend.</td></tr>
+                  <tr><td>Long-step progress</td><td>Heartbeat checkpoints or external progress store.</td><td>Recovery skips already-completed chunks.</td></tr>
+                  <tr><td>Large media</td><td>Object storage; store URIs in history.</td><td>Event History stays small and fast to replay.</td></tr>
+                  <tr><td>Workflow versions</td><td>Worker Versioning / patches plus replay tests.</td><td>Active runs stay compatible across deploys.</td></tr>
+                  <tr><td>Deliverability</td><td>Business acceptance log and publish gate.</td><td>Media clears verification before reaching users.</td></tr>
+                  <tr><td>In-process reasoning</td><td>tRPC-Agent-Go session, graph, checkpoints.</td><td>Single-run reasoning stays separate from cross-process recovery.</td></tr>
                 </tbody>
               </table>
             </div>
 
             <p>
-              The source makes these conclusions explicit.
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/agent/invocation.go#L678-L688"><code>WithDetachedCancel</code></a>
-              changes parent-context cancellation propagation only. Dynamic Workflow still describes execution as
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/docs/mkdocs/en/dynamic-workflow.md#L470-L493">foreground and one-shot</a>;
-              the Graph documentation presents checkpoints as the basis for
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/docs/mkdocs/en/graph.md#L104-L109">explicit recovery and time travel</a>;
-              taskrun says a multi-node controller needs
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/docs/mkdocs/en/taskrun.md#L7-L23">external storage, queues, leases, and cross-node cancellation</a>;
-              and the bundled FileStore's
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/agent/taskrun/inprocess/store.go#L163-L180"><code>normalizeLoadedRuns</code></a>
-              marks unfinished runs as interrupted by a prior runtime restart instead of resuming them.
-            </p>
-
-            <p>
-              For example, the current <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/tool/dynamicworkflow/sandbox.go#L21-L66"><code>SandboxRunner.ExecuteWorkflow</code></a>
-              starts a fresh isolated Python guest for each call and passes an optional timeout context to the guest and host callbacks.
-              This improves generated-code isolation without turning Python control flow into replayable history. Persisted child Agent events in a Session do not let a restarted process resume at the next Python line;
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/docs/mkdocs/en/dynamic-workflow.md#L490-L493">external side effects already performed do not roll back automatically</a> either.
-              Treat script isolation, conversation persistence, and execution recovery as separate capabilities when deciding which layer remains missing.
-            </p>
-
-            <p>
-              Consumers also need a machine-readable reason for a run ending. The Runner now adds
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/runner/runner.go#L3127-L3138"><code>run_outcome.status</code></a>
-              to completion events: an explicit cancellation marker produces <code>cancelled</code>, and a context deadline produces <code>timed_out</code>.
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/server/agui/runner/runner.go#L44-L49">AG-UI Cancel uses the same explicit cancellation marker</a>.
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/d51b52bdda3f8e2c56739652c2e078d10feddfcc/event/event.go#L103-L107">Normal completion and generic context cancellation both leave the field unset</a>,
-              so an absent value still requires checking errors, execution traces, and business artifacts.
-              An adapter wrapping <code>runner.Run</code> in an Activity should map these outcomes to its cancellation, failure, or compensation paths,
-              then apply the MV acceptance checks in section 6.3. Receiving a completion event alone is insufficient grounds to return business success from the Activity.
-            </p>
-
-            <h3>7.2 Coarse and fine-grained integrations</h3>
-            <p>
-              A coarse integration runs an entire <code>runner.Run</code> as one Activity. It is easy to adopt, but a mid-run Worker crash may repeat the whole invocation,
-              so LLM and tool effects need strong idempotency. A fine-grained integration models LLM calls, tool calls, video submission, and human waits as Activities or Child Workflows.
-              It provides better recovery points and visibility, but turns the Agent loop into a durable state machine and costs much more to build.
-            </p>
-
-            <p>Put the same <code>scene-03</code> through both designs to see exactly which calls repeat after a Worker crash. This is a design comparison, not a Temporal adapter already bundled with tRPC-Agent-Go:</p>
-
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Integration</th><th>Representative durable unit</th><th>What Temporal records</th><th>After a mid-run Worker crash</th></tr></thead>
-                <tbody>
-                  <tr><td>Coarse</td><td>Whole Agent run: run ID, input reference, idempotency scope.</td><td>One Activity's scheduled / completed facts and final artifact reference.</td><td>If the result never reached history, the whole <code>runner.Run</code> attempt may repeat.</td></tr>
-                  <tr><td>Fine-grained</td><td>One logical step: scene ID, tool/model operation, stable effect key.</td><td>Each step's result reference, wait point, and completion fact.</td><td>Recorded step results are reused and unfinished branches continue; the Agent loop must become an explicit replayable state machine.</td></tr>
-                </tbody>
-              </table>
-            </div>
-
-            <p>
-              A replaceable durable-controller interface separates these responsibilities:
-              use in-process taskrun for simple deployments and attach Temporal, a cloud state machine, or an internal scheduler when cross-node recovery becomes a product requirement.
-            </p>
-
-            <h2>8. The industry has no single answer; choose by recovery pressure</h2>
-            <p>
-              Temporal is a mature durable-execution platform descended from Uber Cadence, but a long job does not automatically require Temporal.
-              A single idempotent async video API may need only a database job row and queue. Kubernetes GPU DAG pressure may favor Argo Workflows.
-              An AWS-native organization may prefer Step Functions to avoid operating a separate workflow service.
-            </p>
-
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Approach</th><th>Best-fit pressure</th><th>Main cost</th></tr></thead>
-                <tbody>
-                  <tr><td>Temporal / Cadence</td><td>Code-first long workflows, Signals/HITL, complex recovery, service orchestration.</td><td>Determinism, Worker versioning, and cluster or Cloud cost.</td></tr>
-                  <tr><td>Restate / DBOS / Inngest</td><td>Lighter service, Postgres, or step-oriented durable execution.</td><td>Different ecosystems, language support, and deployment models.</td></tr>
-                  <tr><td>AWS Step Functions / Azure Durable Functions</td><td>Deep cloud integration and managed operations.</td><td>Cloud coupling, state-machine constraints, and pricing model.</td></tr>
-                  <tr><td>Argo / Airflow / Prefect / Dagster</td><td>GPU, data, media, and ML batch DAGs.</td><td>Interactive messaging and app-level long transactions are not a shared strength.</td></tr>
-                  <tr><td>Queue + DB</td><td>Short flows, little state, and teams willing to implement recovery logic.</td><td>The team must build cancellation, timeouts, idempotency, observability, and orphan recovery.</td></tr>
-                </tbody>
-              </table>
-            </div>
-
-            <p>
-              Useful primary comparisons include
-              <a href="https://docs.restate.dev/">Restate</a>,
-              <a href="https://docs.dbos.dev/">DBOS</a>,
-              <a href="https://www.inngest.com/docs/learn/how-functions-are-executed">Inngest</a>,
-              <a href="https://docs.aws.amazon.com/step-functions/latest/dg/welcome.html">AWS Step Functions</a>, and
-              <a href="https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-overview">Azure Durable Functions</a>.
-              They agree on the pressure—state, checkpoints, retries, recovery—and differ in programming model, deployment model, and who operates the engine.
-            </p>
-
-            <h2>9. Compress the music video into transferable rules</h2>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>If the state belongs to</th><th>Put it in</th><th>Invariant protected</th></tr></thead>
-                <tbody>
-                  <tr><td>Browser presentation</td><td>Business API, reconnectable event stream, query endpoint.</td><td>A disconnect does not alter execution.</td></tr>
-                  <tr><td>Flow control</td><td>Workflow state and Event History.</td><td>The next step can be rebuilt after process death.</td></tr>
-                  <tr><td>External side effects</td><td>Activity, idempotency key, and provider-job record.</td><td>Retries do not silently duplicate cost.</td></tr>
-                  <tr><td>Long-step progress</td><td>Heartbeat checkpoint or external progress store.</td><td>Recovery need not start from zero.</td></tr>
-                  <tr><td>Video and audio artifacts</td><td>Object storage, with references in history.</td><td>Workflow history stays small and replayable.</td></tr>
-                  <tr><td>Workflow code version</td><td>Worker Deployment / patch routing and replay tests.</td><td>Old executions can still interpret their histories after release.</td></tr>
-                  <tr><td>Product delivery state</td><td>Business acceptance record and publication authority.</td><td>Provider success is not mistaken for a usable user result.</td></tr>
-                  <tr><td>Agent node internals</td><td>tRPC-Agent-Go session, graph, and checkpoint.</td><td>The Agent runtime handles one reasoning run; Temporal handles recovery across processes.</td></tr>
-                </tbody>
-              </table>
-            </div>
-
-            <p>
-              An Agent runtime decides how models, tools, and subagents run while the process is alive. Durable orchestration decides who can prove what already happened and what should happen next after that process disappears.
-              Temporal's value is precisely this move: a short-lived control flow becomes an execution identity driven by durable history and recoverable by a new Worker.
-            </p>
-
-            <p>
-              A reliable AI video system still combines several components. A durable orchestrator preserves job identity and schedules recovery; a GPU or Kubernetes platform schedules compute;
-              object storage keeps large artifacts; an Agent runtime performs reasoning; provider deduplication and submission records prevent duplicate external work.
-              Once every action has an executor and every record has a storage location, “the frontend died but the backend is still running” becomes testable system behavior instead of a vague requirement.
+              Durable orchestration keeps job identity alive, compute platforms schedule GPUs, object storage holds media, agent runtimes run reasoning, and idempotency keys guard spend. Once every piece sits in the right layer, “the tab closed while the video kept rendering” becomes verifiable behavior. Next, <a href="../openmontage/">Chapter 2 inspects OpenMontage</a> to see how a coding agent drives creative decisions, approvals, and final checks once execution is active.
             </p>
 
             <h2 id="sources">Sources</h2>
             <ul>
-              <li><a href="https://github.com/temporalio/temporal/tree/e8ee627110a98501103827745aab18aedf312dd0">temporalio/temporal fixed source snapshot</a></li>
-              <li><a href="https://github.com/temporalio/temporal/blob/e8ee627110a98501103827745aab18aedf312dd0/docs/architecture/README.md">Temporal Server architecture</a></li>
-              <li><a href="https://docs.temporal.io/workflow-execution">Temporal Workflow Execution</a></li>
-              <li><a href="https://docs.temporal.io/activities">Temporal Activities</a></li>
-              <li><a href="https://docs.temporal.io/encyclopedia/detecting-activity-failures">Activity failure detection and heartbeat</a></li>
-              <li><a href="https://docs.temporal.io/encyclopedia/workflow-message-passing">Signals, Queries, and Updates</a></li>
-              <li><a href="https://docs.temporal.io/production-deployment/worker-deployments">Temporal Worker Deployments</a></li>
-              <li><a href="https://github.com/trpc-group/trpc-agent-go/tree/d51b52bdda3f8e2c56739652c2e078d10feddfcc">trpc-group/trpc-agent-go fixed source snapshot</a></li>
+              <li><a href="https://github.com/temporalio/temporal/tree/67959df645b30dcc4b5c40066a451c5f5c5e11b0">temporalio/temporal snapshot (<code>67959df</code>)</a> · <a href="https://github.com/temporalio/temporal/blob/67959df645b30dcc4b5c40066a451c5f5c5e11b0/docs/architecture/README.md">Server architecture</a></li>
+              <li><a href="https://docs.temporal.io/workflow-execution">Temporal Workflow Execution</a> · <a href="https://docs.temporal.io/activities">Activities</a> · <a href="https://docs.temporal.io/encyclopedia/detecting-activity-failures">Failure detection &amp; heartbeats</a></li>
+              <li><a href="https://docs.temporal.io/encyclopedia/workflow-message-passing">Signals, Queries, and Updates</a> · <a href="https://docs.temporal.io/production-deployment/worker-deployments">Worker Deployments</a></li>
+              <li><a href="https://github.com/trpc-group/trpc-agent-go/tree/6f57fd342d0813e33cd0fa762bf47856b98cc896">trpc-group/trpc-agent-go snapshot (<code>6f57fd3</code>)</a></li>
             </ul>
           </section>
         </article>
