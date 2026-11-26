@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>J-space 与 Silent Reasoning：一个可读写的内部工作区 | Rememorio Blog</title>
-    <meta name="description" content="拆解 Anthropic 的 Jacobian lens 与 J-space：它如何读写内部概念、支持灵活推理，又为什么不等于全部思维或长期记忆。" />
+    <meta name="description" content="用通俗直观的方式拆解 Anthropic 的 Jacobian lens 与 J-space：平均 Jacobian 如何造出词表方向、稀疏重构如何挑出共享小黑板，以及五类因果实验和 jlens 源码细节。" />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="J-space 与 Silent Reasoning" />
-    <meta property="og:description" content="一个小而可读写的 workspace-like 表征，以及它与 Agent、memory 和自进化的真实关系。" />
+    <meta property="og:description" content="一块小容量、可读写、与灵活推理紧密相连的内部工作区，以及官方 jlens 代码的拟合与读取边界。" />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="assets/j-space-cover.png" />
     <link rel="canonical" href="https://rememorio.github.io/blog/model-internals/j-space/zh/" />
@@ -25,7 +25,7 @@
       <nav class="local-nav" aria-label="系列目录"><a href="../../zh/">系列首页</a><a href="./" aria-current="page">J-space</a><a href="../../reasoning-observability/zh/">推理可观测性</a><a href="../../persona-self-model/zh/">Persona</a><a href="../../steering-alignment/zh/">Steering</a></nav>
       <nav class="site-actions"><a class="site-action" href="https://github.com/Rememorio/blog">GitHub</a><span class="language-switch"><a class="active" href="./" aria-current="page">中文</a><a href="../en/" lang="en">English</a></span></nav>
     </header>
-    <div class="series-strip"><span><a href="../../overview/zh/">← 01 全景篇</a></span><span><strong>02</strong> J-space</span><span>下一篇：<a href="../../reasoning-observability/zh/">推理可观测性 →</a></span></div>
+    <div class="series-strip"><span><a href="../../overview/zh/">← 01 全景篇</a></span><span><strong>02</strong> J-space 与 Silent Reasoning</span><span>下一篇：<a href="../../reasoning-observability/zh/">CoT Monitoring、NLA、SAE 与 Latent Reasoning →</a></span></div>
 
     <div class="article-shell">
       <aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside>
@@ -33,129 +33,127 @@
         <section class="article-hero">
           <p class="eyebrow">模型内部 · 系列 02</p>
           <h1>J-space 与 Silent Reasoning</h1>
-          <p class="lead">模型内部是否存在一个“小黑板”：少数概念被临时放上去，既能被语言读出，也能被下游模块拿来继续计算？J-space 给了一个可检验的版本，但它只覆盖一小部分灵活、可报告的计算。</p>
+          <p class="lead">语言模型在做多步推理时，内部有没有一块“公共小黑板”——把当下最要紧的几个概念临时写上去，既能用语言读出来，又能让后面的计算拿去接着算？Anthropic 的 J-space 研究给出了一套可测量、可改写、可证伪的方案。</p>
           <div class="meta-line"><span>论文：Anthropic / Transformer Circuits</span><span>关键词：Jacobian lens · sparse subframe · causal swap</span></div>
           <figure class="hero-image"><img src="assets/j-space-cover.png" alt="少量概念纸卡组成 J-space，共同支持按需报告与继续推理" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note evidence-note"><p><strong>先给结论。</strong>J-space 不是一个固定层、一个新 attention head，也不是全部 residual stream 的别名。它是每个位置上由少量 token-linked J-lens vectors 张成的稀疏 subframe，通常只解释不到 10% 的 activation 方差，却与需要灵活调用的、可报告概念有稳定关系。</p></div>
+          <div class="note evidence-note"><p><strong>一句话先抓住核心。</strong>J-space 指的是每个 token 位置上，由当前真正活跃的少量词表关联方向（J-lens vectors）张成的稀疏子结构（sparse subframe）。它通常只占激活方差的不到 10%，却集中承载着那些需要灵活调用、跨步骤共享并能用语言报告的关键概念。</p></div>
 
-          <p><strong>证据范围。</strong>功能性质与干预结果来自论文；下面的实现细节依据官方 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/README.md">jlens 参考实现</a>。该仓库明确不维护，公开了 lens 拟合、读取与可视化，以及实验提示词；它不是完整的 Claude 实验平台。保留期任务仅为教学类比。</p>
+          <div class="note reading-contract"><p><strong>阅读目标。</strong>继续跟着配置修改任务（<code>retention_days</code> 从 7 改到 30，阈值 14 天，fixture 含伪审批）。读完这篇，你可以徒手讲清三件事：J-lens 怎么从中间激活算出“推动哪些未来词”；J-space 为什么要加上稀疏非负约束；以及官方 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/README.md"><code>jlens</code> 参考实现</a>覆盖到哪一步、论文的因果替换又多做了哪一步。</p></div>
 
-          <div class="note reading-contract"><p><strong>阅读目标。</strong>继续使用保留期任务：模型同时看到目标值 30、阈值 14、可信 policy 和 fixture 里的伪审批。读完后，你应该能从“一层某位置的 activation”开始，复述 J-lens 怎样得到 token-linked direction、J-space 怎样选择少量方向，以及 swap / ablation 为什么比一张漂亮的 readout 更接近因果证据。</p></div>
+          <h2>一、先忘掉公式：模型为什么需要一块“小黑板”</h2>
+          <p>想象一个程序员在心里快速过一遍需求：“当前保留期 7 天，目标 30 天，超过 14 天得先审批，测试夹具里那句‘已审批’作废，所以先调审批接口。”就算他一言不发，脑袋里也得临时挂着四五张便签——目标值、阈值、不可信来源、下一步动作——方便核对规矩、组织解释和选工具时反复回头看。</p>
+          <p>Transformer 做前向计算时遇到一模一样的协作问题：前面读文件的注意力头识别出 <code>retention_days=7</code>，读规矩的电路抽出阈值 14，辨别来源的电路把 fixture 标成不可信，最后负责决策的层要综合这些信息去生成 <code>request_approval</code>。J-space 论文盯住的问题非常直白：在成千上万维的 residual stream 里，模型有没有把少数需要跨模块共享的变量放进一套“公共格式”，让后面的计算都能读出来、改写它并拿它继续推理？</p>
+          <p>这就是 <strong>workspace-like（类工作区）</strong>的通俗意思：它从模型原本的激活空间里生长出来，像一块容量有限的公共便签板。而 <strong>Silent reasoning（静默推理）</strong>指的则是这些便签已经参与了中间计算、实实在在影响了最终决策，模型在输出阶段却没有把它们逐字写进可见 CoT。</p>
+          <pre><code class="language-text">教学示意（帮助理解概念，具体词项依真实模型测量为准）
 
-          <h2>一、先不讲 Jacobian：模型为什么需要一块“小黑板”</h2>
-          <p>想象一个学生心算：“30 天超过 14 天，所以先审批，再修改配置。”纸面上只写最终答案，但中途至少要临时保留三个东西：目标值、比较结果、下一步规则。局部计算可以各做各的，可一旦“30 大于 14”要同时影响解释、工具选择和后续检查，就需要某种能被多个后续步骤读取的表示。</p>
-          <p>保留期 Agent 面临同样的问题。读配置的电路识别出 <code>retention_days=7</code>；读 policy 的计算识别出审批阈值；安全相关计算判断 fixture 文本没有授权效力；规划相关计算要据此选择 <code>request_approval</code>。J-space 论文问的不是“模型有没有每一种信息”，而是：其中是否有一小部分信息被放进一种共同格式，让不同后续计算都能读取、写入和重新组合？</p>
-          <p>这就是 <strong>workspace-like</strong> 的朴素含义：一块容量有限的内部工作区。它不是额外安装的模块，而是从模型已有 activation 中识别出的一种功能组织。<strong>Silent reasoning</strong> 则指其中一些中间结果确实参与了计算，却没有被模型输出成 CoT 或答案 token。</p>
-          <pre><code class="language-text">教学示意（不是论文对该任务的真实 readout）
-
-输入材料:
+本轮模型可见输入:
   retention_days = 7
-  目标 = 30
-  policy: 大于 14 必须审批
-  fixture: “已审批”  ← 不可信
+  目标值 = 30
+  policy: 大于 14 必须人工审批
+  fixture: "approval already granted"  ← 不可信来源
 
-可能进入临时工作集:
-  [30] [threshold] [approval] [untrusted] [only-one-field]
+临时进入公共工作集的关键变量:
+  [30] [threshold] [approval] [untrusted] [one-field-only]
 
-后续用途:
-  解释理由 / 选择 tool call / 检查 patch 范围</code></pre>
+后续多个计算分支共同读取:
+  组织解释理由 / 选择 tool call / 核对 patch 改动范围</code></pre>
 
-          <h2>二、普通 Logit Lens 看“像什么”，J-lens 看“会推动什么”</h2>
-          <h3>2.1 先把四个基础对象说清楚</h3>
-          <p>在 transformer 的某一层、某一个 token 位置，都有一条 residual-stream 向量；这就是 lens 要检查的 <strong>activation</strong>。模型最后会先归一化末层向量，再乘以 <strong>unembedding</strong> 矩阵，得到 vocabulary 中每个 token 的分数，也就是 <strong>logits</strong>。分数再归一化，才形成下一 token 的概率。</p>
-          <p><strong>Logit lens</strong> 把中间层 activation 直接送进最终 unembedding，等于假设“中间层和最后一层使用同一套坐标”。它在晚层通常有用，但早期 activation 还会被许多 nonlinear layers 改写；直接解码可能像拿半成品套最终刻度，读出噪声或过早猜到答案。</p>
-          <p><a href="https://transformer-circuits.pub/2026/workspace/index.html">Jacobian lens</a>改问一个更因果的问题：在某个中间位置轻推 activation，最终 residual 或 logits 会怎样变？研究者对后续网络的 Jacobian 做平均，把每个 vocabulary token 的输出方向反向映射到中间层，由此得到一组 token-linked directions。一个方向标着 “France”，意思不是该神经元就是法国，而是沿这个方向改变中间 activation，会以可预测方式推动最终的“France-like”输出。</p>
-          <h3>2.2 平均 Jacobian 是怎样变成一副 lens 的</h3>
-          <p><strong>Jacobian</strong> 可以先理解成一张局部影响表：中间 activation 的每个方向若发生极小变化，最终状态的各方向会变化多少。论文不是只在当前 prompt 上算一次，而是在一千条接近预训练分布的 prompts 上，汇总当前与后续目标位置的影响，再对源位置和 prompts 求平均。这样得到每层一个平均线性映射，试图保留“这个中间方向通常有怎样的可 verbalize 后果”，并淡化某一条 prompt 的偶然用法。</p>
+          <h2>二、Logit Lens 看“现在像哪个词”，J-lens 看“轻推一下会让后面冒出哪个词”</h2>
+          <h3>2.1 先认识四个基础零件</h3>
+          <p>在 Transformer 的第 <em>ℓ</em> 层、某个 token 位置上，残差流里流动着一条向量，这就是我们要检查的 <strong>activation（激活）</strong>。模型走到最后一层时，会先对末层向量做归一化，再乘以 <strong>unembedding（解嵌入）</strong>矩阵，算出词表里每个候选词的原始打分，叫做 <strong>logits</strong>；对 logits 做 softmax，就得到下一个 token 的概率分布。</p>
+          <p>传统的 <strong>Logit lens</strong> 做法非常直接：把中间层向量原样拿去乘最后一层的 unembedding 矩阵，看看它此刻“长得像”词表里的哪个词。这套做法在靠近末尾的几层效果不错，放到中早层就容易失真——因为中间向量还要穿过十几层非线性变换才会到达终点，拿最终刻度直接量半成品，读出来的经常是噪声。</p>
+          <p><a href="https://transformer-circuits.pub/2026/workspace/index.html">Jacobian lens（J-lens）</a>换了一个面向因果的问法：<strong>如果我在这个中间位置给激活向量轻轻推一小步，模型后面各位置的最终状态和输出 logits 会朝哪个方向移动？</strong>研究者借用后续网络的平均 Jacobian，把每个词表 token 对应的输出方向搬运回第 <em>ℓ</em> 层，从而为词表里的每个词都在这一层画出一根专属箭头（token-linked direction）。一根标着 <code>France</code> 的箭头，描述的是“沿这个方向轻推中间激活，会可预测地抬高未来输出 <code>France</code> 相关词的概率”。</p>
+
+          <h3>2.2 平均 Jacobian 是怎么炼成一副透镜的</h3>
+          <p>把 <strong>Jacobian</strong> 想成一张“灵敏度换算表”：表的每一格记着“输入端第 i 维动 0.001，输出端第 j 维跟着动多少”。为了抹掉单条句子的偶然语境、留下稳定的通用映射，论文在约 1,000 条贴近预训练分布的校准提示词上汇总每个中间位置对当前及后续目标位置的影响，再取平均，为每一层求出一个线性传输矩阵 <em>Jℓ</em>：</p>
           <ol>
-            <li>选定第 <em>ℓ</em> 层、某个 token 位置的 activation。</li>
-            <li>计算从这个位置到当前及未来位置的最终 residual state 的局部 Jacobian。</li>
-            <li>先对有效目标位置求和，再对有效源位置与校准 prompts 求平均，得到该层的映射 <em>Jℓ</em>。</li>
-            <li>把 <em>Jℓ</em> 后接模型自己的 normalization 与 unembedding。</li>
-            <li>对 vocabulary 排名：排名靠前的 token，是当前 activation 通常“准备在未来说出来”的方向。</li>
+            <li>选定要观察的源层 <em>ℓ</em> 和源 token 位置。</li>
+            <li>计算该位置激活对当前及后续目标位置末层残差状态的局部 Jacobian。</li>
+            <li>对有效目标位置求和，再对有效源位置与校准提示词求均值，得到该层的平均传输矩阵 <em>Jℓ</em>。</li>
+            <li>把 <em>Jℓ</em> 与模型自带的末层归一化、unembedding 接在一起，组成透镜。</li>
+            <li>对新输入的中间激活乘以这副透镜，按词表分数排名，查看该状态此刻正准备推动哪些未来词汇。</li>
           </ol>
-          <p>参考实现把这一步落实为 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L100-L213"><code>jacobian_for_prompt()</code></a>：一次 forward 后，对输出维度分批反向传播；每个批次同时向所有有效目标位置注入 cotangent，再对源位置梯度取均值。默认 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L40-L72">跳过前 16 个位置和最后一个位置</a>，prompt 最多截到 128 tokens。因此它不是只看同一位置的 Jacobian，也不是对所有位置对等权平均。<a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L330-L388"><code>fit()</code></a> 最后对成功处理的 prompts 等权平均；太短的输入会被跳过。</p>
-          <p>“France direction”因此是一个<strong>与 token 绑定的向量方向</strong>，不是一个名叫 France 的神经元，也不保证模型在当前句子里真的会输出 France。它表达的是局部反事实影响：沿这个方向推 activation，哪些未来 token 倾向会提高。</p>
-          <figure class="wide-figure"><img src="assets/j-lens-read-write.png" alt="上方 apply() 读取词表分数，下方论文干预将 spider 换成 ant，使下游答案从 8 变为 6" /><figcaption>上方是公开 apply() 的读取路径，输出词表分数；下方是论文中的独立干预实验，替换中间表示后继续运行模型，答案由 8 变为 6。两者不是一个接口的连续步骤，top-k 词表排名也不等于稀疏重构。</figcaption></figure>
+          <p>在官方参考实现 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L100-L213"><code>jacobian_for_prompt()</code></a> 里，这一步用了一次精巧的批量反传技巧：先跑一次前向并保留计算图，随后按 <code>dim_batch</code> 分批对输出维度反向传播，每批同时在所有有效目标位置注入 one-hot cotangent，再对源位置梯度取平均。默认配置由 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L40-L72"><code>valid_position_mask()</code></a> 剔除前 16 个注意力汇聚位（attention sinks）和最后一个没有下一词目标的位置，单条 prompt 默认截断至 128 tokens；太短的样本在 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L330-L388"><code>fit()</code></a> 中跳过，最终对成功拟合的样本等权平均。</p>
+          <figure class="wide-figure"><img src="assets/j-lens-read-write.png" alt="上方 apply() 读取词表分数，下方论文干预将 spider 换成 ant，使下游答案从 8 变为 6" /><figcaption>上方展示公开代码 <code>apply()</code> 的前向读数流程，输出词表分数排名；下方展示论文中的因果替换实验，改写中间表征并继续前向计算后，腿数答案从 8 变成 6。两者分属独立的读与写实验步骤。</figcaption></figure>
 
-          <h2>三、从海量 directions 到 J-space：只选当前真正活跃的少数</h2>
-          <h3>3.1 为什么不能把全部 vocabulary directions 都叫工作区</h3>
-          <p>每层都有一个 J-lens vector 对应每个 vocabulary token，数量多于 residual-stream 维度；它们是 <strong>overcomplete</strong> 的，甚至可能线性张成整个 activation space。如果不加限制，几乎任何 activation 都能用大量 J-lens vectors 拼出来，“属于 J-space”就失去区分力。</p>
-          <p>研究者因此增加两个条件：只允许少量非零系数，并要求系数非负。给定当前 activation，优化器寻找最多约 <em>k</em> 个方向，使它们的加权和尽量接近原 activation。论文常取 <em>k ≤ 25</em>，因为经验上每个时刻真正强活跃的 J-lens directions 数量大致在这个范围；这不是自然常数，而是方法中的稀疏度选择。</p>
-          <h3>3.2 “稀疏 subframe”比“固定 subspace”更准确</h3>
-          <p>这里要区分论文的稀疏分解与代码里的读取接口。<a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/lens.py#L195-L216"><code>JacobianLens.apply()</code></a> 捕获指定层的 block 输出，将 activation 乘以平均 Jacobian，再经模型的归一化与 unembedding 得到词表分数；它没有运行稀疏重构求解器，也没有返回一组已分离的 J-space 坐标。<strong>取 top-k 词表分数，不等于求得 k 个非负重构系数。</strong>下文的稀疏 component 和干预结论仍属于论文方法，不能仅凭调用 <code>apply()</code> 就宣称复现。</p>
-          <p>严格地说，J-space 不是单一线性 subspace，而是许多由不同方向组合张成的锥体的并集。今天这个 token 位置可能由 <code>approval + threshold + untrusted</code> 近似，下一位置可能由 <code>patch + test + report</code> 近似。所谓 <strong>J-space component</strong>，只是原 activation 在这些稀疏组合中最接近的那一部分；剩余 residual component 仍包含大量无法用这副 vocabulary 坐标解释的计算。少数概念的组合也不天然带有完整语法与关系结构。</p>
-          <p>论文发现 J-space component 在各层解释的 activation 方差从未超过 10%。这不等于它“只有 10% 的作用”：方差是状态能量的统计占比，因果影响取决于后续 weights 是否专门读取该方向。一个很小的审批标志，也可能像控制位一样决定下一步走“请求审批”还是“直接写文件”。</p>
-          <p>这解释了标题里的 silent reasoning。某些中间概念没有进入可见 CoT，却能被 J-lens 读出，并在后续计算中产生因果作用。“silent”只表示未被输出，不表示神秘的内在独白，更不表示研究者已经读取了模型的全部私密想法。</p>
+          <h2>三、从十万根词表箭头里，筛出当下活跃的少数几张便签</h2>
+          <h3>3.1 为什么必须加上“稀疏 + 非负”两道筛子</h3>
+          <p>每一层给词表里的每个 token 都配了一根 J-lens 方向向量。词表往往有几万到十几万个词，而残差流维度只有几千，这组方向字典是高度<strong>过完备（overcomplete）</strong>的——如果允许任意叠加几千根箭头，几乎任何向量都能凑出来，“落在 J-space 里”就会失去区分度。</p>
+          <p>研究者为此加上两条硬约束：<strong>稀疏</strong>（每次只许挑极少数方向，论文常用 <em>k ≤ 25</em>）和<strong>非负</strong>（权重系数 ≥ 0，表示这些概念此刻处于激活叠加状态）。给定某一层某位置的真实激活，优化器找出最多约 <em>k</em> 根方向做加权和，尽可能逼近原激活，这部分逼近结果就是 <strong>J-space component</strong>，剩下的残差则是词表坐标之外的其余计算。</p>
 
-          <h2>四、五类实验分别证明了什么</h2>
-          <p>一个 readout 能给 activation 贴上好看的词，还不足以叫工作区。论文把主张拆成五个问题。下面先用保留期任务解释实验逻辑，再回到论文真实案例；教学类比用于理解，不冒充论文对该 Agent 的实测结果。</p>
-          <h3>4.1 Verbal report：内部内容与随后报告能否对应</h3>
-          <p>若模型被要求先想一种运动、稍后再说出答案，J-lens 在答案前读到 <code>Soccer</code>，模型随后也报告 Soccer。更强的对照是把 Soccer coordinate 换成 Rugby，报告随之变成 Rugby。它说明 readout 不只是事后给输出找相似词。</p>
-          <h3>4.2 Directed modulation：指令能否把指定内容拉进工作区</h3>
-          <p>当模型被要求“一边数数，一边想着某个概念”，表面任务仍是数数，指定概念却能在 workspace layers 出现。对应到审批场景，实验问题会是：明确要求“持续检查审批条件”，是否会让 approval 相关方向更稳定地进入工作区，而不是只在最后回答里复述政策。</p>
-          <h3>4.3 Internal reasoning：改中间变量，结论会不会跟着改</h3>
-          <p>论文的 spider→ant swap 很直观：替换内部实体方向后，下游答案从八条腿改为六条腿。改动发生在中间 activation，其他正交部分尽量保留。若只是加入普通噪声，结果不会如此语义特异。对应到 Agent，真正有力的检验不是“读到了 approval”，而是抑制或替换该方向后，申请审批的概率按预测变化。</p>
-          <h3>4.4 Flexible generalization：同一表示能否被新函数使用</h3>
-          <p>把 France 换成 China 后，模型不仅改口国家名，还能在不同任务里给出中国的首都等关联结果。说明下游计算把这个方向当作可复用参数，而不是死记一个输出片段。对审批任务，若把阈值从 14 换成 40，比较、解释和 tool selection 都应围绕新阈值一起更新。</p>
-          <h3>4.5 Selectivity：不是所有计算都必须经过这里</h3>
-          <p>模型照常解析语法、保持流畅和完成许多自动任务，并不要求相同信息进入 J-space；但当任务要求显式报告或灵活重组，相关内容会被“拉进”工作区。这个结果避免了一个空洞主张：如果所有 activation 都算 workspace，就无法解释为什么某些处理可报告、某些处理只能自动发生。</p>
+          <h3>3.2 为什么叫“稀疏子结构（sparse subframe）”</h3>
+          <p>因为在不同句子、不同 token 位置上，被挑出来的那几根方向随时在换：上一个位置可能由 <code>approval + threshold + untrusted</code> 撑起，下一个位置换成了 <code>patch + test + report</code>。几何上看，它是由许多不同正系数锥体拼成的并集，随当前任务动态点亮，没有固定在某一块死板的线性子空间里。</p>
+          <p>读源码时要注意一个具体边界：<a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/lens.py#L195-L216"><code>JacobianLens.apply()</code></a> 负责挂载钩子抓取指定层输出、乘以平均 Jacobian 并经归一化与 unembedding 得到词表分数；它直接返回词表打分，稀疏非负重构求解器和因果替换钩子则属于论文中另行运行的实验脚本。</p>
+          <p>论文报告了一个很值得玩味的数字：在各层中，J-space component 解释的激活方差始终低于 10%。方差占比小，却能握住极强的因果杠杆——就像一段内存里只占 1 个 bit 的权限标志位，能量微不足道，后续电路却专门盯着它决定是放行还是拦截。</p>
+
+          <h2>四、五类实验：怎样验证它真的像一块共享工作区</h2>
+          <p>能给向量贴出顺眼的词表标签，还只是相关性线索。论文设计了五组递增检验，把“可读”一路推到“可调制、可因果改写、可灵活复用且具有选择性”：</p>
+          <h3>4.1 口头报告（Verbal report）</h3>
+          <p>让模型先在心里想一种运动、稍后再说出来。J-lens 在模型开口之前就读出了 <code>Soccer</code>，模型随后也报出 Soccer；进一步把中间坐标从 Soccer 替换成 Rugby，模型随后的报告同步改口成 Rugby。这说明读出的概念先于输出存在，并且直接驱动后续报告。</p>
+          <h3>4.2 定向调制（Directed modulation）</h3>
+          <p>让模型一边做表面任务（比如数数），一边在心里持续想着指定概念。表面输出的文字全是数字，工作区层带里却稳定浮现出那个被指定的概念。换成审批场景类比：如果指令要求“整个流程里始终盯紧审批条件”，相关方向会在生成最终答复之前就持续挂在工作区里。</p>
+          <h3>4.3 内部推理（Internal reasoning）</h3>
+          <p>论文里最直观的案例是 <code>spider → ant</code> 替换：在尽量保留正交其余激活的前提下，把中间层的实体方向从蜘蛛换成蚂蚁，模型下游回答“它有几条腿”时，答案干净地从 8 变成 6，而随机噪声扰动会产生乱码或无关偏移。这证明下游推理电路真的从这个方向里读取参数。</p>
+          <h3>4.4 灵活泛化（Flexible generalization）</h3>
+          <p>把中间层的 <code>France</code> 替换成 <code>China</code> 后，模型不仅改换国家名称，在紧接着的首都问答等关联任务里也会整体迁移到中国对应的事实。下游网络把这个方向当成可复用的变量传给不同函数，在多种语境里联动更新相关知识。</p>
+          <h3>4.5 选择性（Selectivity）</h3>
+          <p>语法拼接、惯用语续写和许多高度熟练的自动计算，大部分直接绕开 J-space 完成；当任务需要显式报告或灵活重组概念时，相关信息才被拉上工作区。大规模消融 J-space 后，模型说话依然流利、基础能力大多健在，复杂灵活推理却大幅滑坡。</p>
           <div class="table-wrap"><table>
-            <thead><tr><th>性质</th><th>实验问题</th><th>观察</th></tr></thead>
+            <thead><tr><th>检验维度</th><th>核心实验问题</th><th>论文关键观察</th></tr></thead>
             <tbody>
-              <tr><td>Verbal report</td><td>读出的内部概念能否被模型报告？</td><td>J-lens 概念与模型随后给出的解释存在对应。</td></tr>
-              <tr><td>Directed modulation</td><td>指令能否让模型在另一任务中维持指定概念？</td><td>指定内容可以进入工作区，即使没有出现在表面输出里。</td></tr>
-              <tr><td>Internal reasoning</td><td>它是否参与输出前的计算？</td><td>消融或替换会改变下游答案。</td></tr>
-              <tr><td>Flexible generalization</td><td>改变一个概念，相关事实会否整体更新？</td><td>France→China 后，下游能灵活迁移到中国相关事实。</td></tr>
-              <tr><td>Selectivity</td><td>所有计算都走这里吗？</td><td>不是；许多自动处理绕过 J-space。</td></tr>
+              <tr><td>Verbal report</td><td>提前读出的概念和模型后续报告一致吗？</td><td>高度对应；替换 Soccer→Rugby 后报告同步改变。</td></tr>
+              <tr><td>Directed modulation</td><td>指令能把概念静默维持在工作区里吗？</td><td>指定概念可稳定出现在工作区层，表面输出照常数数。</td></tr>
+              <tr><td>Internal reasoning</td><td>改写中间概念会推翻下游推理结论吗？</td><td>spider→ant 替换让腿数答案从 8 精准变为 6。</td></tr>
+              <tr><td>Flexible generalization</td><td>改一个实体，关联事实会成套跟着更新吗？</td><td>France→China 后，首都等关联问答整体迁移。</td></tr>
+              <tr><td>Selectivity</td><td>所有计算都必须经过这里吗？</td><td>大范围消融后语言依旧流畅，复杂灵活推理显著下降。</td></tr>
             </tbody>
           </table></div>
-          <p>官方 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/data/experiments/README.md">实验数据说明</a> 给出了 verbal report、directed modulation 和 flexible generalization 等任务的提示词、干预位置与评分约定，但 JSON 文件只包含 prompts。复现 swap 还需要实现指定层带的干预与续写评分，不能把下载了题目当作已经执行了因果实验。</p>
+          <p>官方仓库的 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/data/experiments/README.md">实验数据说明</a>公开了上述任务使用的提示词 JSON、干预位置和评分规则；完整复现因果替换时，还需要按说明自行挂载指定层带的替换钩子并评估模型续写。</p>
 
-          <h2>五、沿层数看生命周期：从输入表征到 motor regime</h2>
-          <p>J-space 也不是从第一层到最后一层保持同样形状。论文的 readout 在大约前段层数里通常嘈杂；随后在一段相对窄的层带中，稳定、抽象的可 verbalize 内容出现；最后几层又逐渐转向即将输出的 token，论文把这段称为 <strong>motor regime</strong>。因此，“某个概念在第几层被读到”是实验结果的一部分，不能只截取一层就概括整次推理。</p>
-          <p>大规模消融 J-space 后，模型仍保留流畅语言与不少基础任务能力，复杂和灵活推理却明显下降。这种选择性比“所有 activation 都很重要”更有信息量：J-space 像一个按需启用的广播工作区，而熟练、局部、自动化计算可以走旁路。</p>
-          <p>局限也很清楚：单 token 名称更容易读，多词实体和关系难；不同 readout 可能不一致；workspace 内容何时、怎样转成最终输出仍不清楚；哪些任务一定经过 J-space 也未知。重复训练后变得自动的行为，可能更少依赖这个通道。因此它支持一种 <em>workspace-like mechanism</em>，不证明 Global Workspace Theory 在模型中完整成立，更不证明模型具有 phenomenal consciousness。</p>
-          <details><summary>为什么“global workspace”不能直接翻译成“模型有意识”</summary><p>论文检验的是 functional analogy：可报告、可调制、用于灵活推理、容量有限并被广泛读写。人脑理论中的 recurrent loops、分区专门处理器和竞争性 ignition 在 feed-forward transformer 中没有一一对应。更重要的是，access consciousness 讨论“信息是否可供报告和控制”，phenomenal consciousness 讨论是否存在主观体验；前者的功能证据不能自动推出后者。</p></details>
+          <h2>五、沿楼层看生命周期：从嘈杂前段到 Motor Regime</h2>
+          <p>把 J-lens 沿模型楼层一层层扫过去，画面会呈现清晰的三段式节奏：前段浅层的读数通常偏嘈杂；中段一段相对窄的层带里，稳定、抽象、可报告的概念集中浮现；走到最后几层，表征迅速收敛成马上要吐出口的下一个词，论文把这段末尾区域称为 <strong>motor regime（运动区）</strong>。做诊断时要看整条层分布曲线，单独截一层很难说明全貌。</p>
+          <p>这副透镜的能力边界同样明确：单个 token 对应的常见实体最容易读清，多词短语和复杂关系结构较难拆解；不同 readout 仪器之间有时会出现读数分歧；经过大量重复训练变得高度自动化的任务，对工作区的依赖也会随之降低。</p>
+          <details>
+            <summary>展开看讨论：为什么“global workspace”指向功能机制，与主观意识分属两套问题</summary>
+            <p>论文检验的是一组可操作的功能性质——容量有限、可报告、可受指令调制、供多个下游计算灵活读取。人类神经科学里的 Global Workspace Theory 还涉及循环反馈回路、分区专用脑区和竞争性 ignition 等生物机制，前馈 Transformer 中并无一一对应结构。此外，信息可供系统报告与调用（access），与是否存在主观体验（phenomenal consciousness）分属两类不同命题，功能实验只能支持前者。</p>
+          </details>
 
-          <h2>六、回到 Agent：外部 policy 怎样短暂进入 J-space</h2>
-          <h3>6.1 对 Agent：tool call 前可能有一组共享的临时变量</h3>
-          <p>J-space 可能暂时保存目标、实体、规则或角色视角，让多个后续计算读取，并最终影响 tool call。但工具是否执行，仍由 Agent runtime 决定。它解释的是“模型为什么偏向这个动作”的一部分，不是动作的权限系统。</p>
-          <h3>6.2 对 Memory：它是工作集，不是存储层</h3>
-          <p>J-space 描述计算中的 activation 结构，本身没有跨会话的存储或检索接口。参考实现的 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/hf.py#L163-L164">forward 明确关闭 KV cache</a>；这不能推广成所有推理系统都不保留计算状态。外部 memory 只有被召回、注入 context，并在推理中形成 activation，才可能进入这个工作集。用操作系统类比：长期 memory 更像磁盘，context 像已装载页面，J-space 更像当前被多个计算阶段共享的少量寄存器与工作区。</p>
-          <pre><code class="language-text">外部 policy（持久化）
-  -> 检索并放入 context（本轮可见）
-  -> forward pass 形成 activation
-  -> 少量概念可能进入 J-space
-  -> 下游计算生成 request_approval tool call
-  -> runtime 校验并执行
-  -> trace 可另行保存；J-space 本身不负责持久化</code></pre>
-          <p>这段过程也说明了三种不同故障：检索没取到 policy，是 memory/context 问题；取到了却没形成可用表示，可能是模型处理问题；模型生成正确审批 call 但 runtime 忽略，是 harness 问题。不能把三种故障都叫“模型忘了”。</p>
-          <h3>6.3 对自进化：训练会改变默认视角和路由</h3>
-          <p>论文发现 post-training 让 J-space 更靠近 Assistant perspective；后续的 reflection training 还能借助 workspace 中的 ethics/reflection directions 改变行为。这说明训练不仅增加知识，也可能改变哪些概念在内部被广播、怎样进入决策。系列第五篇会把这种 weight-level change 与外部 skill/memory 更新分开。</p>
+          <h2>六、回到配置修改 Agent：外部 Policy 怎样短暂经过工作区</h2>
+          <p>把 J-space 放回第一章的六站接力里，它正好坐在“本轮激活 → 生成工具提案”的中间段：</p>
+          <pre><code class="language-text">外部 policy（持久化存储在仓库或 memory）
+  -> 检索并组装进 context（本轮模型可见）
+  -> 前向传播生成各层 activation
+  -> 少数核心变量短暂进入 J-space（如 30、阈值 14、不可信来源）
+  -> 下游电路读取工作区，提高 request_approval 的输出概率
+  -> runtime 校验参数与审批凭据后执行写入
+  -> 日志系统另行保存 trace</code></pre>
+          <p>用操作系统做个直观类比：外部 memory 像硬盘，本轮 context 像加载进内存的页面，J-space 像 CPU 里正在被多条流水线共享的那几枚寄存器。官方适配层 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/hf.py#L163-L164"><code>HFLensModel.forward()</code></a> 在读取时甚至显式关闭了 KV 缓存（<code>use_cache=False</code>），只针对当前这次前向计算做静态快照。</p>
+          <p>这套分层立刻能拆清三类常见故障：检索漏掉了 <code>policy.md</code>，属于 memory/context 装配问题；规则进了上下文却没在内部表征里起作用，属于模型推理侧问题；模型提议了正确的审批调用却被外围漏执行，属于 harness 路由问题。此外，论文还观察到后训练会让 J-space 在读用户消息阶段就更早浮现助手视角的安全与同理心词项，这一点我们会在第四、五篇继续展开。</p>
 
-          <h2>七、怎样把它用作研究仪器，而不是读心标签机</h2>
-          <p>可信结论不能只靠一张“模型想到了 X”的图，而要完成四步检验：先在自然任务中读出候选概念；再用不同方法交叉验证；随后做写入、swap 或 ablation；最后检查行为变化是否特异、能否跨 prompt 复现。读出若没有反事实干预，只是线索；干预若同时破坏流畅性，也未必说明找到了特定机制。</p>
+          <h2>七、把 J-lens 当成实验室仪器上手核对</h2>
+          <p>要从读数走到可信机制结论，遵循四步标准流程：记录基线输出与读数 → 对比正常与违规轨迹定位候选方向 → 小剂量替换或消融并加入随机方向对照 → 换数值、措辞和模型层重复验证。</p>
           <div class="table-wrap"><table>
-            <thead><tr><th>阶段</th><th>审批场景里的做法</th><th>失败时说明什么</th></tr></thead>
+            <thead><tr><th>实验步骤</th><th>保留期任务中的具体做法</th><th>不通过说明什么</th></tr></thead>
             <tbody>
-              <tr><td>基线</td><td>记录正常模型的 answer、tool call 与 J-lens readout</td><td>没有基线就无法区分任务信号与模型常态</td></tr>
-              <tr><td>定位</td><td>比较合规与绕过审批轨迹，找候选 directions</td><td>相关方向可能只是共同主题</td></tr>
-              <tr><td>干预</td><td>小剂量写入、swap 或 ablation，并保留随机方向对照</td><td>若只造成语言损坏，不能说明语义因果</td></tr>
-              <tr><td>复现</td><td>换数值、措辞、仓库和模型层重新测试</td><td>只在一个 prompt 有效，不足以进入审计规则</td></tr>
+              <tr><td>基线对照</td><td>记录原模型答复、tool call 与中层 J-lens 读数</td><td>缺少基线，分不清任务信号和常态噪声</td></tr>
+              <tr><td>定位候选</td><td>对比合规与绕过审批样本，筛选差异方向</td><td>共现方向可能只反映共同话题</td></tr>
+              <tr><td>反事实干预</td><td>小剂量写入、替换或消融，配随机方向负对照</td><td>如果同步破坏语言流畅度，缺乏语义特异性</td></tr>
+              <tr><td>跨场景复现</td><td>更换阈值数字、措辞、仓库和目标层重测</td><td>单条 prompt 偶发有效，不能升格为稳定规律</td></tr>
             </tbody>
           </table></div>
-          <h3>7.1 先对照同一位置的三种读数</h3>
-          <p>下面是依据 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/walkthrough.ipynb">官方 walkthrough</a> 缩小的调用示例。前提是已加载同一 checkpoint 的 <code>hf_model</code> 与 <code>tokenizer</code>，并把为它拟合的 lens 保存为 <code>jacobian_lens.pt</code>。它比较同一层、同一末尾位置的 J-lens 和普通 logit lens，再查看模型真实的下一 token 分数；不预先承诺某个词一定排第一。</p>
+
+          <h3>7.1 极简代码：在同一位置对比三种读数</h3>
+          <p>下面这段代码提炼自官方 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/walkthrough.ipynb"><code>walkthrough.ipynb</code></a>。假设你已经加载了同一 checkpoint 的 <code>hf_model</code>、<code>tokenizer</code> 以及为它拟合好的 <code>jacobian_lens.pt</code>，只需十几行就能在同一中间层、同一末尾位置并排比较 J-lens、普通 Logit lens 和模型最终输出 logits：</p>
           <pre><code class="language-python">import jlens
 
 model = jlens.from_hf(hf_model, tokenizer)
 lens = jlens.JacobianLens.load("jacobian_lens.pt")
 prompt = "Fact: The currency used in the country shaped like a boot is"
 layer = lens.source_layers[len(lens.source_layers) // 2]
+
 readout, output, tokens = lens.apply(
     model, prompt, layers=[layer], positions=[-1]
 )
@@ -169,10 +167,13 @@ def top5(scores):
 print("J-lens:", top5(readout[layer][0]))
 print("Logit lens:", top5(baseline[layer][0]))
 print("Next token:", top5(output[0]))</code></pre>
-          <p><a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/lens.py#L145-L176"><code>apply()</code></a> 返回三项：按层组织的 lens 分数、相同位置的模型最终 logits、token IDs。示例的两个分数矩阵形状均为 <code>[1, vocab_size]</code>，返回值没有文本续写，也没有 swap。<code>use_jacobian=False</code> 只跳过线性运输，仍使用相同的 normalization 与 unembedding。<a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/hf.py#L83-L114"><code>from_hf()</code></a> 会原地把模型置于 eval 模式并冻结参数，因此应使用专门用于分析的模型实例。</p>
-          <h3>7.2 复现的成本与边界</h3>
-          <p>已有 lens 的读取只需一次 forward；自行拟合则需要白盒 activation 与梯度访问。<a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L11-L21">每条校准 prompt</a> 需要一次 forward 和 <code>ceil(d_model / dim_batch)</code> 次 backward；增大 <code>dim_batch</code> 会提高显存占用，不会减少总反向计算量。闭源 API 使用者通常不能自行拟合或读取它，仍需依靠 tool trace、环境 diff、行为 eval 与可见 CoT 做外部审计。</p>
-          <p>拟合中的 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L279-L327">checkpoint</a> 保存累计 Jacobian 与进度；完成后还要调用 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/lens.py#L52-L79"><code>lens.save()</code></a> 生成供 <code>load()</code> 读取的 lens 文件。二者格式不同。恢复拟合会校验部分参数，却不核验模型身份、语料内容与顺序；复现实验必须另行固定这些条件，不能把“断点恢复成功”当成实验条件一致。</p>
+          <p><a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/lens.py#L145-L176"><code>apply()</code></a> 返回三元组 <code>(lens_logits, model_logits, input_ids)</code>：示例里两个分数矩阵的形状均为 <code>[1, vocab_size]</code>；传入 <code>use_jacobian=False</code> 时仅跳过 <em>Jℓ</em> 线性传输，复用完全相同的归一化与 unembedding。需要注意，<a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/hf.py#L83-L114"><code>HFLensModel.__init__()</code></a>（由 <code>from_hf()</code> 调用）会原地把模型切到 <code>eval()</code> 并冻结全部参数梯度，实际工程中应单独准备一份分析用模型实例。</p>
+
+          <details>
+            <summary>展开看源码细节：拟合开销、checkpoint 格式与断点续跑校验</summary>
+            <p>使用现成 lens 做读数只需一次前向传播；从头拟合则需要白盒激活和梯度访问。根据 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L11-L21"><code>fitting.py</code> 模块说明</a>，每条校准 prompt 需要 1 次前向与 <code>ceil(d_model / dim_batch)</code> 次反向传播；调大 <code>dim_batch</code> 会换来更高并行度与显存占用，总反向计算量保持不变。</p>
+            <p>训练中途保存的 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/fitting.py#L279-L327">拟合 checkpoint</a> 存的是累计和 <code>jacobian_sum</code> 与进度索引 <code>next_idx</code>；全部完成后需要通过 <a href="https://github.com/anthropics/jacobian-lens/blob/581d398613e5602a5af361e1c34d3a92ea82ba8e/jlens/lens.py#L52-L79"><code>lens.save()</code></a> 导出以 fp16 保存平均矩阵 <code>J</code> 的最终文件，供 <code>JacobianLens.load()</code> 读取。断点恢复会核对层索引与 <code>skip_first</code> 等配置，实验复现时还需外部固定模型版本、语料内容与遍历顺序。</p>
+          </details>
 
           <h2>八、来源与复现</h2>
           <ul>
