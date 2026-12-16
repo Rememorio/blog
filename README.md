@@ -15,6 +15,7 @@ and GitHub Pages.
 | Area | Description | Entry points |
 | --- | --- | --- |
 | Blog home | Language gateway and bilingual home pages. | [Gateway](https://rememorio.github.io/blog/) / [中文](https://rememorio.github.io/blog/zh/) / [English](https://rememorio.github.io/blog/en/) |
+| Skydive and Real-Time Agents | A bilingual three-part series following one slide edit through user takeover, response latency and recovery after a disconnect. | [Gateway](https://rememorio.github.io/blog/skydive/) / [中文](https://rememorio.github.io/blog/skydive/zh/) / [English](https://rememorio.github.io/blog/skydive/en/) |
 | Go from Request to Production | Bilingual source-reading series that follows one HTTP request through Go language semantics, `net/http`, the runtime, the kernel boundary, production diagnostics, and version-upgrade boundaries. | [Gateway](https://rememorio.github.io/blog/go-runtime/) / [中文](https://rememorio.github.io/blog/go-runtime/zh/) / [English](https://rememorio.github.io/blog/go-runtime/en/) |
 | AI Engineering | Nine-part bilingual engineering route: Codex, Symphony, and Evals foundations; always-on personal agents uniting Anthropic’s five primitives with Muse/Dots documentation and latest nanoMuse/OpenDots (now in OpenBot) source; then bounded judgments, confidence, handoffs, and validation through Jev and TypeSafe’s public SDK. | [Gateway](https://rememorio.github.io/blog/ai-engineering/) / [中文](https://rememorio.github.io/blog/ai-engineering/zh/) / [English](https://rememorio.github.io/blog/ai-engineering/en/) |
 | Jev and Context Compaction | Standalone bilingual article explaining Noul, Choice, Score, confidence, and the judging input, thresholds, reconstruction, and evaluation of fast-jev-compaction. | [Gateway](https://rememorio.github.io/blog/jev-compaction/) / [中文](https://rememorio.github.io/blog/jev-compaction/zh/) / [English](https://rememorio.github.io/blog/jev-compaction/en/) |
@@ -40,6 +41,11 @@ stay stable as new essays are added.
 ├── index.html                  # Site language gateway
 ├── zh/                         # Chinese blog home
 ├── en/                         # English blog home
+├── skydive/                    # Skydive and Real-Time Agents series
+│   ├── index.html              # Series language gateway
+│   ├── assets/                 # Shared language-neutral figures
+│   ├── zh/                     # Chinese index and articles
+│   └── en/                     # English index and articles
 ├── go-runtime/                 # Go from Request to Production series
 │   ├── index.html              # Series language gateway
 │   ├── examples/fetchd/        # Continuous standard-library example
