@@ -6,13 +6,13 @@
     <title>从 Rollout 档案重建会话与分叉 | Codex 源码阅读（十）</title>
     <meta
       name="description"
-      content="沿 openai/codex 源码拆解 Rollout 追加写入、带恢复重试的落盘队列、压缩检查点边界、倒序扫描加正序重放、旧撤回记录兼容以及复制与引用两种分叉持久化。"
+      content="从一次带截图的调试任务看 Codex 怎样写入 Rollout、定位压缩检查点、读取引用的图片与父线程历史，再恢复会话或建立分叉。"
     />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="从 Rollout 档案重建会话与分叉" />
     <meta
       property="og:description"
-      content="关掉终端第二天再回来，Codex 怎样从按时间追加的 Rollout JSONL 档案原样重建模型历史、环境基线、配置与分叉。"
+      content="Codex 如何从 Rollout 重建对话与环境，哪些分叉和图片需要额外读取，怎样判断备份是否完整。"
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/rollout-recovery-map.png" />
@@ -224,33 +224,33 @@
             <p class="eyebrow">Codex 源码阅读 · 第十篇</p>
             <h1>从 Rollout 档案重建会话与分叉</h1>
             <p class="lead">
-              修一个复杂 bug 修到一半合上电脑，第二天重新打开终端恢复会话，或者从第三轮分叉出另一套方案时，
-              Codex 要找回屏幕上的聊天文字，还要找回模型看过的工具结果、压缩后的新基座、当时的工作目录和权限配置。
-              这一切全靠按时间追加的 Rollout JSONL 档案支撑。
+              调试到一半，你把失败截图发给 Codex，第二天又从第三轮分叉，试另一种修法。
+              新线程怎样找回当时的对话、工具结果、工作目录和权限设置？
+              Codex 从 Rollout 档案里寻找可用的检查点，按需读取父线程历史和单独保存的图片，再重放后续记录。
             </p>
             <div class="meta-line">
               <span>系列 10 / 13</span>
               <span>主题：持久化与会话恢复</span>
-              <span>快照：openai/codex@8727186a0a</span>
+              <span>快照：openai/codex@cfbdbdcc4a</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/rollout-recovery-map.png"
                 alt="Codex rollout recovery，展示 append-only JSONL、reverse scan、replay suffix、model history、context baseline 和 resume fork 输出"
               />
-              <figcaption>存储层先按检查点有界倒序读取，core 再按历史模式锁定边界，先倒序收集幸存尾部状态，再正序重放模型历史。</figcaption>
+              <figcaption>找到可用的压缩检查点后，Core 倒序查找仍然生效的设置，再按原顺序重放模型历史。没有完整检查点时，读取范围会扩展到文件开头。</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
             <p>
-              重启后想让助手无缝接着干活，程序必须同时对齐四块状态：界面要还原的展示事件、下一轮模型要读的有序输入、当前工作目录与权限基线，以及会话 ID 与分叉谱系。
-              把这四块按时间顺序记成带类型的 JSONL 事实流，就是 Codex 的 Rollout 档案。
+              恢复会话时，界面要还原展示事件，模型要接着读有序的消息和工具结果。执行下一次命令还需要工作目录和权限配置。
+              Rollout 用带类型的 JSONL 记录串起这些状态。分叉可以直接复制旧记录，也可以用引用指向父线程中的一段历史。
             </p>
 
             <div class="reading-contract">
               <p>
-                <strong>这篇帮你搞清什么：</strong><code>RolloutItem</code> 记录哪些关键事实；
+                <strong>阅读主线</strong>　<code>RolloutItem</code> 记录哪些关键事实；
                 后台写入器怎样排队落盘并在 I/O 失败后自动重连重试；
                 恢复与分叉怎样统一通过 <code>InitialHistory</code> 进入重建；
                 为什么重建算法要先选压缩检查点、倒序扫尾部、再正序重放；以及复制分叉与引用分叉的区别。
@@ -259,19 +259,19 @@
 
             <div class="evidence-note">
               <p>
-                <strong>源码快照：</strong>核对自
-                <a href="https://github.com/openai/codex/tree/8727186a0a0e097f5e4496ba830f5d59c235b88c"><code>openai/codex@8727186a0a</code></a>（2026-11-26）。
+                <strong>源码版本</strong>
+                <a href="https://github.com/openai/codex/tree/cfbdbdcc4a6308425c91e70d30fca332f1bdd530"><code>openai/codex@cfbdbdcc4a</code></a>（2026-12-28）。
                 覆盖 history crate 档案结构、<code>RolloutRecorder</code> 写入与恢复、<code>ModelContextScan</code>、<code>rollout_reconstruction</code> 与 <code>ForkPersistence</code>。
               </p>
             </div>
 
             <h2>一、Rollout 档案里存了哪些事实</h2>
             <p>
-              <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L424-L449"><code>RolloutItem</code></a> 定义在 history crate 里，按用途把持久化数据分成清晰的类型：
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L476-L501"><code>RolloutItem</code></a> 定义在 history crate 里，按用途把持久化数据分成清晰的类型：
               <code>SessionMeta</code> 记会话身份和来源，<code>ResponseItem</code> 记模型对话与工具输入输出，<code>Compacted</code> 记压缩替换基座，<code>TurnContext</code> 与 <code>WorldState</code> 记配置和环境快照/补丁，<code>EventMsg</code> 记供客户端重放的运行时事件，此外还包含 <code>TokenUsageRecord</code>、<code>RetainedContext</code>、代理间通信和实时展示项。
             </p>
             <p>
-              落盘时，每行用 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L672-L678"><code>RolloutLine</code></a> 裹上 <code>timestamp</code> 和可选 <code>ordinal</code>，展开顶层 <code>type</code> 与 <code>payload</code>（<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/rollout_payload.rs#L51-L95"><code>RolloutItemWire</code></a> 可在 <code>ResponseItem</code> 旁保留独立 <code>metadata</code>）：
+              落盘时，每行用 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L726-L732"><code>RolloutLine</code></a> 裹上 <code>timestamp</code> 和可选 <code>ordinal</code>，展开顶层 <code>type</code> 与 <code>payload</code>（<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/rollout_payload.rs#L51-L95"><code>RolloutItemWire</code></a> 可在 <code>ResponseItem</code> 旁保留独立 <code>metadata</code>）：
             </p>
 
             <figure class="shape-example">
@@ -283,44 +283,47 @@
             </figure>
 
             <p>
-              其中 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L593-L613"><code>CompactedItem</code></a> 是长会话的锚点：它保存 <code>replacement_history</code>、保留上下文、窗口编号 <code>window_number</code>、最新用量，以及包含上轮设置的 <code>resume_metadata</code>。
-              每次压缩成功落盘后，运行时还会紧接着写一份完整的 <code>WorldState</code> 与 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/protocol/src/protocol.rs#L3728-L3768"><code>TurnContextItem</code></a>（<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L4435-L4459"><code>commit_world_state</code></a>），把历史基座与环境基线绑在一起。
+              其中 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L647-L667"><code>CompactedItem</code></a> 是长会话的锚点：它保存 <code>replacement_history</code>、保留上下文、窗口编号 <code>window_number</code>、最新用量，以及包含上轮设置的 <code>resume_metadata</code>。
+              每次压缩成功落盘后，运行时还会紧接着写一份完整的 <code>WorldState</code> 与 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/protocol/src/protocol.rs#L3836-L3876"><code>TurnContextItem</code></a>（<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4857-L4872"><code>commit_world_state</code></a>），把历史基座与环境基线绑在一起。
+            </p>
+            <p>
+              假设这次报错附了一张截图，备份时就得先看图片保存在哪里。本地分页历史可以开启 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/features/src/lib.rs#L1813-L1819"><code>rollout_image_blobs</code></a>，默认关闭。开启后，符合条件的图片会<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/images.rs#L101-L174">单独存入 SQLite</a>，相同内容只存一份，JSONL 记录引用。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/image_rollout.rs#L707-L762">恢复测试</a>覆盖了中途关闭此开关的情形，旧引用仍会被解析。只复制 JSONL 可能丢掉截图。遇到有效引用指向的<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/images_tests.rs#L235-L269">图片缺失</a>时，恢复出的用户消息会带上 <code>[image unavailable]</code>，用户消息中的图片引用格式损坏则会报错。
             </p>
 
             <h2>二、后台写入器：先入队、延迟建文件、失败自恢复</h2>
             <p>
-              <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L888-L996"><code>RolloutRecorder::new</code></a> 把新建与恢复分开处理：
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L947-L1045"><code>RolloutRecorder::new</code></a> 把新建与恢复分开处理：
               新会话先算好路径，但可以等到显式调用 <code>persist()</code> 才真正建文件，避免短命临时会话白占磁盘；恢复会话则直接以追加模式打开旧档案。
             </p>
             <p>
-              写入动作统一发往后台 writer 任务：<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1071-L1125"><code>record_canonical_items</code></a> 把记录排进 <code>pending_items</code>，只有成功落入文件的前缀才会出队。
-              遇到 I/O 报错时，<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1782-L1835"><code>write_pending_with_recovery</code></a> 丢弃坏句柄进入恢复态，重新打开文件并重放未写完的后缀；调用 <code>flush()</code> 会等待前置写入完成，当存在 <code>realtime_sync_pending</code> 标记时还会额外执行 <code>sync_data()</code> 并在 Unix 上同步新建父目录。
+              写入动作统一发往后台 writer 任务：<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207"><code>record_canonical_items</code></a> 把记录排进 <code>pending_items</code>，只有成功落入文件的前缀才会出队。
+              遇到 I/O 报错时，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L2042-L2095"><code>write_pending_with_recovery</code></a> 丢弃坏句柄进入恢复态，重新打开文件并重放未写完的后缀；调用 <code>flush()</code> 会等待前置写入完成，当存在 <code>realtime_sync_pending</code> 标记时还会额外执行 <code>sync_data()</code> 并在 Unix 上同步新建父目录。
             </p>
 
             <h2>三、三步重建：锁定检查点 → 倒序收尾 → 正序重放</h2>
             <p>
-              无论是新开、清空、恢复还是分叉，会话启动都先收口到 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L691-L696"><code>InitialHistory</code></a>（<code>New</code> / <code>Cleared</code> / <code>Resumed</code> / <code>Forked</code>）。
-              新建和清空把初始上下文推迟到第一轮真实请求；恢复与分叉则在 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L2028-L2154"><code>apply_rollout_reconstruction</code></a> 里分三步还原现场：
+              无论是新开、清空、恢复还是分叉，会话启动都先收口到 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L745-L750"><code>InitialHistory</code></a>（<code>New</code> / <code>Cleared</code> / <code>Resumed</code> / <code>Forked</code>）。
+              新建和清空把初始上下文推迟到第一轮真实请求；恢复与分叉则在 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L2273-L2408"><code>apply_rollout_reconstruction</code></a> 里分三步还原现场：
             </p>
 
             <ol>
-              <li><strong>存储层先截出最新压缩边界：</strong><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/model_context.rs#L25-L59"><code>ModelContextScan</code></a> 从文件末尾倒着读，一旦碰到同时带 <code>replacement_history</code> 和 <code>window_number</code> 的最新 <code>Compacted</code> 就停下，按时间正序返回这段后缀；缺少任一字段则继续读到文件头。</li>
-              <li><strong>core 确认边界并倒序扫描尾部状态：</strong><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93"><code>select_input_compaction</code></a> 核对历史模式与 <code>resume_metadata</code> 条件；接着 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365"><code>reconstruct_rollout</code></a> 倒序扫过选中尾部，找出真正幸存回合的配置、引用上下文、窗口号与 <code>WorldState</code> 列表，并按 <code>turn_id</code> 区分迟到的 <code>TurnComplete</code>。</li>
-              <li><strong>正序重放建立模型历史与世界状态：</strong><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">正序重放循环</a>先用 <code>replacement_history</code> 铺好 <code>ContextManager</code> 底座，再逐条追加 <code>ResponseItem</code>、代理间消息与保留上下文，最后把收集到的 <code>WorldState</code> 快照与 merge patch 按时间顺序应用到位。</li>
+              <li><strong>存储层先截出最新压缩边界：</strong><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/model_context.rs#L33-L67"><code>ModelContextScan</code></a> 从文件末尾倒着读，一旦碰到同时带 <code>replacement_history</code> 和 <code>window_number</code> 的最新 <code>Compacted</code> 就停下，按时间正序返回这段后缀；缺少任一字段则继续读到文件头。</li>
+              <li><strong>core 确认边界并倒序扫描尾部状态：</strong><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93"><code>select_input_compaction</code></a> 核对历史模式与 <code>resume_metadata</code> 条件；接着 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365"><code>reconstruct_rollout</code></a> 倒序扫过选中尾部，找出真正幸存回合的配置、引用上下文、窗口号与 <code>WorldState</code> 列表，并按 <code>turn_id</code> 区分迟到的 <code>TurnComplete</code>。</li>
+              <li><strong>正序重放建立模型历史与世界状态：</strong><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">正序重放循环</a>先用 <code>replacement_history</code> 铺好 <code>ContextManager</code> 底座，再逐条追加 <code>ResponseItem</code>、代理间消息与保留上下文，最后把收集到的 <code>WorldState</code> 快照与 merge patch 按时间顺序应用到位。</li>
             </ol>
 
             <details>
               <summary>展开看细节：旧 <code>ThreadRolledBack</code> 兼容与两种分叉持久化</summary>
               <ul>
-                <li><strong>历史撤回记录兼容：</strong>当前提交协议已移除主动撤回操作，但读取旧档案遇到 <code>EventMsg::ThreadRolledBack</code> 时，重放逻辑仍调用 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/context_manager/history.rs#L1106-L1213"><code>drop_last_n_user_turns</code></a> 裁掉最近 N 个真实用户回合（系统注入的上下文片段和独立任务不消耗计数）。</li>
-                <li><strong>恢复与分叉的谱系差异：</strong><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1656-L1683"><code>resume_thread_with_history</code></a> 沿用旧线程 ID；分叉则创建新 ID 并记录 <code>forked_from_thread_id</code>。在 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1905-L1955"><code>thread_manager.rs</code></a> 中，普通分叉采用 <code>ForkPersistence::Copied</code> 复制历史，而预备分页分叉（<code>fork_prepared_thread</code>）采用 <code>ForkPersistence::Referenced</code> 记录父历史基准 <code>history_base</code> 与继承条数，子档案无需整份重写父 JSONL。</li>
-                <li><strong>衔接第九篇 Prompt Cache：</strong><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335">集成测试</a>直接验证压缩后的模型可见前缀在恢复与分叉之后保持一致，让恢复出来的下一轮请求继续复用稳定前缀。</li>
+                <li><strong>历史撤回记录兼容：</strong>当前提交协议已移除主动撤回操作，但读取旧档案遇到 <code>EventMsg::ThreadRolledBack</code> 时，重放逻辑仍调用 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/context_manager/history.rs#L1214-L1321"><code>drop_last_n_user_turns</code></a> 裁掉最近 N 个真实用户回合（系统注入的上下文片段和独立任务不消耗计数）。</li>
+                <li><strong>恢复与分叉的谱系差异：</strong><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L1882-L1909"><code>resume_thread_with_history</code></a> 沿用旧线程 ID；分叉则创建新 ID 并记录 <code>forked_from_thread_id</code>。在 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L2119-L2170"><code>thread_manager.rs</code></a> 中，普通分叉采用 <code>ForkPersistence::Copied</code> 复制历史，而预备分页分叉（<code>fork_prepared_thread</code>）采用 <code>ForkPersistence::Referenced</code> 记录父历史基准 <code>history_base</code> 与继承条数，子档案无需整份重写父 JSONL。</li>
+                <li><strong>衔接第九篇 Prompt Cache：</strong><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335">集成测试</a>直接验证压缩后的模型可见前缀在恢复与分叉之后保持一致，让恢复出来的下一轮请求继续复用稳定前缀。</li>
               </ul>
             </details>
 
             <div class="note key-point">
               <p>
-                <strong>一句总结：</strong>长生命周期的 Agent 要把运行过程记成可重放的带类型事实流——用 <code>CompactedItem</code> 划出检查点，用倒序扫描收拢幸存配置，用正序重放对齐模型历史与世界状态，重启恢复和开新分叉就能共用同一套严谨逻辑。
+                <strong>恢复会话时先找到有效的检查点。</strong>从末尾往前找，能确定哪些设置仍然生效。从检查点向后重放，才能按原顺序还原消息、工具结果和环境变化。分叉也复用这套重建逻辑，随后用新的线程 ID 继续记录。
               </p>
             </div>
 
@@ -337,25 +340,25 @@
 
             <h2 id="sources">参考源码</h2>
             <ul class="source-list">
-              <li><a href="https://github.com/openai/codex/tree/8727186a0a0e097f5e4496ba830f5d59c235b88c">openai/codex · 8727186a0a</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L424-L449">RolloutItem 枚举定义</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L593-L613">CompactedItem 检查点结构</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L672-L696">RolloutLine 与 InitialHistory</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/rollout_payload.rs#L51-L95">RolloutItemWire 线格式</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/protocol/src/protocol.rs#L3728-L3768">TurnContextItem 恢复配置</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L888-L996">RolloutRecorder::new 创建与追加</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1071-L1125">record_canonical_items / persist / flush</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1782-L1835">writer flush、同步与错误重试</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/model_context.rs#L25-L59">ModelContextScan 有界倒序读取</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L1831-L2154">record_initial_history 与 apply_rollout_reconstruction</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L4435-L4459">commit_world_state 基线落盘</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93">select_input_compaction 边界选择</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365">reconstruct_rollout 倒序扫描</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">正序重放与 WorldState 合并</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/context_manager/history.rs#L1106-L1213">drop_last_n_user_turns 旧撤回兼容</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1656-L1683">resume_thread_with_history</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1905-L1955">Copied 与 Referenced 分叉持久化</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335">测试：compact / resume / fork 前缀保持</a></li>
+              <li><a href="https://github.com/openai/codex/tree/cfbdbdcc4a6308425c91e70d30fca332f1bdd530">openai/codex · cfbdbdcc4a</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L476-L501">RolloutItem 枚举定义</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L647-L667">CompactedItem 检查点结构</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L726-L750">RolloutLine 与 InitialHistory</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/rollout_payload.rs#L51-L95">RolloutItemWire 线格式</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/protocol/src/protocol.rs#L3836-L3876">TurnContextItem 恢复配置</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L947-L1045">RolloutRecorder::new 创建与追加</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207">record_canonical_items / persist / flush</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L2042-L2095">writer flush、同步与错误重试</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/model_context.rs#L33-L67">ModelContextScan 有界倒序读取</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L2072-L2408">record_initial_history 与 apply_rollout_reconstruction</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4857-L4872">commit_world_state 基线落盘</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93">select_input_compaction 边界选择</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365">reconstruct_rollout 倒序扫描</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">正序重放与 WorldState 合并</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/context_manager/history.rs#L1214-L1321">drop_last_n_user_turns 旧撤回兼容</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L1882-L1909">resume_thread_with_history</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L2119-L2170">Copied 与 Referenced 分叉持久化</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335">测试：compact / resume / fork 前缀保持</a></li>
             </ul>
           </section>
         </article>

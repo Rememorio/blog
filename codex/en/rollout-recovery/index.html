@@ -6,13 +6,13 @@
     <title>Rebuilding Sessions and Forks from Rollout Records | Codex Source Notes (Part 10)</title>
     <meta
       name="description"
-      content="Walk through openai/codex rollout persistence: typed JSONL records, background writer recovery, compaction checkpoints, backward scan plus forward replay, legacy rollback markers, and copied vs. referenced forks."
+      content="Follow a debugging session with a screenshot through Codex rollout writes, compaction checkpoints, image references, inherited history, resume and fork."
     />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="Rebuilding Sessions and Forks from Rollout Records" />
     <meta
       property="og:description"
-      content="See how Codex rebuilds model history, context baselines, settings, and forked threads from append-only Rollout JSONL archives."
+      content="How Codex rebuilds conversation and environment state from rollout records, when it needs separate images or parent history, and what to include in a backup."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/rollout-recovery-map.png" />
@@ -224,27 +224,27 @@
             <p class="eyebrow">Codex Source Notes · Part 10</p>
             <h1>Rebuilding Sessions and Forks from Rollout Records</h1>
             <p class="lead">
-              Close the terminal halfway through debugging, resume the thread tomorrow, or fork an alternate fix from turn three:
-              Codex must restore model-visible tool outputs, compaction checkpoints, working directory and permissions, and client events—all from an append-only Rollout JSONL log.
+              You send Codex a screenshot of a failing test and fork from the third turn the next morning to try another fix. How does the new thread recover the messages, tool results, working directory and permissions?
+              Codex looks for a usable checkpoint in the rollout, reads parent history and separately stored images as needed, then replays subsequent records.
             </p>
             <div class="meta-line">
               <span>Series 10 / 13</span>
               <span>Topic: persistence &amp; recovery</span>
-              <span>Snapshot: openai/codex@8727186a0a</span>
+              <span>Snapshot: openai/codex@cfbdbdcc4a</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/rollout-recovery-map.png"
                 alt="Codex rollout recovery showing append-only JSONL, reverse scan, replay suffix, model history, context baseline, and resume fork output"
               />
-              <figcaption>Storage reads backward to a valid compaction checkpoint, core selects the recovery boundary, scans tail state backward, and replays model history forward.</figcaption>
+              <figcaption>From a usable checkpoint, Core scans backward for settings that still apply and replays model history forward. If no checkpoint is complete, the scan extends to the start of the file.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
             <p>
-              Continuing a thread after process exit requires four aligned pieces: visible client events, ordered model history, the active context and permission baseline, and thread identity or fork lineage.
-              Codex persists all four as a single chronological stream of typed JSONL records called a rollout.
+              The client needs display events, the model needs ordered messages and tool results, and the next command needs the working directory and permissions.
+              A rollout links these states through typed JSONL records. A fork can copy the prior records or reference a segment of its parent’s history.
             </p>
 
             <div class="reading-contract">
@@ -258,19 +258,19 @@
 
             <div class="evidence-note">
               <p>
-                <strong>Source snapshot:</strong> Verified against
-                <a href="https://github.com/openai/codex/tree/8727186a0a0e097f5e4496ba830f5d59c235b88c"><code>openai/codex@8727186a0a</code></a> (2026-11-26).
+                <strong>Source version</strong>
+                <a href="https://github.com/openai/codex/tree/cfbdbdcc4a6308425c91e70d30fca332f1bdd530"><code>openai/codex@cfbdbdcc4a</code></a> (2026-12-28).
                 Covers the history crate schema, <code>RolloutRecorder</code>, <code>ModelContextScan</code>, <code>rollout_reconstruction</code>, and <code>ForkPersistence</code>.
               </p>
             </div>
 
             <h2>1. What a Rollout Archive Records</h2>
             <p>
-              <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L424-L449"><code>RolloutItem</code></a> in the history crate separates each persisted concern:
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L476-L501"><code>RolloutItem</code></a> in the history crate separates each persisted concern:
               <code>SessionMeta</code> stores identity and lineage, <code>ResponseItem</code> stores model messages and tool calls/outputs, <code>Compacted</code> stores replacement history checkpoints, <code>TurnContext</code> and <code>WorldState</code> store configuration and environment snapshots/patches, and <code>EventMsg</code> preserves client-facing facts alongside usage, retained context, inter-agent messages, and realtime display items.
             </p>
             <p>
-              Each JSONL line wraps an item in <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L672-L678"><code>RolloutLine</code></a> with <code>timestamp</code>, optional <code>ordinal</code>, and top-level <code>type</code>/<code>payload</code> (<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/rollout_payload.rs#L51-L95"><code>RolloutItemWire</code></a> keeps optional <code>metadata</code> beside <code>ResponseItem</code>):
+              Each JSONL line wraps an item in <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L726-L732"><code>RolloutLine</code></a> with <code>timestamp</code>, optional <code>ordinal</code>, and top-level <code>type</code>/<code>payload</code> (<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/rollout_payload.rs#L51-L95"><code>RolloutItemWire</code></a> keeps optional <code>metadata</code> beside <code>ResponseItem</code>):
             </p>
 
             <figure class="shape-example">
@@ -282,44 +282,47 @@
             </figure>
 
             <p>
-              <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L593-L613"><code>CompactedItem</code></a> anchors long sessions with <code>replacement_history</code>, retained context, <code>window_number</code>, latest token usage, and <code>resume_metadata</code> (storing prior turn settings and attribution).
-              After compaction commits, Codex records a full <code>WorldState</code> and <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/protocol/src/protocol.rs#L3728-L3768"><code>TurnContextItem</code></a> (<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L4435-L4459"><code>commit_world_state</code></a>), keeping history and environment baselines aligned.
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L647-L667"><code>CompactedItem</code></a> anchors long sessions with <code>replacement_history</code>, retained context, <code>window_number</code>, latest token usage, and <code>resume_metadata</code> (storing prior turn settings and attribution).
+              After compaction commits, Codex records a full <code>WorldState</code> and <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/protocol/src/protocol.rs#L3836-L3876"><code>TurnContextItem</code></a> (<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4857-L4872"><code>commit_world_state</code></a>), keeping history and environment baselines aligned.
+            </p>
+            <p>
+              Suppose a bug report includes a screenshot. Before backing it up, check where the pixels live. Local paginated history can use <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/features/src/lib.rs#L1813-L1819"><code>rollout_image_blobs</code></a>, which is off by default. It keeps eligible images <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/images.rs#L101-L174">in a separate SQLite store</a>, deduplicates identical content and writes references into JSONL. The <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/image_rollout.rs#L707-L762">resume test</a> shows that switching the feature off later still allows old references to resolve. Copying JSONL alone can lose the picture. <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/images_tests.rs#L235-L269">Missing images</a> behind valid references become <code>[image unavailable]</code> in user messages. A malformed image reference in a user message produces an error.
             </p>
 
             <h2>2. Queued Background Writer with Error Recovery</h2>
             <p>
-              <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L888-L996"><code>RolloutRecorder::new</code></a> defers file creation for fresh sessions until <code>persist()</code> runs, keeping ephemeral sessions off disk, while resumed sessions open the existing log immediately in append mode.
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L947-L1045"><code>RolloutRecorder::new</code></a> defers file creation for fresh sessions until <code>persist()</code> runs, keeping ephemeral sessions off disk, while resumed sessions open the existing log immediately in append mode.
             </p>
             <p>
-              <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1071-L1125"><code>record_canonical_items</code></a> enqueues items onto a background writer task; only the successfully written prefix leaves <code>pending_items</code>.
-              On I/O failure, <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1782-L1835"><code>write_pending_with_recovery</code></a> drops the broken handle, reopens the file, and retries the unwritten suffix.
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207"><code>record_canonical_items</code></a> enqueues items onto a background writer task; only the successfully written prefix leaves <code>pending_items</code>.
+              On I/O failure, <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L2042-L2095"><code>write_pending_with_recovery</code></a> drops the broken handle, reopens the file, and retries the unwritten suffix.
               Calling <code>flush()</code> waits for prior file writes to finish; when <code>realtime_sync_pending</code> is set, it also runs <code>sync_data()</code> and syncs newly created Unix parent directories.
             </p>
 
             <h2>3. Three-Step Reconstruction: Checkpoint, Reverse Scan, Forward Replay</h2>
             <p>
-              Session startup normalizes all entry points into <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L691-L696"><code>InitialHistory</code></a> (<code>New</code>, <code>Cleared</code>, <code>Resumed</code>, or <code>Forked</code>).
-              Resumed and forked sessions enter <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L2028-L2154"><code>apply_rollout_reconstruction</code></a> and run three stages:
+              Session startup normalizes all entry points into <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L745-L750"><code>InitialHistory</code></a> (<code>New</code>, <code>Cleared</code>, <code>Resumed</code>, or <code>Forked</code>).
+              Resumed and forked sessions enter <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L2273-L2408"><code>apply_rollout_reconstruction</code></a> and run three stages:
             </p>
 
             <ol>
-              <li><strong>Bounded storage scan:</strong> <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/model_context.rs#L25-L59"><code>ModelContextScan</code></a> reads newest-to-oldest and stops at the latest <code>Compacted</code> carrying both <code>replacement_history</code> and <code>window_number</code>, returning the collected slice in chronological order (or reading back to the start if incomplete).</li>
-              <li><strong>Boundary selection &amp; backward tail scan:</strong> <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93"><code>select_input_compaction</code></a> validates history mode and <code>resume_metadata</code>. <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365"><code>reconstruct_rollout</code></a> then scans the suffix backward to gather surviving settings, reference context, window identity, and <code>WorldState</code> items, matching late <code>TurnComplete</code> events by <code>turn_id</code>.</li>
-              <li><strong>Forward history &amp; WorldState replay:</strong> The <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">forward loop</a> seeds <code>ContextManager</code> from <code>replacement_history</code>, appends surviving response items, inter-agent communications, and retained context, and applies collected <code>WorldState</code> snapshots and merge patches chronologically.</li>
+              <li><strong>Bounded storage scan:</strong> <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/model_context.rs#L33-L67"><code>ModelContextScan</code></a> reads newest-to-oldest and stops at the latest <code>Compacted</code> carrying both <code>replacement_history</code> and <code>window_number</code>, returning the collected slice in chronological order (or reading back to the start if incomplete).</li>
+              <li><strong>Boundary selection &amp; backward tail scan:</strong> <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93"><code>select_input_compaction</code></a> validates history mode and <code>resume_metadata</code>. <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365"><code>reconstruct_rollout</code></a> then scans the suffix backward to gather surviving settings, reference context, window identity, and <code>WorldState</code> items, matching late <code>TurnComplete</code> events by <code>turn_id</code>.</li>
+              <li><strong>Forward history &amp; WorldState replay:</strong> The <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">forward loop</a> seeds <code>ContextManager</code> from <code>replacement_history</code>, appends surviving response items, inter-agent communications, and retained context, and applies collected <code>WorldState</code> snapshots and merge patches chronologically.</li>
             </ol>
 
             <details>
               <summary>Source details: legacy rollback compatibility and copied vs. referenced forks</summary>
               <ul>
-                <li><strong>Legacy <code>ThreadRolledBack</code> records:</strong> Active protocol submissions omit rollback commands, while replay still honors historical <code>EventMsg::ThreadRolledBack</code> markers via <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/context_manager/history.rs#L1106-L1213"><code>drop_last_n_user_turns</code></a>, trimming only real user turns and ignoring contextual fragments or standalone tasks.</li>
-                <li><strong>Copied vs. referenced forks:</strong> <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1656-L1683"><code>resume_thread_with_history</code></a> keeps the existing thread ID, while forks mint a new ID with <code>forked_from_thread_id</code>. In <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1905-L1955"><code>thread_manager.rs</code></a>, ordinary forks use <code>ForkPersistence::Copied</code>, whereas prepared paginated forks (<code>fork_prepared_thread</code>) use <code>ForkPersistence::Referenced</code> with <code>history_base</code> and inherited item count, avoiding duplicating the parent's full JSONL file.</li>
-                <li><strong>Prompt-cache continuity:</strong> <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335"><code>compact_resume_fork.rs</code></a> verifies that compacted model-visible prefixes stay aligned across both resume and fork.</li>
+                <li><strong>Legacy <code>ThreadRolledBack</code> records:</strong> Active protocol submissions omit rollback commands, while replay still honors historical <code>EventMsg::ThreadRolledBack</code> markers via <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/context_manager/history.rs#L1214-L1321"><code>drop_last_n_user_turns</code></a>, trimming only real user turns and ignoring contextual fragments or standalone tasks.</li>
+                <li><strong>Copied vs. referenced forks:</strong> <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L1882-L1909"><code>resume_thread_with_history</code></a> keeps the existing thread ID, while forks mint a new ID with <code>forked_from_thread_id</code>. In <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L2119-L2170"><code>thread_manager.rs</code></a>, ordinary forks use <code>ForkPersistence::Copied</code>, whereas prepared paginated forks (<code>fork_prepared_thread</code>) use <code>ForkPersistence::Referenced</code> with <code>history_base</code> and inherited item count, avoiding duplicating the parent's full JSONL file.</li>
+                <li><strong>Prompt-cache continuity:</strong> <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335"><code>compact_resume_fork.rs</code></a> verifies that compacted model-visible prefixes stay aligned across both resume and fork.</li>
               </ul>
             </details>
 
             <div class="note key-point">
               <p>
-                <strong>Takeaway:</strong> Long-lived agents stay recoverable by logging typed, replayable facts—<code>CompactedItem</code> bounds how far back storage reads, backward scanning collects surviving settings, and forward replay restores model history and world state cleanly for both resume and fork.
+                <strong>Start recovery at a valid checkpoint.</strong> Reading backward identifies which settings still apply. Replaying forward restores messages, tool outputs and environment changes in order. A fork shares this reconstruction process and continues under a new thread ID.
               </p>
             </div>
 
@@ -336,25 +339,25 @@
 
             <h2 id="sources">Source References</h2>
             <ul class="source-list">
-              <li><a href="https://github.com/openai/codex/tree/8727186a0a0e097f5e4496ba830f5d59c235b88c">openai/codex · 8727186a0a</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L424-L449">RolloutItem enum</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L593-L613">CompactedItem checkpoint</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/lib.rs#L672-L696">RolloutLine &amp; InitialHistory</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/history/src/rollout_payload.rs#L51-L95">RolloutItemWire</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/protocol/src/protocol.rs#L3728-L3768">TurnContextItem</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L888-L996">RolloutRecorder::new</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1071-L1125">record_canonical_items / persist / flush</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1782-L1835">Writer flush, sync, and recovery retry</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/model_context.rs#L25-L59">ModelContextScan</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L1831-L2154">record_initial_history &amp; apply_rollout_reconstruction</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/mod.rs#L4435-L4459">commit_world_state</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93">select_input_compaction</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365">reconstruct_rollout reverse scan</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">Forward replay &amp; WorldState merge</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/context_manager/history.rs#L1106-L1213">drop_last_n_user_turns legacy replay</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1656-L1683">resume_thread_with_history</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/thread_manager.rs#L1905-L1955">Copied vs. Referenced fork persistence</a></li>
-              <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335">Test: compact / resume / fork prefix preservation</a></li>
+              <li><a href="https://github.com/openai/codex/tree/cfbdbdcc4a6308425c91e70d30fca332f1bdd530">openai/codex · cfbdbdcc4a</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L476-L501">RolloutItem enum</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L647-L667">CompactedItem checkpoint</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/lib.rs#L726-L750">RolloutLine &amp; InitialHistory</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/history/src/rollout_payload.rs#L51-L95">RolloutItemWire</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/protocol/src/protocol.rs#L3836-L3876">TurnContextItem</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L947-L1045">RolloutRecorder::new</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207">record_canonical_items / persist / flush</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L2042-L2095">Writer flush, sync, and recovery retry</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/model_context.rs#L33-L67">ModelContextScan</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L2072-L2408">record_initial_history &amp; apply_rollout_reconstruction</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4857-L4872">commit_world_state</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L93">select_input_compaction</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L226-L365">reconstruct_rollout reverse scan</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L563-L686">Forward replay &amp; WorldState merge</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/context_manager/history.rs#L1214-L1321">drop_last_n_user_turns legacy replay</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L1882-L1909">resume_thread_with_history</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/thread_manager.rs#L2119-L2170">Copied vs. Referenced fork persistence</a></li>
+              <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/compact_resume_fork.rs#L196-L335">Test: compact / resume / fork prefix preservation</a></li>
             </ul>
           </section>
         </article>
