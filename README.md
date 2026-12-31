@@ -9,33 +9,33 @@ update memory, and recover from failures.
 
 | 中文系列目录 | Series indexes in English |
 | --- | --- |
-| [Skydive](https://rememorio.github.io/blog/skydive/zh/) · 断线后该再点一次“导出”吗？ | [Skydive](https://rememorio.github.io/blog/skydive/en/) · Should you retry an export after a disconnect? |
-| [模型内部](https://rememorio.github.io/blog/model-internals/zh/) · 激活值能揭示哪些推理过程？ | [Model Internals](https://rememorio.github.io/blog/model-internals/en/) · What can activations reveal about reasoning? |
-| [Go Runtime](https://rememorio.github.io/blog/go-runtime/zh/) · 请求取消后，goroutine 何时退出？ | [Go Runtime](https://rememorio.github.io/blog/go-runtime/en/) · When do goroutines exit after cancellation? |
-| [AI 工程](https://rememorio.github.io/blog/ai-engineering/zh/) · 怎样验证 Agent 修好了测试？ | [AI Engineering](https://rememorio.github.io/blog/ai-engineering/en/) · How do you verify an agent’s fix for a failing test? |
-| [Agent 框架](https://rememorio.github.io/blog/agent-framework/zh/) · 谁调度工具，谁保存状态？ | [Agent Framework](https://rememorio.github.io/blog/agent-framework/en/) · Who schedules tools and saves state? |
-| [Pi Agent](https://rememorio.github.io/blog/pi-agent/zh/) · 模型能看到测试日志的哪些部分？ | [Pi Agent](https://rememorio.github.io/blog/pi-agent/en/) · How much of a test log reaches the model? |
-| [Claude Code](https://rememorio.github.io/blog/claude-code/zh/) · 重启后从哪一步继续？ | [Claude Code](https://rememorio.github.io/blog/claude-code/en/) · Where does a session resume after a restart? |
-| [Codex](https://rememorio.github.io/blog/codex/zh/) · 已批准的命令为什么仍然写不了文件？ | [Codex](https://rememorio.github.io/blog/codex/en/) · Why can the sandbox block an approved command? |
-| [OpenClaw](https://rememorio.github.io/blog/openclaw/zh/) · 新消息如何找到对应的会话？ | [OpenClaw](https://rememorio.github.io/blog/openclaw/en/) · How does a message reach the right session? |
-| [DeepSeek Harness](https://rememorio.github.io/blog/deepseek-harness/zh/) · 崩溃后重试会写两次吗？ | [DeepSeek Harness](https://rememorio.github.io/blog/deepseek-harness/en/) · Can a retry after a crash duplicate a write? |
-| [Hermes Agent](https://rememorio.github.io/blog/hermes-agent/zh/) · 如何把修复经验写成技能？ | [Hermes Agent](https://rememorio.github.io/blog/hermes-agent/en/) · How does a bug fix become a skill? |
-| [AI 视频生产](https://rememorio.github.io/blog/ai-video-production/zh/) · 进程退出后，任务如何继续？ | [AI Video Production](https://rememorio.github.io/blog/ai-video-production/en/) · How can a job survive a process failure? |
-| [Agent 记忆](https://rememorio.github.io/blog/agent-memory/zh/) · 事实变了，如何更新长期记忆？ | [Agent Memory](https://rememorio.github.io/blog/agent-memory/en/) · How do you update memory when facts change? |
-| [Agent 自进化](https://rememorio.github.io/blog/self-evolution/zh/) · SkillOpt 如何给新版技能打分？ | [Agent Self-Evolution](https://rememorio.github.io/blog/self-evolution/en/) · How does SkillOpt score a revised skill? |
+| [Skydive](https://rememorio.github.io/blog/skydive/zh/) · 重连后核对 PDF 导出结果 | [Skydive](https://rememorio.github.io/blog/skydive/en/) · Checking the PDF export after reconnecting |
+| [模型内部](https://rememorio.github.io/blog/model-internals/zh/) · 从激活值寻找推理线索 | [Model Internals](https://rememorio.github.io/blog/model-internals/en/) · Clues to model reasoning in activations |
+| [Go Runtime](https://rememorio.github.io/blog/go-runtime/zh/) · 请求取消与 goroutine 退出 | [Go Runtime](https://rememorio.github.io/blog/go-runtime/en/) · Request cancellation and goroutine exit |
+| [AI 工程](https://rememorio.github.io/blog/ai-engineering/zh/) · 用测试结果验证 Agent 的修复 | [AI Engineering](https://rememorio.github.io/blog/ai-engineering/en/) · Verifying an agent’s fix with test results |
+| [Agent 框架](https://rememorio.github.io/blog/agent-framework/zh/) · 工具调度与状态管理 | [Agent Framework](https://rememorio.github.io/blog/agent-framework/en/) · Tool scheduling and state management |
+| [Pi Agent](https://rememorio.github.io/blog/pi-agent/zh/) · 筛选发给模型的测试日志 | [Pi Agent](https://rememorio.github.io/blog/pi-agent/en/) · Filtering test logs for the model |
+| [Claude Code](https://rememorio.github.io/blog/claude-code/zh/) · 重启后的会话恢复 | [Claude Code](https://rememorio.github.io/blog/claude-code/en/) · Restoring a session after a restart |
+| [Codex](https://rememorio.github.io/blog/codex/zh/) · 命令获批后的沙箱写入限制 | [Codex](https://rememorio.github.io/blog/codex/en/) · Sandbox restrictions on file writes after command approval |
+| [OpenClaw](https://rememorio.github.io/blog/openclaw/zh/) · 新消息的会话路由 | [OpenClaw](https://rememorio.github.io/blog/openclaw/en/) · Routing incoming messages to sessions |
+| [DeepSeek Harness](https://rememorio.github.io/blog/deepseek-harness/zh/) · 崩溃恢复与重复写入风险 | [DeepSeek Harness](https://rememorio.github.io/blog/deepseek-harness/en/) · Crash recovery and the risk of duplicate writes |
+| [Hermes Agent](https://rememorio.github.io/blog/hermes-agent/zh/) · 把修复经验写成技能 | [Hermes Agent](https://rememorio.github.io/blog/hermes-agent/en/) · Turning a bug fix into a reusable skill |
+| [AI 视频生产](https://rememorio.github.io/blog/ai-video-production/zh/) · 进程退出后的任务恢复 | [AI Video Production](https://rememorio.github.io/blog/ai-video-production/en/) · Resuming a job after a process exits |
+| [Agent 记忆](https://rememorio.github.io/blog/agent-memory/zh/) · 事实变化后的长期记忆更新 | [Agent Memory](https://rememorio.github.io/blog/agent-memory/en/) · Updating long-term memory as facts change |
+| [Agent 自进化](https://rememorio.github.io/blog/self-evolution/zh/) · 用 SkillOpt 比较技能版本 | [Agent Self-Evolution](https://rememorio.github.io/blog/self-evolution/en/) · Comparing skill revisions with SkillOpt |
 
-**Botmux** · [为什么 1012 字节的消息会卡在 Codex 输入框？](https://rememorio.github.io/blog/botmux/zh/) · [Why Did a 1,012-Byte Message Get Stuck in Codex?](https://rememorio.github.io/blog/botmux/en/)
+**Botmux** · [Codex 输入框里卡住的那条 1012 字节消息](https://rememorio.github.io/blog/botmux/zh/) · [The 1,012-Byte Message Stuck in the Codex Input Box](https://rememorio.github.io/blog/botmux/en/)
 
-**Jev** · [上下文压缩时，哪些内容值得保留？](https://rememorio.github.io/blog/jev-compaction/zh/) · [What should survive context compaction?](https://rememorio.github.io/blog/jev-compaction/en/)
+**Jev** · [用 Jev 返回的两个概率裁剪工具调用记录](https://rememorio.github.io/blog/jev-compaction/zh/) · [Pruning Tool History with Two Probabilities from Jev](https://rememorio.github.io/blog/jev-compaction/en/)
 
 Claude Code 源码快照 · [Rememorio/claude-code, March 31, 2026](https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd).
 
 ## Go 实验 · Go experiments
 
-- [fetchd](./go-runtime/examples/fetchd/) · [一个 URL 写错了，其他请求还会发出吗？](https://rememorio.github.io/blog/go-runtime/zh/overview/) ·
-  [Will the server fetch any URLs if one is invalid?](https://rememorio.github.io/blog/go-runtime/en/overview/)
-- [versionlab](./go-runtime/examples/versionlab/) · [`range` 用 `:=` 和 `=` 时，闭包读到的值有什么区别？](https://rememorio.github.io/blog/go-runtime/zh/version-evolution/#loops) ·
-  [How do `:=` and `=` affect closures in a `range` loop?](https://rememorio.github.io/blog/go-runtime/en/version-evolution/#loops)
+- [fetchd](./go-runtime/examples/fetchd/) · [并发抓取前先校验整批 URL](https://rememorio.github.io/blog/go-runtime/zh/overview/) ·
+  [Validating the entire URL batch before concurrent fetches](https://rememorio.github.io/blog/go-runtime/en/overview/)
+- [versionlab](./go-runtime/examples/versionlab/) · [`range` 循环中的 `:=`、`=` 与闭包捕获](https://rememorio.github.io/blog/go-runtime/zh/version-evolution/#loops) ·
+  [Closure capture with `:=` and `=` in a `range` loop](https://rememorio.github.io/blog/go-runtime/en/version-evolution/#loops)
 
 ## Preview locally
 
