@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>多 Agent 运行时：统一激活、子会话与团队任务板 | DeepSeek Harness 源码笔记（六）</title>
-    <meta name="description" content="沿统一 startActivation、具名子 Agent、spawn/fork 预设、共享并发槽、PTC 脚本工作流、Ralph 接力与 Team 共享任务板，看清 DeepSeek Harness 的多 Agent 归属边界。" />
+    <meta name="description" content="用一次测试复查说明 DeepSeek Harness 子任务如何继承已完成步骤，怎样确认收件、等待执行和冷恢复，以及 Team 如何持久化任务归属。" />
     <meta name="theme-color" content="#fffaf0" />
     <meta property="og:title" content="多 Agent 运行时：统一激活、子会话与团队任务板" />
     <meta property="og:type" content="article" />
@@ -51,8 +51,8 @@
           <section class="article-hero">
             <p class="eyebrow">DeepSeek Harness 源码笔记 · 第六篇</p>
             <h1>多 Agent 运行时：统一激活、子会话与团队任务板</h1>
-            <p class="lead">本地派生（spawn）、分叉（fork）与外部后端共用同一套激活管理。沿着会话归属、具名路径、预设装配、共享并发槽和任务板，看清 Workflow、Ralph 与 Team 各自承担哪一层协调责任。</p>
-            <div class="meta-line"><span>系列 6 / 7</span><span>源码基线：4b399c3（2026-11-22）</span><span>主题：多 Agent 运行时</span><span>主链：后端 → 子会话 → 归属 → 协作</span></div>
+            <p class="lead">父会话读完失败日志，又查了断言所在的源文件，第三步把复查交给 reviewer。它能看到前两步吗？父级收到启动回执以后，什么时候可以提交修复？</p>
+            <div class="meta-line"><span>系列 6 / 7</span><span>源码基线：c66d095（2026-12-29）</span><span>主题：多 Agent 运行时</span><span>主链：后端 → 子会话 → 归属 → 协作</span></div>
             <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> 运行主线</a><a href="../cordis-composition/"><strong>02</strong> Cordis 装配</a><a href="../event-sourced-session/"><strong>03</strong> 事件会话</a><a href="../governed-effects/"><strong>04</strong> 副作用治理</a><a href="../compaction-reconstruction/"><strong>05</strong> 压缩与重建</a><span class="series-current"><strong>06</strong> 多 Agent</span><a href="../self-referential-runtime/"><strong>07</strong> 持久扩展</a><a href="../"><strong>路线图</strong></a></nav>
             <figure class="hero-image">
               <img src="../assets/multi-agent-runtime-map.png" alt="本地与外部子执行统一进入 startActivation，共享默认 8 个并发容量槽，清理结束后释放" />
@@ -60,57 +60,58 @@
             </figure>
           </section>
           <section class="article-body">
-            <p>把活拆给另一个 Agent 干，每次都绕不开四个问题：它能看到多少上文？跑完把结果交给谁？谁有权中途叫停它？整棵树最多同时跑几个子任务？在最新源码里，本地 <code>spawn</code>、<code>fork</code> 与外部后端（ACP、DSH SDK、Codex、Claude Code）全部收口到 <code>startActivation()</code>：运行时统一管准入、生命周期和释放，调用方按需选择自动通知父级，或者由工作流脚本自己接走结果。</p>
-            <p>整套多 Agent 体系分成四个清楚的角色：<code>ctx.subagents</code> 管子执行本身和树内通信；<code>ctx.workflowEngine</code> 把编排脚本放进沙箱进程里跑；<code>packages/team/agent-team</code> 在现有子 Agent 树上叠加一张持久共享任务板；仍留在 <code>packages/experimental/tool-ralph</code> 的 Ralph 则提供固定格式的新会话接力。</p>
+            <p>把“复查”拆成三件事就容易跟踪了。子会话保存复查员能看到的历史，一次激活（Activation）从接纳任务持续到清理完成，团队任务板记录谁负责复查。一个子会话可以先后激活多次，任务归属也能跨越这些执行。</p>
+            <p>本地 <code>spawn</code>、<code>fork</code> 和外部后端都通过 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/types.ts#L36-L74"><code>startActivation()</code></a> 启动。父级选择传递哪些历史，调用方选择由谁接收结果。</p>
 
             <div class="reading-contract">
-              <p><strong>这篇帮你搞清什么：</strong>读完以后，你能说清统一激活接口怎样区分“发给父级”与“留给调用方”；具名子 Agent 的路径规则与 <code>spawn/fork</code> 预设选择；共享 8 槽容量怎样防死锁；PTC 工作流的进程隔离边界；以及升级后的 Team 怎样复用标准子 Agent 并只管共享任务板。</p>
+              <p>下面分别看三处会影响复查结论的时点。委派时历史在哪里截断，收到消息和处理完消息各有什么记录，复查完成后任务板的修改什么时候才算持久。</p>
             </div>
 
             <div class="evidence-note">
-              <p><strong>资料基线：</strong>本文核对自提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/4b399c39a6d1479cd84ca591b4d7c88e24d38a96"><code>4b399c3</code></a>（<code>0.2.3-alpha.2</code>）。<code>agent-team</code> 已从实验目录迁入正式包路径 <code>packages/team/agent-team</code>，队员直接由标准子 Agent 承担；<code>tool-ralph</code> 留在 <code>packages/experimental/tool-ralph</code>。</p>
+              <p><strong>资料基线：</strong>本文核对自提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/c66d0951286d8351e85186dc50d660ae2703ba4c"><code>c66d095</code></a> （<code>0.4.1-alpha.1</code>），涉及本地子会话、外部执行与 Team 任务板。</p>
             </div>
 
             <h2>一、统一激活接口，按调用方选择结果去向</h2>
             <h3>1.1 本地与外部后端共用一套准入、命名与清理</h3>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/index.ts"><code>SubagentRuntime</code></a> 负责登记所有具名后端。调用 <code>startActivation({ provider, label, name?, prompt, parent, signal, delivery })</code> 会返回 <code>{ childId, name, messageId?, result, dispose }</code>。本地 <code>spawn/fork</code> 建出可续聊的持久会话，外部后端（ACP、DSH SDK、Codex、Claude Code）则单次执行完毕即结束。凡是入录目录的子执行都会获得兄弟间唯一的永久名字：根会话恒叫 <code>lead</code>，子代按斜杠拼成全名（如 <code>reviewer</code>、<code>reviewer/checker</code>），省略名字时按顺序自动分配 <code>agent-1</code>、<code>agent-2</code>，详见 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/README.md#agent-names">命名规则</a>。</p>
-            <p>结果交付方式由 <code>delivery</code> 决定：<code>'parent'</code> 让运行时在子执行收尾后给在线父级发完成通知（本地模式要求已挂载会话持久化）；<code>'caller'</code> 把结果留给工作流脚本直接 <code>await result</code>，省去父级通知和回传提示，并允许使用临时本地会话。</p>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/tool-subagent/src/index.ts"><code>tool-subagent</code></a> 只要确认运行时接纳了新激活，立刻返回 <code>started subagent &lt;name&gt;</code>，不会卡住工具调用死等子任务跑完。等子任务结束后，运行时再把最终答复通知送回父级。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/index.ts#L171-L249"><code>SubagentRuntime</code></a> 负责登记所有具名后端。调用 <code>startActivation({ provider, label, name?, prompt, parent, signal, delivery })</code> 会返回 <code>{ childId, name, messageId?, result, dispose }</code>。本地 <code>spawn/fork</code> 建出可续聊的子会话，外部后端（ACP、DSH SDK、Codex、Claude Code）则单次执行完毕即结束。凡是入录目录的子执行都会获得兄弟间唯一的永久名字：根会话恒叫 <code>lead</code>，子代按斜杠拼成全名（如 <code>reviewer</code>、<code>reviewer/checker</code>），省略名字时按顺序自动分配 <code>agent-1</code>、<code>agent-2</code>，详见 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/README.md#agent-names">命名规则</a>。</p>
+            <p>若使用 <code>delivery: 'parent'</code>，任务结束时运行时向仍在线的创建者发送完成通知，本地子会话需要持久化。插件也可以选 <code>delivery: 'caller'</code>，自行等待 <code>activation.result</code>，省去这条通知。这时本地任务可以使用临时会话。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/tool-subagent/README.md#L60-L62"><code>tool-subagent</code></a> 返回 <code>started subagent reviewer</code> 时，运行时已接纳这次激活。父级还要等<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/continuation-messages.ts#L132-L169">完成通知</a>。如果复查员结束前最后一个动作是给父级发消息，通知会省去结尾答复。这时要读上一条消息，才能看到它报告的测试结果。</p>
 
             <h3>1.2 启动前先核对委派深度、后端能力与宿主模型列表</h3>
-            <p>子会话头部记有 <code>parentSession</code> 和 <code>delegationDepth</code>。宿主默认 <code>maxDepth = 1</code>（允许根会话派直接子代，禁止子代再往下套娃），工具可单独覆盖，<code>0</code> 禁止该工具委派，<code>provider-managed</code> 则把深度控制交给外部后端。撞到深度上限时工具保持可见（维持请求缓存稳定），调用直接报错并由运行上下文提醒模型自己动手。注意直接调服务接口的入口（例如 Workflow 里的 <code>startChild</code>）自行决定要不要传 <code>maxDepth</code>，部署审查时须分别核对。</p>
-            <p>每个后端各自声明支持哪些能力：目前只有本地 <code>spawn</code> 接受独立 <code>agentPreset</code>，<code>fork</code> 和外部后端会拒绝。想让模型自主挑选子模型，需要后端支持 <code>agentOptions</code> 且工具开启 <code>modelSelection</code>（可选配 <code>modelDiscovery</code> 注册 <code>list_subagent_models</code>）。允许切换的路由白名单现在归宿主服务 <code>/model-selection-settings</code> 实时管理，改动在全进程所有运行与恢复会话的下次委派立刻生效，详见 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/tool-subagent/README.md">工具说明文档</a>。</p>
+            <p>宿主的 <code>maxDepth</code> 默认是 1，根会话可委派给直接子代。工具可以显式覆盖上限，0 禁止委派，<code>provider-managed</code> 把深度交给外部后端。达到上限时工具仍然可见，启动请求会被拒绝。</p>
+            <p>只有本地 <code>spawn</code> 支持独立预设。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/tool-subagent/README.md">工具配置</a>可用 <code>allowedAgentPresets</code> 限定模型可选的预设。网页和桌面预设默认在 spawn 上开放模型选择与发现，fork 关闭这两项。启用选择时，工具在调用当下读取宿主允许的路由；未开启自定义列表时，仅允许父级当前选中的模型及其支持的推理强度。</p>
 
             <h2>二、spawn 与 fork：历史起点和预设组合</h2>
-            <h3>2.1 spawn 从零起步，subagent fork 复制已完结回合</h3>
+            <h3>2.1 在第三步委派，复查员能看到前两步</h3>
             <figure class="hero-image">
-              <img src="../assets/spawn-fork-boundary.png" alt="Spawn 从空历史出发，subagent fork 继承父会话已完结回合；各自拥有独立作用域和预设" />
-              <figcaption>上下文切分：spawn 拿到干净空历史，subagent_fork 截取父级最近一次 turn/end 之前的完整前缀。</figcaption>
+              <img src="../assets/spawn-fork-boundary.png" alt="spawn 从新任务开始，fork 继承当前 step/start 前的读日志与查源码结果" />
+              <figcaption>同一回合中，fork 继承虚线左边的历史，发起委派的步骤留在父会话。</figcaption>
             </figure>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent-spawn-in-process/src/index.ts"><code>spawn</code></a> 不带历史种子，适合目标明确、免带长上文的独立任务；<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent-fork-in-process/src/index.ts"><code>fork</code></a> 调用 <code>completedTurnPrefix()</code> 把父会话截取到最近一条 <code>turn/end</code>，排除正在调用委派工具的当前未完成回合。这份历史只在创建瞬间拍一次快照，之后父子各自独立演化。</p>
+            <p>如果复查员只需看工作区里的补丁，选 <code>spawn</code> 并写清任务即可。若要复用日志和源码定位，选 <code>fork</code>。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/manager.ts#L369-L375">管理器</a>接纳请求时把切点固定在当前 <code>step/start</code> 之前，连步骤间的压缩记录也一并带走。第三步新收到的“只检查时区问题”、本步助手输出和工具调用都在切点之后，这条限制需要写进委派文本。</p>
+            <p>插件若在步骤外调用服务，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent-fork-in-process/README.md">子会话继承</a>截至当时的全部已记录历史。空日志没有可复制的前缀。子会话会清空继承来的待处理队列，让父级独自处理原来的输入。</p>
 
             <h3>2.2 预设决定子 Agent 的人设与工具清单</h3>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/child-agent.ts"><code>applyChildComposition()</code></a> 给每个子 Agent 搭出独立作用域。不指定 <code>agentPreset</code> 时沿用父级当前预设修订；<code>spawn</code> 显式传入预设编号时，直接挂载该预设当前最新修订（哪怕编号与父级相同也可能拿到更新版）。人设和工具过滤统一收进预设配置，旧版 <code>tool-subagent.persona</code> 与 <code>toolFilter</code> 会在加载时触发迁移报错，历史描述符里的旧字段仅保留用于冷恢复兼容。</p>
-            <p>工作目录在启动时拍下快照：相对 <code>cwd</code> 基于父级当时目录解析，省略则继承父级目录，后续续聊和冷恢复一直沿用子级自己的目录（独立目录不会自动建新 Git worktree）。权限同步拍下快照：只要装了审批服务，子 Agent 的审批策略固定锁为 <code>never</code>，显式沙箱覆盖和权限预设随之锁定，因此子 Agent 无法在自己会话里越权弹框提权。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/child-agent.ts"><code>applyChildComposition()</code></a> 给每个子 Agent 搭出独立作用域。不指定 <code>agentPreset</code> 时沿用父级当前预设修订；<code>spawn</code> 显式传入预设编号时，直接挂载该预设当前最新修订（哪怕编号与父级相同也可能拿到更新版）。人设和工具过滤统一收进预设配置，旧版 <code>tool-subagent.persona</code> 与 <code>toolFilter</code> 会在加载时触发迁移报错，历史描述符里的旧字段仅保留用于冷恢复兼容。</p>
+            <p>省略 <code>cwd</code> 就继承父级当时的工作目录，相对路径也从那里解析。若本地子会话跟随父级的执行主机，另选不同目录会报 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/types.ts#L150-L165"><code>EXEC_HOST_CWD_UNSUPPORTED</code></a>。创建子会话不会自动创建 Git worktree。装有审批服务时，子级的审批策略锁定为 <code>never</code>。</p>
 
             <h2>三、消息接纳、执行结算与 8 槽共享容量</h2>
             <h3>3.1 发布前看信号，发布后用 <code>dispose()</code> 精确停机</h3>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/types.ts"><code>SubagentActivation</code></a> 把 <code>startActivation()</code> 返回兑现定为“正式发布点”。发布前由入参 <code>signal</code> 负责取消；发布后由句柄上的 <code>dispose()</code> 停掉这一次激活，并等待它的资源清理结算。旧句柄调 <code>dispose()</code> 只作用于旧激活，不会误杀同一个子会话后来冷恢复出来的新激活。</p>
+            <p>还在等待 <code>startActivation()</code> 时，调用方可以通过传入的 <code>signal</code> 取消启动。拿到 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/types.ts#L55-L74"><code>SubagentActivation</code></a> 后，调用 <code>dispose()</code> 停止这次激活并等待资源释放。即使同一个子会话后来恢复，旧句柄也不会打断新任务。</p>
 
             <h3>3.2 可继续会话与树内直连通信</h3>
             <figure class="hero-image">
               <img src="../assets/continuable-lifecycle.png" alt="本地子会话的收件回执、驻留激活、Steer 插话、完成通知与冷恢复周期" />
               <figcaption>可续聊子会话：同一子会话在进程内最多保留一个活跃激活，空闲后可释放内存、收到新消息再冷恢复。</figcaption>
             </figure>
-            <p>本地子会话在初始任务进入收件箱后立刻返回 <code>childId</code>、<code>name</code> 和 <code>messageId</code>，此时回合可能还没开跑、日志也可能还没写盘。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/manager.ts"><code>SubagentManager</code></a> 的 <code>sendMessage()</code> 允许同棵子 Agent 树里存活的根会话和可继续成员按编号互发消息（工具层用 <code>resolveName()</code> 把名字解成会话编号）：忙着的目标在最近步骤收到 <code>Steer</code> 插话，空闲目标立刻开新回合，已离线目标则自动在树根名下冷恢复，中间创建者哪怕早已退出也照常送达。标准控制包还提供 <code>list_agents</code>、<code>wait_agent</code> 和可选的 <code>interrupt_agent</code>（限祖先打断后代）。</p>
-            <p>运行时通知里会附上子 Agent 的最终文本答复（若子 Agent 收尾前刚给父级发过一条显式消息，通知会省略重复的闭幕词）。注意收件回执只确认进了收件箱，尚未写进日志的已接收消息在极端崩溃下仍可能丢失。</p>
-
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/types.ts#L55-L74"><code>SubagentActivation</code></a> 提供 <code>childId</code> 和 <code>name</code>。有本地收件箱的后端还会返回 <code>messageId</code>。收件箱变动记入 <code>agent/inbox/spliced</code>。收到消息编号能确认输入已经入队，刷盘和模型调用可能还没发生。</p>
+            <p>父级追问复查员“只跑这一个用例”时，工具先用 <code>resolveName()</code> 查出会话编号，再调用 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/manager.ts"><code>SubagentManager</code></a> 的 <code>sendMessage()</code>。同一棵树内，忙碌的本地成员在下一步接收插话，空闲成员开启新回合，可继续的离线成员在树根下恢复。外部后端不接收追问。控制工具还包括 <code>list_agents</code>、<code>wait_agent</code> 和按需开启的 <code>interrupt_agent</code>，只有祖先可以打断后代。</p>
+            <p>假设父级正在调用 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/tool-subagent-control/src/wait-agent.ts#L50-L106"><code>wait_agent</code></a>，用户这时插话“先别合并”。工具会返回 <code>{ "timedOut": false }</code>，因为下一步已有新输入。当前代码执行结束后，模型才会读到正文。先看来源，区分用户插话、成员消息和 <code>subagent-settled</code> 完成通知，再核对发送者是否是复查员。</p>
             <h3>3.3 本地与外部后代共享默认 8 个并发槽</h3>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/activation.ts"><code>ActivationPool</code></a> 默认 <code>maxActiveSubagents = 8</code>，同一棵树下所有本地和外部后代共用这 8 个槽位，根会话本身不占槽。创建或冷恢复在物化前同步预占，直到清理彻底结束才归还；槽满直接报 <code>ACTIVATION_LIMIT_REACHED</code> 而不排队，防止等子任务的父级和自己占着槽的队列互相卡死。</p>
-            <p>成员清单记在每个父会话自己的 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/catalog.ts"><code>subagent/catalog</code></a> 投影（当前 v3 已含名字字段），<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/list-children.ts"><code>listDescendants()</code></a> 按目录顺序递归读取所有可达子会话的成员表，不唤醒离线 Agent；外部子执行作为叶子节点止步。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/activation.ts"><code>ActivationPool</code></a> 默认 <code>maxActiveSubagents = 8</code>，同一棵树下所有本地和外部后代共用这 8 个槽位，根会话本身不占槽。创建或冷恢复在物化前同步预占，直到清理彻底结束才归还；槽满直接报 <code>ACTIVATION_LIMIT_REACHED</code> 而不排队，防止等子任务的父级和自己占着槽的队列互相卡死。</p>
+            <p>成员清单记在每个父会话自己的 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/catalog.ts"><code>subagent/catalog</code></a> 投影（当前 v3 已含名字字段），<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/list-children.ts"><code>listDescendants()</code></a> 按目录顺序递归读取所有可达子会话的成员表，不唤醒离线 Agent；外部子执行作为叶子节点止步。</p>
             <pre><code class="language-typescript">const activation = await ctx.subagents.startActivation({
   provider: 'spawn', label: 'review', name: 'reviewer', delivery: 'caller', signal,
-  request: { parent, prompt: [{ type: 'text', text: 'Review the patch' }] },
+  parent, prompt: [{ type: 'text', text: 'Review the patch for time zone errors' }],
 })
 try {
   const result = await activation.result
@@ -119,53 +120,39 @@ try {
   await activation.dispose()
 }</code></pre>
 
-            <h2>四、Workflow：脚本跑在沙箱进程，子 Agent 留在宿主</h2>
-            <h3>4.1 脚本只管流程编排，JSON 跨进程连回宿主</h3>
-            <figure class="hero-image">
-              <img src="../assets/workflow-ptc-boundary.png" alt="Workflow 脚本运行在受调用者文件策略约束的 PTC Node 进程内，通过 JSON 连接宿主的 ctx.subagents；取消时等待进程和全部子 Agent 清理完成" />
-              <figcaption>控制面隔离：工作流脚本在独立 Node 进程里调度，所有子 Agent 对象始终握在宿主手里。</figcaption>
-            </figure>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/workflow/workflow-ptc/src/host.ts">PTC 工作流引擎</a>默认按 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/ptc-runtime/ptc-runtime-node/src/config.ts"><code>executionMode: per-call</code></a> 为每次调用起一个全新 Node 进程（也支持显式选 <code>persistent-in-memory</code> 内存常驻）。脚本里调用 <code>agent()</code>、<code>parallel()</code>、<code>pipeline()</code>、<code>phase()</code> 和 <code>log()</code> 时，桥接层把纯 JSON 请求传回宿主 <code>ctx.subagents</code>，由宿主以 <code>delivery: 'caller'</code> 启动并托管子激活，Agent 实例始终留在宿主进程内。引擎要求 TypeScript PTC 运行时，Python 组合须关闭该消费者。</p>
-            <p>跨进程载荷必须是无损 JSON（函数、循环引用、稀疏数组、<code>NaN</code>/<code>Infinity</code> 与嵌套 <code>undefined</code> 一律拒绝）。默认 <code>maxConcurrentAgents: 0</code>（按 CPU 核数解析）、<code>maxTotalAgents: 1000</code>、单次 <code>parallel/pipeline</code> 最多 4096 项，这些属于脚本侧协作限额，真正的文件访问限制由调用者会话的沙箱策略与操作系统沙箱执行。</p>
-
-            <h3>4.2 取消与清理不留孤儿进程</h3>
-            <p>脚本进程可见的 <code>process.env</code> 为空，初始同步段默认受 <code>syncTimeoutMs: 5000</code> 约束，整体不设硬超时但服从调用方的截止时间与取消信号。一旦取消，宿主立即中止 PTC 进程以及所有待启动和运行中的子激活，甚至连晚一步才返回发布的子激活也会立刻 <code>dispose()</code>；调用方的 <code>dispose()</code> 会一直等到进程和全部子 Agent 收口干净。注意脚本中间进度不落盘，进程重启不会接着跑到一半的循环继续。</p>
-
-            <h2>五、Ralph 接力与正式版 Team 共享任务板</h2>
-            <h3>5.1 实验性 Ralph：每轮起一个全新子 Agent 接棒</h3>
-            <figure class="hero-image">
-              <img src="../assets/ralph-team-contrast.png" alt="Ralph 通过全新子 Agent 和有界交接报告逐轮接力；Team 在标准子 Agent 树上叠加按会话开关的持久共享任务板" />
-              <figcaption>两种协作形态：Ralph 用全新子会话接力推进单目标，Team 用共享任务板协调同一棵树里的多个具名子 Agent。</figcaption>
-            </figure>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/experimental/tool-ralph/README.md"><code>tool-ralph</code></a> 留在实验包中，是一条固定前台循环：每轮启动一个零历史种子的结构化输出子 Agent，只把固定目标、轮次、共享工作区说明和上一轮的有界交接报告塞进提示词。默认最多 256 轮、交接报告上限 16,384 字符，每轮返回 <code>continue</code>、<code>complete</code> 或 <code>blocked</code>，普通子任务失败直接终止不自动重试；长期进度留在工作区文件里，未落盘的推理随子会话丢弃。</p>
-
-            <h3>5.2 正式版 Team：队员即子 Agent，Team 专注共享任务板</h3>
-            <p>在最新代码里，Agent Team 已从实验目录毕业，正式迁至 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/team/agent-team/README.md"><code>packages/team/agent-team</code></a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/team/tool-agent-team/README.md"><code>packages/team/tool-agent-team</code></a>，职责比早期干净得多：<strong>Team 彻底不再维护第二套成员名册和信箱，所有队员就是标准子 Agent</strong>。创建队员用 <code>subagent</code> / <code>subagent_fork</code>，查成员用 <code>list_agents</code>，发消息用 <code>send_message</code>，等待与打断用 <code>wait_agent</code> / <code>interrupt_agent</code>——全部交给上一节的子 Agent 运行时。</p>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/team/agent-team/src/index.ts"><code>TeamService</code>（<code>ctx.agentTeams</code>）</a>把整棵子 Agent 树的根会话（<code>lead</code>）当成任务板宿主，只管两件事：</p>
+            <h2>四、子会话何时释放，何时恢复</h2>
+            <h3>4.1 父级空闲时，复查可能还在跑</h3>
+            <p>本地子会话准备结束时，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/manager.ts">管理器</a>等当前活动和待处理输入结束，最后刷盘，再检查这段时间是否又来了消息。清理句柄、归还槽位和发送结算通知后，<code>activation.result</code> 才会返回。只要还有暂时搁置的输入，空闲成员仍可驻留并占用槽位。</p>
+            <p>无头宿主先等根会话 <code>whenIdle()</code>，再用 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/manager.ts#L265-L299"><code>waitForTreeWork()</code></a> 等仍在推进的子任务和清理工作。只有搁置输入的空闲成员不会拖住这次等待。若复查通知让父会话序号变化，宿主就再等一轮，让父级有机会读完报告、给出最终答复。</p>
+            <h3>4.2 给离线的 reviewer 发一条追问</h3>
+            <p>假设复查员选过另一个模型，随后退出。恢复时优先用子会话自己选定的模型，即使它还没发过请求。没有显式选择就沿用最近的请求。两者都缺时，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/model-selection.ts#L24-L48"><code>restorationOptions()</code></a> 才需要旧描述符给出完整的提供方和模型，否则续聊会报 <code>NOT_RESUMABLE</code>。这时可以为离线成员指定模型，维护操作会恢复会话并保存选择，不占执行槽位，也不发任务完成通知。</p>
+            <h2>五、用 Team 任务板分配复查工作</h2>
+            <h3>5.1 任务分配与消息投递各有入口</h3>
+            <p>复查由普通子 Agent 执行。用 <code>list_agents</code> 找到成员，再用 <code>send_message</code> 通知它接手。任务板记录归属和依赖。单独改动任务状态不会唤醒正在调用 <code>wait_agent</code> 的成员。</p>
+            <h3>5.2 两个成员同时领取复查任务</h3>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/team/agent-team/src/index.ts"><code>TeamService</code>（<code>ctx.agentTeams</code>）</a>把整棵子 Agent 树的根会话（<code>lead</code>）当成任务板宿主，只管两件事：</p>
             <ul>
-              <li><strong>会话级开关（<code>team/mode</code>）：</strong>新会话默认关闭 Team 模式（可通过配置 <code>defaultEnabled: true</code> 默认打开），由根会话调用 <code>setEnabled()</code> 切换并刷盘持久化。关闭后隐藏 Team 工具与提示词，已有任务与子 Agent 原样保留。</li>
-              <li><strong>带版本号的持久任务板（<code>team/task</code>）：</strong>树内任意成员都能建任务、认领、完成、释放或重开（上限默认 <code>maxTasks = 256</code>），只有根会话有权改派任务归属。任务依赖保持有向无环图（DAG），未全部完工的前置依赖会用 <code>TEAM_TASK_BLOCKED</code> 拦下认领；每次修改都带 <code>expectedRevision</code> 做乐观锁校验（CAS），过期版本报 <code>TEAM_TASK_STALE_REVISION</code>；每次落账前等待根会话刷盘，刷盘失败报 <code>TEAM_TASK_PERSISTENCE_UNCONFIRMED</code> 提醒先重读再试。</li>
+              <li>根会话的 <code>team/mode</code> 控制整棵树。直接调用 <code>setEnabled()</code> 只改当前树，界面菜单还会保存新根会话的默认值。关闭后任务和子会话保留。</li>
+              <li>任务板默认最多容纳 256 个未删除任务。前置任务没完成会报 <code>TEAM_TASK_BLOCKED</code>。两个成员拿着相同的 <code>expectedRevision</code> 领取同一项待办，先提交的更新改变版本，旧版本会报 <code>TEAM_TASK_STALE_REVISION</code>。只有根会话可以改派。</li>
             </ul>
-            <p>所有成员依然共享同一个工作目录。<code>writeScopes</code> 只提供路径重叠的提醒告警，既不锁文件也不创建独立 worktree；任务归属也不会因成员空闲、被打断或进程退出而自动释放。旧版本日志里的 <code>team/member</code> 和 <code>team/message/*</code> 仍可解码兼容，但已退出活跃路径，不再授权任务指派也不再投递。</p>
+            <p>根会话先追加 <code>team/task</code>，再等待刷盘。遇到 <code>TEAM_TASK_PERSISTENCE_UNCONFIRMED</code> 时，任务可能已经显示新负责人。先按编号重读当前版本再决定是否重试。<code>writeScopes</code> 只提示路径重叠，不锁文件。复查员离线后，任务仍归它所有。</p>
 
             <h2>六、组织多 Agent 工作的四条边界</h2>
             <ol>
-              <li><strong>把长期会话和单次激活分开看。</strong>本地子会话可以反复冷恢复续聊，每次激活单独管自己的取消与释放。</li>
-              <li><strong>把收件回执、完成通知和产物验收分开看。</strong><code>started subagent &lt;name&gt;</code> 只证明任务进箱，真正交付要核对代码改动与测试结果。</li>
-              <li><strong>逐入口核对限额。</strong>委派深度、树级 8 槽容量和工作流脚本上限分别在不同层生效。</li>
+              <li>持久化的本地子会话可以跨重启恢复，每次激活单独管理自己的取消与资源释放。</li>
+              <li><code>started subagent reviewer</code> 表示运行时已接纳任务。收到完成通知后，核对复查员报告的测试名、退出码和实际代码差异。</li>
+              <li><strong>分别检查深度与容量。</strong>深度限制子代能否再委派，容量限制同一棵树内能驻留多少次激活。</li>
               <li><strong>明确共享工作区的协调责任。</strong>预设配工具，沙箱划权限，Team 任务板记分工，最终合并与 diff 审查归协调者负责。</li>
             </ol>
             <p>最后一篇回到 Cordis 自身：看看 Agent 怎样先用只读查询工具读清真实接口，再通过插件管理器把持久插件装进运行实例，并按磁盘、宿主和浏览器三层逐一验收。</p>
 
             <h2 id="sources">参考源码</h2>
             <ul>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/README.md">dsh-subagent README</a>：激活契约、具名规则、8 槽容量与消息归属。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/tool-subagent/README.md">dsh-tool-subagent README</a>：工具生命周期、子预设与宿主模型白名单。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent-fork-in-process/src/index.ts">subagent-fork-in-process</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/manager.ts">SubagentManager</a>：完整回合切分、续聊与冷恢复。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/catalog.ts">subagent/catalog.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/subagent/subagent/src/list-children.ts">list-children.ts</a>：父会话持有的子目录与递归发现。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/workflow/workflow-ptc/src/host.ts">workflow-ptc/src/host.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/ptc-runtime/ptc-runtime-node/src/config.ts">ptc-runtime-node/src/config.ts</a>：工作流宿主与执行模式。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/experimental/tool-ralph/README.md">tool-ralph README</a>：实验性新会话接力循环。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/team/agent-team/README.md">packages/team/agent-team README</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/team/agent-team/src/index.ts">TeamService 实现</a>：会话开关与共享 CAS 任务板。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/README.md">dsh-subagent README</a>：激活契约、具名规则、8 槽容量与消息归属。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/tool-subagent/README.md">dsh-tool-subagent README</a>：工具生命周期、子预设与宿主模型白名单。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent-fork-in-process/src/index.ts">subagent-fork-in-process</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/manager.ts">SubagentManager</a>：按步骤切分、续聊与冷恢复。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/catalog.ts">subagent/catalog.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/subagent/subagent/src/list-children.ts">list-children.ts</a>：父会话持有的子目录与递归发现。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/team/agent-team/README.md">packages/team/agent-team README</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/team/agent-team/src/index.ts">TeamService 实现</a>：会话开关与共享 CAS 任务板。</li>
             </ul>
 
             <nav class="chapter-pager" aria-label="章节导航">
