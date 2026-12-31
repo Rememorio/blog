@@ -194,11 +194,10 @@
 
           <section class="article-body">
             <p>
-              先看一个每天都会碰到的场景。用户聊天时突然说了一句：<strong>“以后默认用英文回答我。”</strong>
-              如果让 Agent 在这一轮回答里直接调工具落库，下一秒用户再问新问题，新规矩立刻生效，你在工具调用日志里也能一眼看出它记下了什么；
-              代价是模型得一边组织回复、一边分心挑工具，还会多花一次往返耗时。
-              换另一种做法，这一轮照常回复，等对话告一段落再让后台整理器通读对话和旧记录、统一去重合并，主对话更利落，
-              但用户如果三秒后立刻追问“你记住我的要求了吗”，后台可能还没写完。
+              用户说<strong>“以后默认用英文回答我。”</strong>如果 Agent 当场调用工具，写入成功后，下一轮就能从长期库读取这条偏好。应用还得把它放进模型上下文。假如下一个问题是“数据库为什么超时”，只拿这句话做语义检索，就可能漏掉语言偏好。
+            </p>
+            <p>
+              这次工具调用会让当前回复多等一轮。改由后台整理，可以把多轮对话和旧记录放在一起去重、合并。代价是用户马上切到新会话时，后台可能还没写完。
             </p>
 
             <div class="note reading-contract">
@@ -211,10 +210,7 @@
 
             <div id="evidence" class="note">
               <p>
-                <strong>源码依据：</strong>
-                本文核对 <a href="https://github.com/langchain-ai/langmem/tree/4beb9c36a40953f09357e5b2dd62ecc726f22d13">langchain-ai/langmem（4beb9c3）</a>
-                与 <a href="https://github.com/langchain-ai/langgraph/tree/3e3dbd42c5329dd404669ccd923c005c814bee3a">langchain-ai/langgraph（3e3dbd4）</a>
-                的公开 README、文档与源码。托管版 LangGraph Platform 的默认存储按公开文档描述。
+                下文用 <a href="https://github.com/langchain-ai/langmem/tree/4beb9c36a40953f09357e5b2dd62ecc726f22d13">LangMem</a> 的工具实现解释偏好读写，用 LangGraph 的 <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/channels/transcript.py#L41-L97">TranscriptChannel</a> 解释线程如何还原消息。后者是可选的测试版功能，依赖支持消息记录读写的检查点实现。
               </p>
             </div>
 
@@ -230,7 +226,7 @@
 前台当场写（Hot path）：
   当前模型判断这是长期习惯
   → 当场调用 manage_memory 写入 BaseStore
-  → 下一轮拼提示词或调 search_memory 时立刻可见
+  → 下一轮可回读偏好，再放进提示词
 
 后台延后整理（Background）：
   当前模型先正常回复用户
@@ -259,7 +255,7 @@
                   </tr>
                   <tr>
                     <td>何时生效</td>
-                    <td>工具返回成功后，下一轮读取就能看见。</td>
+                    <td>工具写入成功后可回读。</td>
                     <td>后台落库完成后才可见，存在短暂同步窗口。</td>
                   </tr>
                   <tr>
@@ -285,10 +281,16 @@
               <code>&lt;memories&gt;</code>；再把 <code>create_manage_memory_tool</code> 作为普通工具挂给 Agent。
             </p>
 
-            <pre><code class="language-python">def prompt(state):
+            <p>
+              下面按已登录用户创建 Agent。<a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/checkpoint/langgraph/store/base/__init__.py#L784-L805"><code>BaseStore.search()</code></a> 按前缀查找，若只传 <code>("hot",)</code>，搜索范围会包括其他用户的子空间。应用从已验证的身份取出 <code>user_id</code>，让提示词函数和记忆工具使用同一个用户前缀。
+            </p>
+
+            <pre><code class="language-python">namespace = ("hot", user_id)
+
+def prompt(state):
     store = get_store()
     memories = store.search(
-        ("memories",),
+        namespace,
         query=state["messages"][-1].content,
     )
     return [
@@ -299,7 +301,7 @@
 agent = create_react_agent(
     model,
     prompt=prompt,
-    tools=[create_manage_memory_tool(namespace=("memories",))],
+    tools=[create_manage_memory_tool(namespace=namespace)],
     store=store,
     checkpointer=checkpointer,
 )</code></pre>
@@ -367,7 +369,13 @@ agent = create_react_agent(
 )</code></pre>
 
             <p>
-              一旦把两者混着写，很快就会出岔子：把用户偏好塞进线程检查点，换一个新对话窗口就读不到了；把每轮工具中间态写进长期存储，久而久之用户画像就会被执行垃圾淹没。
+              假设“以后用英文回复”是线程 A 的第 20 条消息。若把 <code>messages</code> 声明为 <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/tests/test_pregel_transcript.py#L54-L60"><code>TranscriptChannel</code></a>，新线程的检查点只需为这列保存 <code>(transcript_id, head)</code>。此刻 <code>head=20</code>。再聊一轮并保存第 21、22 条时，只追加这两条。<a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/pregel/_checkpoint.py#L665-L690">恢复第 20 条时的检查点</a>，节点仍能读到前 20 条完整消息。
+            </p>
+            <p>
+              如果把已经保存的第 20 条改成“只在这次对话用英文”，<a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/tests/test_pregel_transcript.py#L276-L296">修改会分出一条新记录</a>，与原记录共享前 19 条。这个改动只影响线程历史。如果前台工具已经把长期偏好写进 Store，还要更新或删除那条偏好，否则线程 B 仍可能检索到旧要求。
+            </p>
+            <p>
+              <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/tests/test_pregel_transcript.py#L1603-L1634">切换通道的测试</a>还覆盖了旧线程。已有检查点里存的是普通列表或 <code>DeltaChannel</code> 快照时，这条线程继续使用原来的消息存储方式。要观察逐条追加的效果，请从新线程开始。
             </p>
 
             <details>
@@ -406,20 +414,20 @@ agent = create_react_agent(
               <a href="https://github.com/langchain-ai/langmem/blob/4beb9c36a40953f09357e5b2dd62ecc726f22d13/src/langmem/knowledge/extraction.py#L1095-L1137"><code>store.aput()</code> 与 <code>store.adelete()</code></a>。
             </p>
 
-            <pre><code class="language-text">后台整理一次更新的前后对照：
+            <p>
+              前后台可以共用一个 Store，但要约定记录格式。上面的工具只写 <code>{"content": ...}</code>，整理器读旧记录时却会<a href="https://github.com/langchain-ai/langmem/blob/fe6d15e70d8bb0747683be4ac251f7841d8fafad/src/langmem/knowledge/extraction.py#L1065-L1068">直接取 <code>kind</code> 和 <code>content</code></a>。让它直接读到工具写的记录会触发 <code>KeyError</code>。这里给整理器单独配置 <code>("consolidated", user_id)</code>，用默认 <a href="https://github.com/langchain-ai/langmem/blob/fe6d15e70d8bb0747683be4ac251f7841d8fafad/src/langmem/knowledge/extraction.py#L86-L93"><code>Memory</code></a> 结构展示一次更新。要合并两边的数据，先把工具记录转成这个结构。
+            </p>
 
-整理前（BaseStore 中已有）：
-  namespace = ("memories", user_id)
-  key = "pref-1"
-  value = { "content": "用户默认希望用中文回答" }
+            <pre><code class="language-text">namespace = ("consolidated", user_id)
+key = "pref-1"
 
-收到对话快照：
-  "以后默认用英文回答我"
+整理前
+  {"kind": "Memory", "content": {"content": "用户默认希望用中文回答"}}
 
-整理后写回 BaseStore：
-  final_puts:
-    key = "pref-1" → { "content": "用户希望以后默认用英文回答" }
-  final_deletes: []</code></pre>
+用户说“以后默认用英文回答我”
+
+若整理器决定更新同一条偏好，写回 pref-1
+  {"kind": "Memory", "content": {"content": "用户默认希望用英文回答"}}</code></pre>
 
             <div class="table-wrap">
               <table>
@@ -482,7 +490,7 @@ agent = create_react_agent(
 
             <h2 id="choice">五、落地时怎么选</h2>
             <ul>
-              <li><strong>明确指令、要求立刻生效、需要追责：选前台工具。</strong>例如用户当面说“以后默认用英文回答”“别改生产配置”，让 Agent 调 <code>manage_memory</code> 当场写库，下一轮马上生效，出问题也能顺着工具日志回查。</li>
+              <li><strong>明确的长期偏好适合当场写。</strong>用户要求默认用英文时，工具日志能追溯写入。若每轮都要遵守，应用可以记住返回的键，按键读取并把语言偏好放进提示词。</li>
               <li><strong>隐式习惯提炼、长对话复盘、去重清洗：选后台整理。</strong>例如聊完半小时后总结用户常用的技术栈、合并零散偏好、清理重复条目，把耗时留在主回答之外，换取更干净的长期画像。</li>
               <li><strong>两条路可以混用，但先划清数据归属。</strong>单条会话的断点恢复放 <code>checkpointer</code>，跨会话的长期记忆放 <code>BaseStore</code>；前台只写高确定性的硬偏好，后台定期做低优先级的梳理和合并。</li>
             </ul>
@@ -522,6 +530,8 @@ agent = create_react_agent(
               <li><a href="https://github.com/langchain-ai/langgraph/blob/3e3dbd42c5329dd404669ccd923c005c814bee3a/libs/langgraph/langgraph/graph/state.py#L1178-L1216">LangGraph <code>StateGraph.compile()</code></a></li>
               <li><a href="https://github.com/langchain-ai/langgraph/blob/3e3dbd42c5329dd404669ccd923c005c814bee3a/libs/langgraph/langgraph/runtime.py#L198-L205">LangGraph <code>Runtime.store</code></a></li>
               <li><a href="https://github.com/langchain-ai/langgraph/blob/3e3dbd42c5329dd404669ccd923c005c814bee3a/libs/langgraph/langgraph/config.py#L32-L52">LangGraph <code>get_store()</code></a></li>
+              <li><a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/channels/transcript.py#L41-L97">LangGraph 消息追加与历史分支</a></li>
+              <li><a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/pregel/_checkpoint.py#L665-L690">从检查点还原消息</a></li>
             </ul>
           </section>
         </article>

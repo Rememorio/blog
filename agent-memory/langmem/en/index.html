@@ -195,11 +195,10 @@
 
           <section class="article-body">
             <p>
-              Start with one everyday request: a user says, <strong>“answer me in English by default.”</strong>
-              If the agent calls a memory tool during that turn, the preference takes effect on the very next message and leaves a visible
-              tool trace. The cost is extra latency and model attention spent choosing and formatting the write.
-              If a background consolidator processes the exchange later, the main reply stays focused and multi-turn deduplication is easier,
-              while an immediate follow-up question can hit an eventual-consistency gap before the write lands.
+              A user says, <strong>“Answer me in English by default.”</strong> If the agent writes that preference during the turn, the next turn can read it from the long-term store. The application still has to put it in the model’s context. A semantic search for the next question, “Why did the database time out?”, could easily miss a language preference.
+            </p>
+            <p>
+              The tool call adds a round trip to the current reply. A background job can reconcile several turns with older records later, but a user who opens a new chat immediately may arrive before the write finishes.
             </p>
 
             <div class="note reading-contract">
@@ -213,11 +212,7 @@
 
             <div id="evidence" class="note">
               <p>
-                <strong>Source scope:</strong>
-                Verified against public docs and source in
-                <a href="https://github.com/langchain-ai/langmem/tree/4beb9c36a40953f09357e5b2dd62ecc726f22d13">langchain-ai/langmem (4beb9c3)</a>
-                and <a href="https://github.com/langchain-ai/langgraph/tree/3e3dbd42c5329dd404669ccd923c005c814bee3a">langchain-ai/langgraph (3e3dbd4)</a>.
-                Hosted LangGraph Platform store behavior follows public documentation.
+                The <a href="https://github.com/langchain-ai/langmem/tree/4beb9c36a40953f09357e5b2dd62ecc726f22d13">LangMem tools</a> illustrate how preferences are stored and retrieved. LangGraph’s <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/channels/transcript.py#L41-L97">TranscriptChannel</a> illustrates thread recovery. This optional beta feature requires a checkpointer that can write and read transcripts.
               </p>
             </div>
 
@@ -234,7 +229,7 @@
 Inline path (hot path):
   the active agent recognizes a durable preference
   -> calls manage_memory to write directly to BaseStore
-  -> the next prompt or search_memory call sees it immediately
+  -> the next turn can read the preference and include it in the prompt
 
 Background consolidation:
   the active agent answers normally
@@ -259,7 +254,7 @@ Background consolidation:
                   </tr>
                   <tr>
                     <td>Visibility</td>
-                    <td>Visible to the next read as soon as the tool returns.</td>
+                    <td>Available for retrieval after a successful write.</td>
                     <td>Visible after background consolidation commits to <code>BaseStore</code>.</td>
                   </tr>
                   <tr>
@@ -281,14 +276,20 @@ Background consolidation:
             <p>
               In the <a href="https://github.com/langchain-ai/langmem/blob/4beb9c36a40953f09357e5b2dd62ecc726f22d13/docs/docs/hot_path_quickstart.md#L8-L15">Hot Path Quickstart</a>
               and its <a href="https://github.com/langchain-ai/langmem/blob/4beb9c36a40953f09357e5b2dd62ecc726f22d13/docs/docs/hot_path_quickstart.md#L35-L89">agent example</a>,
-              a <code>prompt</code> function calls <code>get_store()</code>, searches the <code>("memories",)</code> namespace with the latest user
+              a <code>prompt</code> function calls <code>get_store()</code>, searches the store with the latest user
               message, and injects matches inside a <code>&lt;memories&gt;</code> block. The agent also receives <code>create_manage_memory_tool</code>.
             </p>
 
-            <pre><code class="language-python">def prompt(state):
+            <p>
+              This example builds an agent for one signed-in user. <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/checkpoint/langgraph/store/base/__init__.py#L784-L805"><code>BaseStore.search()</code></a> matches a prefix. Searching <code>("hot",)</code> would include other users’ subspaces. The application takes <code>user_id</code> from the authenticated identity and gives the prompt function and write tool the same user-specific prefix.
+            </p>
+
+            <pre><code class="language-python">namespace = ("hot", user_id)
+
+def prompt(state):
     store = get_store()
     memories = store.search(
-        ("memories",),
+        namespace,
         query=state["messages"][-1].content,
     )
     return [
@@ -299,7 +300,7 @@ Background consolidation:
 agent = create_react_agent(
     model,
     prompt=prompt,
-    tools=[create_manage_memory_tool(namespace=("memories",))],
+    tools=[create_manage_memory_tool(namespace=namespace)],
     store=store,
     checkpointer=checkpointer,
 )</code></pre>
@@ -370,8 +371,13 @@ agent = create_react_agent(
 )</code></pre>
 
             <p>
-              Mixing the two fails in predictable ways: preferences trapped inside a thread checkpoint disappear in the next conversation,
-              while intermediate tool state written into the long-term store pollutes future retrieval.
+              Suppose “Reply in English from now on” is message 20 in thread A. With <code>messages</code> declared as a <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/tests/test_pregel_transcript.py#L54-L60"><code>TranscriptChannel</code></a>, a new thread’s checkpoint needs only <code>(transcript_id, head)</code> for that channel. Here <code>head=20</code>. Saving the next exchange appends just messages 21 and 22. When the runtime <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/pregel/_checkpoint.py#L665-L690">restores the earlier checkpoint</a>, nodes still receive all 20 original messages.
+            </p>
+            <p>
+              Changing the saved message 20 to “Use English only in this chat” <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/tests/test_pregel_transcript.py#L276-L296">forks the transcript</a> and shares its first 19 entries. That edit affects thread history. If a tool already saved the standing preference in the Store, update or delete that record too. Otherwise thread B can still retrieve the old instruction.
+            </p>
+            <p>
+              The <a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/tests/test_pregel_transcript.py#L1603-L1634">channel migration test</a> also covers old threads. A thread with a plain list or a <code>DeltaChannel</code> snapshot in its checkpoint keeps using the existing message storage. Start a new thread to observe incremental transcript writes.
             </p>
 
             <details>
@@ -419,18 +425,20 @@ agent = create_react_agent(
               <a href="https://github.com/langchain-ai/langmem/blob/4beb9c36a40953f09357e5b2dd62ecc726f22d13/src/langmem/knowledge/extraction.py#L1095-L1137"><code>store.aput()</code> and <code>store.adelete()</code></a>.
             </p>
 
-            <pre><code class="language-text">Before consolidation (in BaseStore):
-  namespace = ("memories", user_id)
-  key = "pref-1"
-  value = { "content": "User prefers Chinese replies by default" }
+            <p>
+              Both paths can use the same Store, but they need an agreed record format. The inline tool writes only <code>{"content": ...}</code>. The manager <a href="https://github.com/langchain-ai/langmem/blob/fe6d15e70d8bb0747683be4ac251f7841d8fafad/src/langmem/knowledge/extraction.py#L1065-L1068">reads both <code>kind</code> and <code>content</code></a> from existing records. Feeding it an unconverted tool record raises <code>KeyError</code>. Here the manager uses a separate <code>("consolidated", user_id)</code> namespace and its default <a href="https://github.com/langchain-ai/langmem/blob/fe6d15e70d8bb0747683be4ac251f7841d8fafad/src/langmem/knowledge/extraction.py#L86-L93"><code>Memory</code></a> schema. Convert tool records to that schema before merging the two sets.
+            </p>
 
-Conversation snapshot:
-  "Answer me in English by default from now on"
+            <pre><code class="language-text">namespace = ("consolidated", user_id)
+key = "pref-1"
 
-After consolidation:
-  final_puts:
-    key = "pref-1" -> { "content": "User wants English replies by default" }
-  final_deletes: []</code></pre>
+Before consolidation
+  {"kind": "Memory", "content": {"content": "The user prefers Chinese replies"}}
+
+The user says “Answer me in English by default from now on.”
+
+If the manager updates this preference, it writes back to pref-1
+  {"kind": "Memory", "content": {"content": "The user prefers English replies"}}</code></pre>
 
             <div class="table-wrap">
               <table>
@@ -498,7 +506,7 @@ After consolidation:
 
             <h2 id="choice">5. Choosing the right execution path</h2>
             <ul>
-              <li><strong>Choose inline tools</strong> when the user explicitly asks to remember something, expects immediate effect on the next turn, and benefits from an auditable tool call trail.</li>
+              <li><strong>Write explicit long-term preferences inline.</strong> The tool trace records the write. For a rule that applies to every reply, save the returned key, fetch the preference by key, and include it in each prompt.</li>
               <li><strong>Choose background consolidation</strong> for implicit habit extraction, multi-turn cleanup, profile deduplication, and heavy reflection work that should stay off the reply latency path.</li>
               <li><strong>Combine both with clear state boundaries:</strong> keep resumable thread state in <code>checkpointer</code>, put cross-thread memory in <code>BaseStore</code>, let inline tools handle explicit high-certainty rules, and let background jobs tidy everything else.</li>
             </ul>
@@ -540,6 +548,8 @@ After consolidation:
               <li><a href="https://github.com/langchain-ai/langgraph/blob/3e3dbd42c5329dd404669ccd923c005c814bee3a/libs/langgraph/langgraph/graph/state.py#L1178-L1216">LangGraph <code>StateGraph.compile()</code></a></li>
               <li><a href="https://github.com/langchain-ai/langgraph/blob/3e3dbd42c5329dd404669ccd923c005c814bee3a/libs/langgraph/langgraph/runtime.py#L198-L205">LangGraph <code>Runtime.store</code></a></li>
               <li><a href="https://github.com/langchain-ai/langgraph/blob/3e3dbd42c5329dd404669ccd923c005c814bee3a/libs/langgraph/langgraph/config.py#L32-L52">LangGraph <code>get_store()</code></a></li>
+              <li><a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/channels/transcript.py#L41-L97">LangGraph transcript appends and forks</a></li>
+              <li><a href="https://github.com/langchain-ai/langgraph/blob/0c679ad980faf1102a74e78e9ac975061f06debc/libs/langgraph/langgraph/pregel/_checkpoint.py#L665-L690">Restoring messages from a checkpoint</a></li>
             </ul>
           </section>
         </article>
