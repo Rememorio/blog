@@ -245,18 +245,19 @@ func (c *timerCtx) cancel(removeFromParent bool, err, cause error) {
 
           <h2 id="http">4. HTTP Request Cancellation and <code>Server.Shutdown</code></h2>
           <p>
-            <code>conn.serve</code> creates a connection context and <code>readRequest</code> derives a per-request context whose cancel function lives inside <code>response</code>.
-            When the client disconnects, an HTTP/2 stream cancels, or <code>ServeHTTP</code> returns, <code>w.cancelCtx()</code> closes the request's <code>Done()</code> channel.
-            (The 50 ms idle-buffer probe timeout is explicitly exempted so reused connections keep their parent context intact.)
+            Back in <code>fetchd</code>, the caller gives up while two upstream requests are still running. The <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/request.go#L435-L449"><code>Request.Context</code></a> contract covers disconnection, HTTP/2 request cancellation and handler return. A breakpoint on <code>w.cancelCtx()</code> alone misses the first two paths.
           </p>
 
-          <pre><code class="language-go">ctx, cancelCtx := context.WithCancel(ctx)
-req.ctx = ctx
-w = &amp;response{cancelCtx: cancelCtx, req: req, /* ... */}
-
-serverHandler{c.server}.ServeHTTP(w, w.req)
-w.cancelCtx()</code></pre>
-          <span class="source-caption">Idle-probe exception: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L868-L907">handleReadErrorLocked</a>; request context: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">readRequest</a>; post-handler cancel: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2204-L2231">conn.serve</a>.</span>
+          <p>HTTP/1 creates a connection context first. Then <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L1172-L1192">readRequest</a> derives the request context. On normal return, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2240-L2267"><code>conn.serve</code></a> calls <code>w.cancelCtx()</code>. If a background read detects a disconnect first, the connection’s <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L875-L903"><code>c.cancelCtx()</code></a> propagates cancellation to its children. With a request body the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2230-L2240">background read</a> starts only after the body has been consumed. A 50 ms idle probe timeout used to release buffers is exempt.</p>
+          <p>On HTTP/2, a client can reset just one stream. Processing <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/server.go#L1831-L1848"><code>RST_STREAM</code></a> cancels that stream’s context while other streams can keep using the connection. When the handler exits, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/server.go#L2603-L2615"><code>runHandler</code></a> also cancels its stream’s context.</p>
+          <p>On the outbound side each worker passes the derived <code>ctx</code> into its request. If the caller disconnects or the 1.5-second budget expires, both the connection wait and the response body read can observe cancellation. The handler still collects every result.</p>
+          <pre><code class="language-go">req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+if err != nil {
+    result.Error = err.Error()
+    return
+}
+resp, err := h.client.Do(req)</code></pre>
+          <p>When migrating older code, look for <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L997-L1018"><code>Transport.CancelRequest</code></a>. Build the same HTTP/1 client with Go 1.28rc1. With <code>go 1.26.0</code> in the main module the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/internal/godebugs/table.go#L47-L54">compatibility default</a> still lets this method interrupt the request. With <code>go 1.28</code> it logs and returns by default. A stalled request then runs until its own context expires. <code>GODEBUG=httptransportcancelrequest=1</code> temporarily restores the old behavior. Using the code above keeps cancellation with the caller that created the context.</p>
 
           <h3>4.1 <code>Server.Shutdown</code> waits for active handlers without canceling them</h3>
           <p>
@@ -264,7 +265,9 @@ w.cancelCtx()</code></pre>
             It then polls active connections on an exponential backoff timer (1 ms up to 500 ms plus ~10% jitter) until all active handlers return to idle or <code>ctx</code> expires.
           </p>
 
-          <figure class="figure"><img src="../assets/http-context-shutdown.png" alt="Two independent HTTP lifecycle stations: connection cancellation or ServeHTTP returning closes request Done; the application can cancel children and wait for workers before returning. Server.Shutdown closes listeners and idle connections and waits for active connections to become idle without interrupting active handlers; the application must wait for hijacked connections and callback completion itself" /></figure>
+          <figure class="figure"><img src="../assets/http-context-shutdown.png" alt="Two independent HTTP lifecycle stations: connection cancellation or ServeHTTP returning closes request Done; the application can cancel children and wait for workers before returning. Server.Shutdown closes listeners and idle connections and waits for active connections to become idle without interrupting active handlers; the application must wait for hijacked connections and callback completion itself" />
+            <figcaption>On the left, <code>w.cancelCtx()</code> follows a normal HTTP/1 handler return. A disconnect propagates cancellation from the connection context. On the right, <code>Shutdown</code> waits for active requests to finish.</figcaption>
+          </figure>
 
           <pre><code class="language-go">func (s *Server) Shutdown(ctx context.Context) error {
     s.inShutdown.Store(true)
@@ -342,8 +345,8 @@ go vet ./...</code></pre>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L590-L620">WithoutCancel</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L624-L719">timerCtx and timeout causes</a></li>
             <li><a href="https://pkg.go.dev/net/http#Request.Context">http.Request.Context</a></li>
-            <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">HTTP request context construction</a></li>
-            <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2010-L2231">connection and request cancellation</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L1172-L1192">HTTP request context construction</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2230-L2255">HTTP/1 background read and request cancellation</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3373-L3477">Server.Shutdown and idle-connection polling</a></li>
             <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/context_lab_test.go">fetchd context lifecycle lab</a></li>
           </ul>

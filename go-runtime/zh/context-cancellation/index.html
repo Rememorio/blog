@@ -245,18 +245,19 @@ func (c *timerCtx) cancel(removeFromParent bool, err, cause error) {
 
           <h2 id="http">四、HTTP 请求取消点与 <code>Server.Shutdown</code></h2>
           <p>
-            在 HTTP/1 服务端，<code>conn.serve</code> 先为连接建一层 context，<code>readRequest</code> 再为单次请求派生一层并把取消函数存进 <code>response</code>。
-            只要客户端断连、HTTP/2 流取消，或者 <code>ServeHTTP</code> 正常返回，服务端就会立刻调 <code>w.cancelCtx()</code> 关闭该请求的 <code>Done()</code>。
-            （空闲连接等 50ms 探测释放缓冲超时是例外，不会取消父连接 context。）
+            回到 <code>fetchd</code>。客户端在两条上游请求还没返回时放弃了这批结果。<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/request.go#L435-L449"><code>Request.Context</code></a> 规定了断连、HTTP/2 请求取消和 handler 返回这几个取消时机。如果只在 <code>w.cancelCtx()</code> 上打断点，就会漏掉前两条路径。
           </p>
 
-          <pre><code class="language-go">ctx, cancelCtx := context.WithCancel(ctx)
-req.ctx = ctx
-w = &amp;response{cancelCtx: cancelCtx, req: req, /* ... */}
-
-serverHandler{c.server}.ServeHTTP(w, w.req)
-w.cancelCtx()</code></pre>
-          <span class="source-caption">读错误例外：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L868-L907">handleReadErrorLocked</a>；请求构造：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">readRequest</a>；返回取消：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2204-L2231">conn.serve</a>。</span>
+          <p>HTTP/1 先有连接 context，再由 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L1172-L1192">readRequest</a> 派生请求 context。普通请求处理完，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2240-L2267"><code>conn.serve</code></a> 调用 <code>w.cancelCtx()</code>。如果后台读先发现断连，连接级的 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L875-L903"><code>c.cancelCtx()</code></a> 会顺着父子关系把取消传下来。带请求体时，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2230-L2240">后台读</a>要等请求体读完才启动。等待下一条请求时用于释放缓冲的 50 毫秒探测超时会单独放行。</p>
+          <p>HTTP/2 下，如果客户端只重置其中一条流，服务端处理 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/server.go#L1831-L1848"><code>RST_STREAM</code></a> 时取消这条流的 context，其他流可以继续使用连接。handler 结束时，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/server.go#L2603-L2615"><code>runHandler</code></a> 也会取消所属流的 context。</p>
+          <p>出站一侧，让 worker 把派生的 <code>ctx</code> 交给每条请求。这样调用方断开或 1.5 秒预算耗尽，等待连接和读响应体的代码都能收到取消信号。handler 还要收齐结果。</p>
+          <pre><code class="language-go">req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+if err != nil {
+    result.Error = err.Error()
+    return
+}
+resp, err := h.client.Do(req)</code></pre>
+          <p>迁移旧代码时，留意 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L997-L1018"><code>Transport.CancelRequest</code></a>。用 Go 1.28rc1 构建同一个 HTTP/1 客户端，主模块声明 <code>go 1.26.0</code> 时，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/internal/godebugs/table.go#L47-L54">兼容默认值</a>让这个旧方法仍能中断请求。改成 <code>go 1.28</code> 后，它默认只打日志。如果上游一直没有响应，这个实验里的请求会等到自己的 context 到期才退出。<code>GODEBUG=httptransportcancelrequest=1</code> 可以临时恢复旧行为。用上面的写法，取消权就始终在创建 context 的调用方手里。</p>
 
           <h3>4.1 <code>Server.Shutdown</code> 等在途请求自己收尾，不会强杀 handler</h3>
           <p>
@@ -264,7 +265,9 @@ w.cancelCtx()</code></pre>
             接着用指数退避定时器（从 1ms 起步翻倍到 500ms，带约 10% 抖动）轮询活跃连接，直到所有在途请求返回空闲或传入的 <code>ctx</code> 到期。
           </p>
 
-          <figure class="figure"><img src="../assets/http-context-shutdown.png" alt="两组独立的 HTTP 生命周期装置：请求在连接取消或 ServeHTTP 返回时关闭 Done；应用可在返回前取消子级并等待工作协程。Server.Shutdown 关闭监听器及空闲连接、等待活动连接变空闲，不中断活动处理函数；劫持连接和回调完成由应用自行等待" /></figure>
+          <figure class="figure"><img src="../assets/http-context-shutdown.png" alt="两组独立的 HTTP 生命周期装置：请求在连接取消或 ServeHTTP 返回时关闭 Done；应用可在返回前取消子级并等待工作协程。Server.Shutdown 关闭监听器及空闲连接、等待活动连接变空闲，不中断活动处理函数；劫持连接和回调完成由应用自行等待" />
+            <figcaption>左侧的 <code>w.cancelCtx()</code> 对应 HTTP/1 handler 正常返回。连接先断开时，取消信号由连接的 context 传到请求。右侧的 <code>Shutdown</code> 等待在途请求收尾。</figcaption>
+          </figure>
 
           <pre><code class="language-go">func (s *Server) Shutdown(ctx context.Context) error {
     s.inShutdown.Store(true)
@@ -342,8 +345,8 @@ go vet ./...</code></pre>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L590-L620">WithoutCancel</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/context/context.go#L624-L719">timerCtx and timeout causes</a></li>
             <li><a href="https://pkg.go.dev/net/http#Request.Context">http.Request.Context</a></li>
-            <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1173-L1204">HTTP request context construction</a></li>
-            <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2010-L2231">connection and request cancellation</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L1172-L1192">HTTP request context construction</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2230-L2255">HTTP/1 background read and request cancellation</a></li>
             <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3373-L3477">Server.Shutdown and idle-connection polling</a></li>
             <li><a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/context_lab_test.go">fetchd context lifecycle lab</a></li>
           </ul>
