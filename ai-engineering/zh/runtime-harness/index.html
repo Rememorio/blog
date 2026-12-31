@@ -41,8 +41,8 @@
         <section class="article-body">
           <p>可以把模型想成在玻璃房外画图纸的工程师，把 Harness 想成真实的车间。工程师说“启动测试台”，车间仍要先核对机器编号、检查参数、确认操作权限、拉上防护罩，再把仪表读数记入台账。</p>
 
-          <div class="reading-contract"><p><strong>读完这篇，你能回答三个问题：</strong>模型发出一条工具调用后，外层程序要过哪七道关？Prompt 里写“请不要联网”和沙箱断网差在哪？Codex 的并发锁、Guardian 自动审查重试和 <code>RolloutRecorder</code> 落盘分别是怎样运作的？</p></div>
-          <div class="evidence-note"><p><strong>资料说明：</strong>概念参考 OpenAI 与 Anthropic 的官方工程文档；源码链接固定到 2026 年 11 月 26 日的 Codex 快照（<code>8727186a0a</code>）。本系列把 Harness 界定为模型之外、单次运行之内的执行与控制面，循环调度留在第五篇展开。</p></div>
+          <div class="reading-contract"><p><strong>用一条支付测试命令追踪工具调用。</strong>执行前要检查什么？沙箱拒绝命令后，为什么重试需要重新审批？进程中断后，哪些结果可以从记录中恢复？</p></div>
+          <div class="evidence-note"><p>概念参考 OpenAI 与 Anthropic 的工程文档。Codex 的并发、命令审批、沙箱重试和写入确认对应 <code>cfbdbdcc4a</code>，其余源码示例取自 <code>8727186a0a</code>。</p></div>
 
           <h2>一、看懂一条建议怎样变成真实动作</h2>
           <h3>1.1 Harness 到底管什么</h3>
@@ -111,7 +111,7 @@
           <p>到了真实运行时，工具调用还有两个容易忽略的细节：</p>
           <ul>
             <li><strong>工具返回和进程结束要分开看：</strong>Codex 的 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/context.rs#L571-L595"><code>response_header</code></a> 明确区分 <code>Process exited with code …</code> 和 <code>Process running with session ID …</code>。支付测试返回会话 ID 说明进程还在跑，控制器必须继续读取输出直到拿到退出码，才能判断测试结果。</li>
-            <li><strong>共享读锁 vs 独占写锁：</strong>多个工具能否并行，取决于工具声明和调度锁。Codex 的 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/parallel.rs#L343-L395"><code>ToolCallRuntime</code></a> 先查询 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/parallel.rs#L222-L224"><code>tool_supports_parallel</code></a>：允许并行的工具拿共享读锁（<code>lock.read()</code>），其余拿独占写锁（<code>lock.write()</code>），等 handler 返回后释放。<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/handlers/mcp.rs#L187-L199">MCP handler</a> 在服务端显式开启并行或声明 <code>read_only_hint: true</code> 时放行并发，<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/handlers/dynamic.rs#L96-L99">动态工具 handler</a> 同样支持并行。这样并发读两个文件互不阻塞，改代码和跑测试则按序串行。</li>
+            <li><strong>改完代码再测，谁来保证顺序？</strong>Codex 按<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/parallel.rs#L217-L222">工具的并发声明</a><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/parallel.rs#L346-L360">选择共享读锁或独占写锁</a>。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/handlers/apply_patch.rs#L307-L319"><code>apply_patch</code></a> 沿用<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tools/src/tool_executor.rs#L135-L137">默认的独占方式</a>，同批的 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L163-L174"><code>exec_command</code></a> 要与它串行执行。若用两条 <code>exec_command</code> 分别改文件和跑测试，两条命令就可能并发。测试依赖这次改动时，等补丁成功或修改文件的命令成功退出，再发测试命令。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/handlers/mcp.rs#L195-L207">MCP 工具</a>由服务端开启并行或标记 <code>read_only_hint: true</code> 时也能共享读锁，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/handlers/dynamic.rs#L92-L96">动态工具</a>同样支持并行。</li>
           </ul>
 
           <h3>2.3 工具接口同时面对模型和运行时</h3>
@@ -129,7 +129,7 @@
           <p><strong>权限（Permission）</strong>决定“准不准做”，<strong>沙箱（Sandbox）</strong>决定“做起来最多碰到哪”。批准跑支付测试后，沙箱依然把可写目录锁在当前仓库、关闭外部网络，把意外失误的半径压到最小。</p>
           <figure class="mechanism-figure">
             <img src="../assets/harness-safety-layers.png" alt="审批决定是否允许动作，沙箱限制执行范围，审计记录全过程" />
-            <figcaption>审批、隔离与审计各司其职：审批按策略把关，沙箱锁死执行边界，审计留下可追溯证据。</figcaption>
+            <figcaption>审批按策略决定是否放行，沙箱限制命令能访问的资源，审计记录实际发生的操作。</figcaption>
           </figure>
           <ul>
             <li><strong>能力裁剪（Capability scope）：</strong>当前任务用不到的高危工具干脆藏起来，连列表都不暴露。</li>
@@ -139,18 +139,22 @@
             <li><strong>审计（Audit）：</strong>留存谁提出、哪条规则放行、沙箱参数是什么、实际发生了什么。</li>
           </ul>
 
-          <h4>2.4.1 沙箱拒绝后的升级重审（Codex <code>ToolOrchestrator</code>）</h4>
-          <p>在 Codex 里，审批和沙箱的联动写得很细致：<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/orchestrator.rs#L114-L227"><code>ToolOrchestrator::run</code></a> 先按策略把请求归类为跳过、禁止或需要审批（开启严格自动审查时，原本跳过的动作也会补审），随后在<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/orchestrator.rs#L229-L370">首次执行阶段</a>结合权限配置和执行器能力选出沙箱。</p>
-          <p>如果命令在沙箱里撞上 <code>SandboxErr::Denied</code>，运行时先核对工具是否允许升级重试、审批策略与网络策略是否放行（<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/orchestrator.rs#L385-L472">升级条件检查</a>）。最关键的是<a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/orchestrator.rs#L474-L530">重试审批逻辑</a>：由 Guardian 自动审查通过的首次批准只覆盖当时的沙箱权限；一旦要撤掉沙箱重跑，Codex 会把请求改标为 <code>SandboxPermissions::RequireEscalated</code>、清空原先较窄的附加权限，再交给 Guardian 按真实放大后的权限重新审一遍。</p>
-          <figure class="shape-example"><pre><code class="language-text">第 1 次：use_default       → Guardian 允许 → 沙箱执行被拒
-第 2 次：require_escalated → Guardian 重审 → 拒绝 → 返回工具错误（进程只启动过 1 次）</code></pre><figcaption><strong>Codex 集成测试轨迹：</strong><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/tests/suite/guardian_sandbox_retry.rs#L110-L223"><code>guardian_sandbox_retry.rs</code></a> 验证了同步 Guardian（关闭 <code>GuardianV2</code>）下“首审放行、升级重审拦截”与“升级重审放行后无沙箱重试”两条分支。</figcaption></figure>
+          <h4>2.4.1 同一条测试命令，为什么会有两次审批</h4>
+          <p>你允许 Agent 在沙箱里跑支付测试，测试进程启动后却被沙箱拦下。假如运行时打算撤掉沙箱再试，命令文本一字未改，能访问的资源却变了。客户端要把两次尝试显示在同一个命令项下，同时分清你批准的是哪一次。</p>
+          <p>Codex 的 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L155-L208"><code>ToolOrchestrator::run</code></a> 先按策略决定放行、拒绝或送审。严格自动审查也会检查原本可跳过的动作。遇到 <code>SandboxErr::Denied</code> 后，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L384-L435">策略可能直接终止重试</a>。如果沙箱还负责禁止读取某些路径，获准重试网络访问时仍须保留这层隔离。</p>
+          <p>走到<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L446-L505">撤掉沙箱重试</a>这一步，Codex 将命令权限改成 <code>RequireEscalated</code>，清空先前的附加权限，按新范围重新请求批准。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/guardian_sandbox_retry.rs#L440-L475">权限 hook</a> 和 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/guardian_sandbox_retry.rs#L288-L341">Guardian</a> 都能看到权限的变化。用户审批沿用原来的 <code>call_id</code>，另发<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/approvals.rs#L72-L84">新的审批 ID</a>。</p>
+          <figure class="shape-example"><pre><code class="language-text">同一条命令，call_id 保持不变
+审批 A   沙箱内运行   → 用户允许本会话执行 → 启动后被沙箱拒绝
+审批 B   撤掉沙箱重试 → A 的重复同意迟到   → B 仍待决定
+审批 B   用户拒绝     → 不再启动进程       → 返回首次失败</code></pre><figcaption><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/tests/suite/guardian_sandbox_retry.rs#L366-L435">集成测试</a>先重发对 A 的同意，再拒绝 B。A、B 代指两次审批的有效 ID。执行器只启动一次，命令项记录退出码 <code>1</code> 和 <code>Command denied by sandbox</code>。</figcaption></figure>
+          <p>同一补丁重试、或命令最初就申请了升级权限时，权限范围可以保持不变。此时只有原批准来自用户或 hook，且没有单次人工审批要求、严格自动审查或网络审批上下文，才会直接复用原决定。</p>
 
           <h2>三、进阶：让真实动作可恢复、可追查</h2>
           <h3>3.1 进程崩了之后，靠事件与环境对账恢复</h3>
           <p>一套经得起进程崩溃的 Harness，会把六类状态拆清楚：界面聊天记录、模型可见消息、追加式控制事件、外部 artifact、检查点和环境快照。进程中途重启后，只把旧聊天重新喂给模型非常危险——运行时必须查事件日志和真实外部环境，弄清哪几个工具已经落盘、哪几个卡在半路、文件有没有变。</p>
           <figure class="shape-example"><pre><code class="language-text">tool.proposed → tool.validated → policy.allowed → tool.started
 → runtime.crashed → run.recovered → effect.reconciled → observation.ready</code></pre><figcaption><strong>恢复对账路径：</strong>如果 <code>call_42</code> 只有 <code>started</code> 缺少 <code>completed</code>，先向环境对账。只读调用可受限重放；带幂等键的写操作先查结果；非幂等且状态不明的动作直接进入 blocked 或升级人工处理。</figcaption></figure>
-          <p>落盘本身也分“入队”和“写稳”两阶段。在 Codex 的 <a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1071-L1125"><code>RolloutRecorder</code></a> 里，<code>record_canonical_items</code> 只负责把记录送进异步写入队列，<code>persist</code> 和 <code>flush</code> 才真正等待后台写入任务确认落盘并把 I/O 错误返回给调用方。会话记录负责留痕，文件、进程和外部退款动作的真实状态仍要在恢复时分别核对与幂等对账。</p>
+          <p>在 Codex 的 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207"><code>RolloutRecorder</code></a> 里，<code>record_canonical_items</code> 返回成功表示记录已入队。<code>persist</code> 和 <code>flush</code> 会等后台写入任务确认，并把写入错误返回给调用方。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L2038-L2062">写入端的 <code>flush</code></a> 只在有待同步的实时数据时调用 <code>sync_data()</code>。恢复支付任务时，再查一次文件内容、测试进程的退出码和退款系统的回执。</p>
 
           <h3>3.2 给每次运行留下一条完整 trace</h3>
           <p>出了线上故障，光看最终回复和总 token 数无从下手。完整的运行 trace 应该把请求装配、模型事件、工具提案、权限判决、沙箱执行、observation、checkpoint 与退出原因全部串在同一个 ID 上：</p>
@@ -174,10 +178,10 @@
 
           <h2 id="sources">官方资料与源码</h2>
           <ul class="source-list">
-            <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/orchestrator.rs#L114-L530">Codex：<code>ToolOrchestrator::run</code> 审批、沙箱与升级重审</a></li>
-            <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/parallel.rs#L343-L395">Codex：<code>ToolCallRuntime</code> 读写锁并行派发</a></li>
+            <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L113-L508">Codex：<code>ToolOrchestrator::run</code> 审批、沙箱与升级重审</a></li>
+            <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/parallel.rs#L346-L395">Codex：<code>ToolCallRuntime</code> 读写锁并行派发</a></li>
             <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/core/src/tools/context.rs#L571-L595">Codex：命令输出头（运行中与退出码区分）</a></li>
-            <li><a href="https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/rollout/src/recorder.rs#L1071-L1125">Codex：<code>RolloutRecorder</code> 入队与落盘确认</a></li>
+            <li><a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207">Codex：<code>RolloutRecorder</code> 入队与写入确认</a></li>
             <li><a href="https://openai.com/index/harness-engineering/">OpenAI：Harness engineering</a></li>
             <li><a href="https://openai.com/index/unrolling-the-codex-agent-loop/">OpenAI：Unrolling the Codex agent loop</a></li>
             <li><a href="https://www.anthropic.com/research/trustworthy-agents">Anthropic：Building and evaluating trustworthy agents</a></li>
