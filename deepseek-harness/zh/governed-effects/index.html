@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>工具副作用怎样被落盘、审批、隔离与恢复 | DeepSeek Harness 源码笔记（四）</title>
-    <meta name="description" content="沿 DeepSeek Harness 的作用域工具执行器、批量调度器、三道落盘屏障、人工审批、沙箱隔离、JSONL 存储与崩溃修复，拆清工具副作用的每道安全防线。" />
+    <meta name="description" content="写文件后进程突然退出，重试会不会写两次？从工具调度、审批、沙箱和三处刷盘检查点，判断哪些动作尚未开始，哪些需要核对文件。" />
     <meta name="theme-color" content="#fffaf0" />
     <meta property="og:title" content="工具副作用怎样被落盘、审批、隔离与恢复" />
     <meta property="og:type" content="article" />
@@ -51,30 +51,30 @@
           <section class="article-hero">
             <p class="eyebrow">DeepSeek Harness 源码笔记 · 第四篇</p>
             <h1>工具副作用怎样被落盘、审批、隔离与恢复</h1>
-            <p class="lead">模型只能提出动作建议。运行时先记下调用事实，按顺序过策略、人工审批与单调守卫，在工具代码拿到控制权前先把日志刷盘，再放进沙箱里运行。进程一旦中途退出，崩溃修复按已落盘前缀诚实区分“没开始”和“结果未知”。</p>
-            <div class="meta-line"><span>系列 4 / 7</span><span>源码基线：4b399c3（2026-11-22）</span><span>主题：副作用治理</span><span>主链：记账 → 刷盘 → 执行 → 修复</span></div>
+            <p class="lead">工具刚把补丁写进测试文件，宿主进程就退出了。重启后，日志里只有 <code>tool/call</code>，没有 <code>tool/result</code>。光看这两条记录，你能分清工具还没开始写，还是已经写完却没来得及保存结果吗？</p>
+            <div class="meta-line"><span>系列 4 / 7</span><span>源码基线：c66d095（2026-12-29）</span><span>主题：副作用治理</span><span>主链：记账 → 刷盘 → 执行 → 修复</span></div>
             <nav class="series-strip"><a href="../runtime-route/"><strong>01</strong> 运行主线</a><a href="../cordis-composition/"><strong>02</strong> Cordis 装配</a><a href="../event-sourced-session/"><strong>03</strong> 事件会话</a><span class="series-current"><strong>04</strong> 副作用治理</span><a href="../compaction-reconstruction/"><strong>05</strong> 压缩与重建</a><a href="../multi-agent-runtime/"><strong>06</strong> 多 Agent</a><a href="../self-referential-runtime/"><strong>07</strong> 持久扩展</a><a href="../"><strong>路线图</strong></a></nav>
             <figure class="hero-image">
-              <img src="../assets/effects-governed-route.png" alt="DeepSeek Harness 副作用治理主线：模型提出调用，会话写 tool/call，经前置策略与单调守卫后刷盘，在沙箱中执行工具体，最后写 tool/result 或进入崩溃修复" />
+              <img src="../assets/effects-governed-route.png" alt="会话记录工具调用，经策略、按需审批和权限检查，最外层调用等日志刷盘后执行，随后记录结果或在崩溃后修复" />
               <figcaption>副作用防线：先记账与授权，再过刷盘屏障，最后在受限环境里执行并按序写回结果。</figcaption>
             </figure>
           </section>
           <section class="article-body">
-            <p>一次改文件、发消息或调外部付款接口的操作，在时间轴上至少有四个节点：模型输出调用请求；运行时把“准备执行”刷到磁盘；外部世界真正收到动作；运行时把执行结果刷到磁盘。机器可能在任意两个节点之间断电，恢复逻辑必须严格依照磁盘上已经留下的证据做决定。</p>
-            <p>DeepSeek Harness 用四块拼图管住这条边界：<code>ToolsService</code> 搭配作用域执行器与批量调度器管好并发和顺序；检查点策略在不可逆动作前强制刷盘；人工审批和操作系统沙箱分别把关“准不准做”与“能碰哪块地盘”；最后由崩溃修复器把悬而未决的调用标成“未开始”或“结果未知”。</p>
+            <p>两种情况留下的记录可能完全一样。调度器接手调用就记下 <code>tool/call</code>，之后才检查权限。默认检查点策略会在工具开始执行前等日志落盘。写文件和保存返回值又是两次独立操作，进程可能在它们之间退出。</p>
+            <p>因此，恢复程序把这次调用标成 <code>TOOL_OUTCOME_UNKNOWN</code>。先检查文件里的断言。补丁已经生效，就可以继续跑测试，避免重复修改。</p>
 
             <div class="reading-contract">
-              <p><strong>这篇帮你搞清什么：</strong>读完以后，你能说明为什么 <code>tool/call</code> 必须在工具代码运行前落盘；作用域工具执行器和批量调度器怎样处理并行工具与顺序提交；三道落盘屏障分别挡在哪里；人工审批和沙箱如何各司其职；以及遇到 <code>TOOL_OUTCOME_UNKNOWN</code> 时为何必须先核实外部状态。</p>
+              <p>回到写文件之前，先安排两次并发读取。看看调度器什么时候提交结果，审批和沙箱各限制什么，以及哪些记录必须在执行前写进存储。</p>
             </div>
 
             <div class="evidence-note">
-              <p><strong>资料基线：</strong>本文核对自提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/4b399c39a6d1479cd84ca591b4d7c88e24d38a96"><code>4b399c3</code></a>（<code>0.2.3-alpha.2</code>），追踪工具执行管线（<code>dsh-tools</code>）、第一方 JSONL 存储与检查点策略组合路径。</p>
+              <p><strong>资料基线：</strong>本文核对自提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/c66d0951286d8351e85186dc50d660ae2703ba4c"><code>c66d095</code></a>（<code>0.4.1-alpha.1</code>），追踪工具执行管线（<code>dsh-tools</code>）、第一方 JSONL 存储与检查点策略组合路径。</p>
             </div>
 
             <h2>一、先把调用记进日志，再放进共享执行管线</h2>
-            <h3>1.1 作用域执行器与批量调度器怎样接力</h3>
-            <p>最新架构里，工具注册表与工具执行器彻底拆开：主循环写入包含工具调用的 <code>assistant/message</code> 后，直接把调用列表交给 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/index.ts#L326-L378"><code>ToolsService.execute()</code></a>。注册表按当前 Agent 作用域挑选注册好的 <code>ToolExecutor</code>（默认挂载原生执行器 <code>tool-executor-native</code>，代码模式则挂载 <code>tool-executor-ptc</code>）。</p>
-            <p>原生批量执行走共享的 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/batch.ts#L50-L96"><code>executeToolBatch()</code></a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/batch.ts#L117-L285"><code>runGroup()</code> / <code>BatchSettlement</code></a>：标记为并发安全（<code>isConcurrencySafe === true</code>）的相邻只读工具可以进有界并发池重叠执行，其余独占工具形成串行屏障。每启动一项前，<code>BatchSettlement.start()</code> 先向会话追加 <code>tool/call</code>（保留原始参数字符串）；所有工具体跑完后，结果按模型最初给出的顺序逐个经 <code>complete()</code> 结算为 <code>tool/result</code>，并把 <code>sourceEventSeqs</code> 指回对应的 <code>tool/call</code>。</p>
+            <h3>1.1 两个读取可以并行，写入要等谁</h3>
+            <p>模型想读测试日志、读断言文件，最后写补丁。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L553-L572"><code>ctx.tools.execute()</code></a> 从当前作用域选出根注册表。原生模式下这可以是三次直接调用。PTC 模式下模型提交 <code>run_code</code>，程序通过 SDK 调用内层工具，外层程序输出作为工具结果返回。没有可用的根注册表时，查询和执行都会报 <code>TOOL_REGISTRY_UNAVAILABLE</code>。</p>
+            <p>在原生批次中，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/batch.ts#L130-L213">调度器</a>为每次调用先记 <code>tool/call</code>，按模型给出的顺序做前置检查。若两个读取都声明了并发安全，工具体可以重叠运行。第二个先返回，要等第一个结果才能按序提交。第一个先返回，则可以先写它的 <code>tool/result</code>，即使第二个还在跑。独占的写补丁操作要等前一组结束。每个结果用 <code>sourceEventSeqs</code> 指回自己的调用。</p>
             <p>助手消息记录的是“模型提议”，<code>tool/call</code> 记录的是“调度器正式接手”。工具体只能在刷盘成功后执行，而后台批处理也可能更早把日志写进磁盘，因此<strong>磁盘上出现 <code>tool/call</code> 说明调度器已受理意图</strong>，恢复端必须保守地假定外部动作可能已经触发。</p>
             <figure class="hero-image">
               <img src="../assets/checkpoint-three-barriers.png" alt="三道独立落盘检查点：agent/pre-step、每次 llm/stream 首次消费前、最外层 tools/execute，各自调用 session/flush；嵌套工具复用外层检查点，刷盘失败阻止下游派发" />
@@ -82,13 +82,14 @@
             </figure>
 
             <h3>1.2 共享管线保证一道不可绕过的顺序</h3>
-            <p>无论是原生执行器还是代码沙箱里的嵌套工具调用，全走共享的 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/pipeline.ts#L191-L384"><code>ToolExecutionPipeline</code></a>，按三段推进：</p>
+            <p>假如断言文件在远程工作区，审批人还需要知道这次写入会落到哪台机器。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/pipeline.ts#L218-L293">执行管线</a>在策略运行前解析目标。跟随会话的工具通过 <code>exec.host</code> 取得远程目标，嵌套调用沿用父调用的目标。需要跟随远程目标却缺少支持的工具以 <code>HOST_UNSUPPORTED</code> 失败，避免改到同路径的本地文件。随后原生调用和 PTC 内层调用都经过以下阶段。</p>
             <ol>
-              <li><strong>准备阶段（<code>prepare</code>）：</strong>把参数做无损 JSON 快照并冻结，按模型顺序跑 <code>tools/pre-execute</code> 瀑布链（策略可返回放行、拒绝、询问或取消）。返回询问时走人工审批入口；通过后紧接着跑 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/index.ts#L385-L402">单调守卫 <code>checkGuards()</code></a>，确保已关上的门无法被后续钩子重新撬开。</li>
+              <li><strong>准备（<code>prepare</code>）</strong>。运行时把参数复制为不可变的 JSON 快照，按调用顺序执行 <code>tools/pre-execute</code>。策略可以允许、拒绝、请求审批或取消。获得许可后，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L585-L598"><code>checkGuards()</code></a> 依次检查全局和当前作用域继承的限制。第一项拒绝就能终止派发。</li>
               <li><strong>派发阶段（<code>dispatch</code>）：</strong>穿过 <code>tools/execute</code> 环绕链（落盘检查点就插在这里），然后把融合后的取消信号交给真正的工具正文。</li>
               <li><strong>收尾阶段（<code>complete</code>）：</strong>运行 <code>tools/post-execute</code> 后置钩子与定义自带的内容整理函数，冻结结果并通知 <code>tools/result</code> 观察者。</li>
             </ol>
-            <p>检查点策略只拦最外层调用（<code>exec.agent</code> 存在且 <code>exec.parent</code> 为空）。嵌套子工具直接复用外层已经越过的落盘屏障，既免去层层重复刷盘，也挡住了子工具绕过外层事实边界的路子。</p>
+            <p>假设读文件工具返回了含私密字段的 JSON。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/README.md">工具的返回值</a>可供程序继续计算，会话保存的是渲染后的内容和可选的展示信息。后置钩子只遮住展示文本，程序仍能拿到原值。要限制程序访问，策略须阻止执行或替换返回值。</p>
+            <p>落盘检查点只拦有 Agent 的最外层调用。PTC 内层工具复用外层的检查点，派发前仍要检查各自的权限。</p>
             <pre><code class="language-typescript">ctx.on('tools/execute', async (exec, next) =&gt; {
   if (exec.agent === undefined || exec.parent !== undefined) return next()
   await ctx.sessions.flush(exec.agent.session)
@@ -98,7 +99,7 @@
 
             <h2>二、内存提交与磁盘落盘分成两层能力</h2>
             <h3>2.1 存储后端管怎么写，检查点策略管何时必须写完</h3>
-            <p><code>Session.append()</code> 只保证内存里的原子提交；持久化插件平时可以在后台攒批异步落盘以节省磁盘 IO，代价是突然崩溃时会丢掉尚在缓冲区里的尾部事件。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-checkpoint-policy/README.md#L46-L54"><code>session-checkpoint-policy</code></a> 专门定义语义检查点：在跨出哪几步不可逆前进之前，必须强等 <code>session/flush</code> 把缓冲排空。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-checkpoint-policy/src/index.ts#L62-L82">检查点策略</a>决定什么时候等待 <code>ctx.sessions.flush(session)</code>。在默认配置中，持久化后端可以先把多次追加合并写入。假如本批的两项读取已经显示在界面上，进程却在下一次刷盘前退出，重启时能取回的结果取决于实际写入的前缀。</p>
 
             <h3>2.2 三道屏障守住三种不可逆前进</h3>
             <ol>
@@ -110,7 +111,7 @@
 
             <h2>三、人工审批和沙箱各自守一道关</h2>
             <h3>3.1 人工审批决定“这一次能不能放行”</h3>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/interaction/user-approval/README.md#L30-L86"><code>user-approval</code></a> 提供与渠道无关的一次性授权接口 <code>ctx.approval.request(req)</code>。审批策略只有两种取值：<code>ask</code> 会把请求发给在线交互端等待人工拍板；<code>never</code> 在发请求前直接拒绝（例如子 Agent 默认就固定为 <code>never</code>）。审批必须在开放回合内发起，并成对写入 <code>approval/asked</code> 与 <code>approval/decided</code> 审计事件。模型读不到这两条审计记录，只能看到工具最终结果以及追加在历史后的当前策略提示。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/interaction/user-approval/README.md"><code>user-approval</code></a> 提供与渠道无关的一次性授权接口 <code>ctx.approval.request(req)</code>。审批策略只有两种取值：<code>ask</code> 会把请求发给在线交互端等待人工拍板；<code>never</code> 在发请求前直接拒绝（例如子 Agent 默认就固定为 <code>never</code>）。审批必须在开放回合内发起，并成对写入 <code>approval/asked</code> 与 <code>approval/decided</code> 审计事件。模型读不到这两条审计记录，只能看到工具最终结果以及追加在历史后的当前策略提示。</p>
             <p>如果当前没有在线审批端、审批端抛错、请求被取消，或者审计日志追加失败，系统一律当拒绝处理。日志里最后一条 <code>approval/policy</code> 事件决定当前生效策略；调用方可传本地化的 <code>displayReason</code> 给界面展示，日志里原样保留英文 <code>reason</code> 供审计溯源。</p>
 
             <h3>3.2 沙箱决定“就算放行，程序也只能碰哪块地盘”</h3>
@@ -118,7 +119,7 @@
               <img src="../assets/approval-sandbox-boundaries.png" alt="审批与沙箱各守边界：ask 发起审批可得 allowed-once 或拒绝，never 直接拒绝；受限模式经 ctx.sandbox.confine 隔离，无可用后端报 SANDBOX_UNAVAILABLE；danger-full-access 显式绕过隔离" />
               <figcaption>两道独立防线：审批确认人的单次同意，沙箱在操作系统层面收紧子进程能读写的范围。</figcaption>
             </figure>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/sandbox/sandbox/README.md#modes-and-enforcement"><code>SandboxProvider</code></a> 支持 <code>read-only</code>（只读）与 <code>workspace-write</code>（仅限工作区写）两种受限模式。调用 <code>ctx.sandbox.confine(argv, policy)</code> 会返回加壳后的命令行参数和隔离完整度；本机缺少可用沙箱后端时直接报 <code>SANDBOX_UNAVAILABLE</code> 拒绝执行。只有显式选择 <code>danger-full-access</code> 才会绕开沙箱直接跑原命令。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/sandbox/sandbox/README.md#modes-and-enforcement"><code>SandboxProvider</code></a> 支持 <code>read-only</code>（只读）与 <code>workspace-write</code>（仅限工作区写）两种受限模式。调用 <code>ctx.sandbox.confine(argv, policy)</code> 会返回加壳后的命令行参数和隔离完整度；本机缺少可用沙箱后端时直接报 <code>SANDBOX_UNAVAILABLE</code> 拒绝执行。只有显式选择 <code>danger-full-access</code> 才会绕开沙箱直接跑原命令。</p>
             <p>本地沙箱提供方按平台自动选型：Linux 优先走 bubblewrap，其次尝试 Landlock；macOS 走 Seatbelt；Windows 走受限令牌加访问控制列表（ACL）。Windows 会给每个活跃的“会话 + 工作区”配对建独立临时目录、SID 与可撤销 ACE，在同工作区共享写权限的同时隔离临时文件；Windows 和较老的 Linux Landlock 内核会回报 <code>partial</code>（部分隔离），其中 Windows 存在硬链接路径别名、未限制普通读以及部分 AppContainer 目录不可读等已知边界，部署时须按安全要求评估。</p>
 
             <h2>四、JSONL 持久化怎样把日志变成可恢复前缀</h2>
@@ -127,15 +128,15 @@
               <img src="../assets/jsonl-durability.png" alt="JSONL 当前 v4 日志：旧格式先解码迁移，只读返回逻辑事件，写入经验证后无覆盖发布当前代；文件头与事件批各自独立编码校验，单写者持锁写入" />
               <figcaption>JSONL 落盘布局：独立校验的文件头加多帧批次，配合文件锁和无覆盖发布守住写入完整性。</figcaption>
             </figure>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-format-catalog/src/generated.ts#L12-L25">格式目录</a>把当前写入代定为 v4，默认文件名为 <code>session.v4.jsonl.zstd</code>（也可切到不压缩的纯 JSONL）。每代文件由一个独立校验的头部帧和若干事件批帧组成。写入句柄内部用 200ms 合并窗口攒批写盘；调用 <code>session/flush</code> 会立刻跳过等待窗口，强制排空并同步到磁盘。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-format-catalog/src/generated.ts">格式目录</a>把当前写入代定为 v4，默认文件名为 <code>session.v4.jsonl.zstd</code>（也可切到不压缩的纯 JSONL）。每代文件由一个独立校验的头部帧和若干事件批帧组成。写入句柄内部用 200ms 合并窗口攒批写盘；调用 <code>session/flush</code> 会立刻跳过等待窗口，强制排空并同步到磁盘。</p>
 
             <h3>4.2 首次建文件、写盘失败与半截尾帧</h3>
             <p><code>create(header)</code> 先返回写句柄、暂不建空文件；首次追加时把头部与事件一起写进临时文件并 <code>fsync</code>（对空会话显式调用 <code>flush</code> 也会发布仅含头部的合法文件）。POSIX 平台靠不覆盖目标的硬链接发布并同步父目录，Windows 走直写重命名；后续每批追加各自 <code>fsync</code>，一旦写入或同步报错立刻截断回原长度。</p>
             <p>如果崩溃恰好把最后一帧截成半截，读取端会抢救出这帧里已经完整解码的前几条记录；下次以写模式打开并在新批次落盘前，存储层先截掉残缺字节、把抢救出的记录重新稳妥写盘，再由恢复流程补齐缺失的结束事件。但如果完整帧本身校验和出错、解压失败或结构损坏，恢复直接拒绝。写入权在进程内独占，跨进程则靠内核锁保护：POSIX 在 <code>session.lock</code> 上加 <code>flock</code>，Windows 用命名信号量；锁随进程退出自动释放，卡死的活进程则会挡住第二个写者。</p>
 
             <h3>4.3 只读旧日志与正式发布新代文件分开处理</h3>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/src/generation.ts">迁移发布路径</a>从后端挑出的最高规范版本开始。<code>open(id, 'read')</code> 在内存中把旧日志解码、迁移并校验成当前逻辑事件，不改磁盘上的旧文件；<code>open(id, 'write')</code> 才会把迁移结果编码到同目录临时文件，交由独立 Worker 线程二次核验，确认源版本和相关子会话都没漂移后，无覆盖地发布出当前 v4 文件。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/src/migration-verifier.ts">验证器</a>要求同时收到成功回执且 Worker 进程以退出码 0 自然结束才算过关，原旧代文件始终保留原字节。</p>
-            <p>从旧版升到 v4 时，迁移器还会顺便收集直系子会话的头部与描述符，帮父会话补齐 <code>subagent/catalog</code> 目录。历史日志的指纹覆盖根目录里选中的日志元数据，因此只读访问保留旧物理代、首次写入成功后才转为当前代，详细开销与状态定义见 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/README.md#L73-L96">JSONL 存储文档</a>。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/src/generation.ts">迁移发布路径</a>从后端挑出的最高规范版本开始。<code>open(id, 'read')</code> 在内存中把旧日志解码、迁移并校验成当前逻辑事件，不改磁盘上的旧文件；<code>open(id, 'write')</code> 才会把迁移结果编码到同目录临时文件，交由独立 Worker 线程二次核验，确认源版本和相关子会话都没漂移后，无覆盖地发布出当前 v4 文件。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/src/migration-verifier.ts">验证器</a>要求同时收到成功回执且 Worker 进程以退出码 0 自然结束才算过关，原旧代文件始终保留原字节。</p>
+            <p>如果需要用 SQL 查询所有测试工具的失败记录，可以显式停用默认 JSONL 后端，改用同一存储根目录的 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-sqlite/README.md">SQLite 后端</a>。首次打开已有会话时它会导入 JSONL 并保留原文件。每条事件占一行，同一会话允许多个读者和一个写者。分叉时子会话引用父级已持久化的前缀，后续写入各自的历史。上面的文件帧与尾帧修复规则仅适用于 JSONL。</p>
 
             <h2>五、崩溃修复怎样区分“未开始”和“结果未知”</h2>
             <h3>5.1 磁盘前缀决定恢复提示</h3>
@@ -148,7 +149,7 @@
               <tr><td>已有 <code>tool/call</code>，缺少 <code>tool/result</code></td><td><code>TOOL_OUTCOME_UNKNOWN</code></td><td>只读或幂等操作可重试；其余先查外部状态或询问用户</td></tr>
               <tr><td><code>tool/call</code> 与 <code>tool/result</code> 都齐全</td><td>前缀完整</td><td>直接从下一步继续</td></tr>
             </tbody></table></div>
-            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/repair.ts#L99-L203"><code>ToolCallRecovery</code></a> 按助手提出调用的原顺序补齐缺失结果：只有同一回合、同一步骤且 <code>surfaceOp: 'append'</code> 的匹配结果才算把挂起调用结清，压缩裁剪产生的替换事件不会误结另一项调用。崩溃恢复紧接着补齐 <code>step/end</code> 和带中断原因的 <code>turn/end</code>。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/agent-loop/src/agent.ts#L359-L385">实时步骤出错路径</a>在关闭步骤前也会走同一套恢复器补齐保守结果，再把原错继续往外抛。</p>
+            <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/session/src/repair.ts#L105-L198"><code>ToolCallRecovery</code></a> 按助手提出调用的原顺序补齐缺失结果：只有同一回合、同一步骤且 <code>surfaceOp: 'append'</code> 的匹配结果才算把挂起调用结清，压缩裁剪产生的替换事件不会误结另一项调用。崩溃恢复紧接着补齐 <code>step/end</code> 和带中断原因的 <code>turn/end</code>。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/agent-loop/src/agent.ts#L355-L405">实时步骤出错路径</a>在关闭步骤前也会走同一套恢复器补齐保守结果，再把原错继续往外抛。</p>
             <p>会话分叉也共用这个恢复器，只是把回合结束原因写成 <code>forked</code>。由于父会话可能在分叉点之后继续跑完那项工具，分叉分支里哪怕看到 <code>TOOL_NOT_STARTED</code>，涉及外部副作用的重试依然要核对外部现状。</p>
 
             <h3>5.2 用 <code>callId</code> 对接外部幂等键</h3>
@@ -166,12 +167,12 @@
 
             <h2 id="sources">参考源码</h2>
             <ul>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/batch.ts#L50-L285">tools/batch.ts</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/pipeline.ts#L191-L384">tools/pipeline.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/tools/src/index.ts#L326-L402">tools/index.ts</a>：批量调度、共享管线、作用域执行器与单调守卫。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-checkpoint-policy/README.md#L46-L54">session-checkpoint-policy README</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-checkpoint-policy/src/index.ts#L63-L82">实现</a>：三道刷盘屏障与最外层工具边界。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/interaction/user-approval/README.md#L30-L86">user-approval README</a>：一次性审批、审计事件与失败即停。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/sandbox/sandbox/README.md#L56-L70">sandbox 契约</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/sandbox/sandbox-local/README.md#L69-L83">本地沙箱实现</a>：隔离模式、各平台后端与边界。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/session/session-persistence-jsonl/README.md#L73-L96">session-persistence-jsonl README</a>：帧布局、同步刷盘、版本迁移与半截尾帧恢复。</li>
-              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/core/session/src/repair.ts#L99-L203">repair.ts</a>：未闭合工具、步骤与回合的保守修复。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/batch.ts#L49-L222">tools/batch.ts</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/pipeline.ts#L298-L380">tools/pipeline.ts</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L432-L470">tools/index.ts</a>：批量调度、共享管线、根工具注册表与权限检查。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-checkpoint-policy/README.md">session-checkpoint-policy README</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-checkpoint-policy/src/index.ts#L62-L82">实现</a>：三道刷盘屏障与最外层工具边界。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/interaction/user-approval/README.md">user-approval README</a>：一次性审批、审计事件与失败即停。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/sandbox/sandbox/README.md">sandbox 契约</a> 与 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/sandbox/sandbox-local/README.md">本地沙箱实现</a>：隔离模式、各平台后端与边界。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/README.md">session-persistence-jsonl README</a>：帧布局、同步刷盘、版本迁移与半截尾帧恢复。</li>
+              <li><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/session/src/repair.ts#L105-L198">repair.ts</a>：未闭合工具、步骤与回合的保守修复。</li>
             </ul>
 
             <nav class="chapter-pager" aria-label="章节导航">
