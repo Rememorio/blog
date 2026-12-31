@@ -110,7 +110,7 @@
             <div class="note">
               <p>
                 <strong>源码与实验依据：</strong>
-                实现链接固定到 tRPC-Agent-Go 快照 <code>6f57fd342d0813e33cd0fa762bf47856b98cc896</code>（2026-11-26）；
+                记忆服务以这个 tRPC-Agent-Go 提交为基线 <code>6f57fd342d0813e33cd0fa762bf47856b98cc896</code>（2026-11-26）；
                 LoCoMo 基准报告固定到 <code>c9aabe56c0eb1cb80e927d2a34ecc72658173cbe</code>。初始 Memory 服务引入见
                 <a href="https://github.com/trpc-group/trpc-agent-go/commit/b86db0de90d13b6fccd4c98795403029fd95f5f9">PR #70 提交</a>；
                 评测数据反映对应模型、提示词、存储后端与检索预算下的实测表现。
@@ -132,7 +132,7 @@
                 </thead>
                 <tbody>
                   <tr><td>昨天 12 KB 的原始日志输出</td><td>Session Events + Session Recall</td><td>保留原样证据，按需翻阅即可。</td></tr>
-                  <tr><td>“已排除网络问题”</td><td>Session Summary</td><td>帮当前工单续跑，随任务结束过期。</td></tr>
+                  <tr><td>“已排除网络问题”</td><td>Session Summary</td><td>帮助当前工单续跑。Redis 按 <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/session/redis/summary_test.go#L932-L999"><code>SessionTTL</code></a> 设置摘要有效期，值为 0 时不设过期时间。</td></tr>
                   <tr><td>“用户生产环境使用 Go 1.24”</td><td>Memory <code>KindFact</code></td><td>跨会话稳定有效，适合直接命中。</td></tr>
                   <tr><td>“2026-07-20 在上海机房轮换过证书”</td><td>Memory <code>KindEpisode</code></td><td>附带绝对时间、参与者和地点，便于时序检索。</td></tr>
                 </tbody>
@@ -146,19 +146,14 @@
 
             <h2 id="memory-lifecycle">二、一条“升级到 Go 1.24”怎样走完写入生命周期</h2>
 
-            <h3>2.1 只扫增量、按用户分流，条件不满足就静默跳过</h3>
+            <h3>2.1 先筛选增量，再按用户分配抽取任务</h3>
             <p>
-              前台 run 结束后，Runner 把 Session 丢给后台 worker（默认 1 个 worker、队列容量 10、单任务超时 30 秒），
-              并用 <code>context.WithoutCancel</code> 让 HTTP 请求结束后后台整理照常完成。worker 按 <code>AppName + UserID</code>
-              稳定哈希分队列，保证同一个用户的两批更新按先后顺序执行；队列满且原调用未取消时退回同步兜底
-              （<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/internal/memory/auto.go#L341-L420"><code>EnqueueJob</code></a>）。
+              用户说“我们已经把生产环境升到 Go 1.24 了”。本轮收尾时，Runner 触发自动记忆抽取。<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/internal/memory/auto.go#L802-L855"><code>scanDeltaSince</code></a> 先扫描 <code>Session.State["memory:last_extract_at"]</code> 之后的事件，跳过空消息、工具结果和带工具调用的消息。
+              假设这次只新增了用户的说明和助手的回复。配置 <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/extractor/checker.go#L32-L84"><code>CheckMessageThreshold(2)</code></a> 时，恰好两条还不够，消息数要大于 2 才触发。也可以用 <code>ChecksAll</code> 或 <code>ChecksAny</code> 组合条数和时间条件。检查没通过时，任务不入队，游标留在原处，下次还能扫到这条升级消息。
             </p>
             <p>
-              worker 读取游标 <code>Session.State["memory:last_extract_at"]</code> 之后的新事件，只留有正文的 user/assistant 消息、
-              跳过工具调用与长日志（<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/internal/memory/auto.go#L802-L872"><code>scanDeltaSince</code></a>），
-              再用纯 Go 函数 <code>Checker</code> 判断这批增量值不值得花一次模型调用（比如消息条数严格大于 <code>n</code> 或距离上次超过设定时长；
-              支持 <code>ChecksAll</code> / <code>ChecksAny</code> 组合，返回 false 直接结束且不推进游标，见
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/extractor/checker.go#L21-L85"><code>Checker</code></a>）。
+              通过检查后，<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/internal/memory/auto.go#L359-L445"><code>EnqueueJob</code></a> 用 <code>context.WithoutCancel</code> 让已入队的任务脱离原请求的取消信号。默认有一个 worker，队列容量 10，单任务超时 30 秒。同一进程内，<code>AppName + UserID</code> 相同的任务按哈希进入同一队列。
+              如果队列满了，原请求仍有效时会直接同步抽取，已经取消则跳过这次兜底。同步抽取可能和正在运行的旧任务重叠。排查版本被覆盖的问题时，要对照两次实际写入的时间。
             </p>
 
             <h3>2.2 抽取前先查旧记忆，让模型提议结构化操作</h3>
@@ -205,7 +200,7 @@ Extractor 提议：update(memory_id="memory-17", memory="用户的生产环境�
             <details>
               <summary>展开看写入细节：游标推进边界、Canonical ID 轮换与可选助手建议抽取</summary>
               <ul>
-                <li><strong>游标与单条失败边界</strong>：整批抽取与对账跑完后推进 <code>Session.State["memory:last_extract_at"]</code>（<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/internal/memory/auto.go#L780-L796">游标读写</a>）；查旧记忆、调用模型或整体超时会保留游标待重试。单条存储写失败只记日志继续后续条目，运维需单独告警操作级写失败。</li>
+                <li><strong>游标与写入结果。</strong>检索旧记忆和回退读取都失败，或抽取器报错时，<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/internal/memory/auto.go#L470-L553">游标留在原处</a>。进入逐条写入后，单条失败只记日志，后面的操作继续，整批结束后游标仍可前进。要确认升级记录是否保存，还得查存储里的正文。</li>
                 <li><strong>统一 ID 轮换合同</strong>：更新正文或参与身份计算的事件元数据后，Memory、Redis 与 SQL 后端按统一规则生成新 canonical ID（topics 不参与身份计算）：源记录必须有效，若新 ID 已有活跃冲突记录则报错且两条记录均保持原样，<code>UpdateResult.MemoryID</code> 仅在落盘成功后更新（<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/memory.go#L180-L193">更新合同</a>）。跨会话请始终靠 <code>AppName + UserID</code> 定位用户记忆。</li>
                 <li><strong>可选第二阶段（助手建议抽取）</strong>：显式配置 <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/extractor/assistant.go#L79-L147"><code>WithAssistantEpisodeExtraction</code></a> 后，会在普通抽取完成后挑出有复用价值的问答配对，把助手给过的排障建议存成普通 Episode（默认关闭），记住“曾给出什么方案”同时与用户已执行的事实分开。</li>
               </ul>
@@ -297,7 +292,7 @@ RRF 融合：[富士山行程, Alice + 富士山, 徒步偏好]  -&gt;  0.80 Jac
             </details>
 
             <p>
-              如果新会话仍然答成 Go 1.23，先查“升级到 Go 1.24”有没有写进记忆，再查它排在第几位。允许模型翻原始对话，会掩盖这两处遗漏。
+              新会话仍答 Go 1.23 时，先查升级消息是否达到了抽取条件。正文从 1.23 改为 1.24 后，<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/inmemory/service_test.go#L129-L165">记忆编号也会变化</a>。按 <code>AppName + UserID</code> 读回新条目，核对正文，再查新编号在检索结果里排第几。允许模型翻原始对话，写入或检索遗漏的问题就可能被掩盖。
               另一套 <a href="https://github.com/trpc-group/trpc-agent-go-benchmark/blob/e27ecba1c7c4873b2f2399f5781bbaf3cd0a2e6a/memory/README.md#L359-L371">LongMemEval 实验</a>用固定的样本清单和 Runner 回放生成同一份 <code>turn-pair-fragment</code> 建库计划，交给各个记忆实现。答题时模型只看问题、提问日期和检索到的记忆。这项实验单独评估记忆链路，分数与上面的 LoCoMo 实验分开看。
             </p>
 

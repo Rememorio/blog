@@ -111,7 +111,7 @@
             <div class="note">
               <p>
                 <strong>Pinned sources:</strong>
-                implementation links target tRPC-Agent-Go snapshot <code>6f57fd342d0813e33cd0fa762bf47856b98cc896</code> (2026-11-26);
+                the memory service walkthrough uses tRPC-Agent-Go commit <code>6f57fd342d0813e33cd0fa762bf47856b98cc896</code> (2026-11-26);
                 LoCoMo benchmark citations target <code>c9aabe56c0eb1cb80e927d2a34ecc72658173cbe</code>. Initial memory support landed in
                 <a href="https://github.com/trpc-group/trpc-agent-go/commit/b86db0de90d13b6fccd4c98795403029fd95f5f9">commit #70</a>;
                 measurements reflect the specified model, prompt, storage backend, and retrieval budget.
@@ -130,7 +130,7 @@
                 </thead>
                 <tbody>
                   <tr><td>Yesterday's 12 KB raw log dump</td><td>Session Events + Session Recall</td><td>Exact raw evidence kept intact for on-demand lookup.</td></tr>
-                  <tr><td>“Network failure has been ruled out”</td><td>Session Summary</td><td>Advances the active case and expires with it.</td></tr>
+                  <tr><td>“Network failure has been ruled out”</td><td>Session Summary</td><td>Helps resume the case. Redis uses <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/session/redis/summary_test.go#L932-L999"><code>SessionTTL</code></a> for summary expiry. A value of zero sets no expiry.</td></tr>
                   <tr><td>“Production runs Go 1.24”</td><td>Memory <code>KindFact</code></td><td>Stable user knowledge reusable across future sessions.</td></tr>
                   <tr><td>“Certificate rotated in Shanghai on 2026-07-20”</td><td>Memory <code>KindEpisode</code></td><td>Event anchored by absolute time, participants, and location.</td></tr>
                 </tbody>
@@ -145,20 +145,14 @@
 
             <h2 id="memory-lifecycle">2. Follow “upgraded to Go 1.24” through the write pipeline</h2>
 
-            <h3>2.1 Delta scanning, user-sharded queues, and deterministic checkers</h3>
+            <h3>2.1 Filter new messages before queuing extraction by user</h3>
             <p>
-              After a foreground run completes, Runner hands Session to a background worker (defaults: 1 worker, queue size 10, 30-second job
-              timeout) detached via <code>context.WithoutCancel</code> so closing the HTTP stream leaves accepted jobs running.
-              Hashing <code>AppName + UserID</code> serializes one user's writes in order while allowing other users to run concurrently;
-              a full queue falls back to synchronous execution if the caller context is still alive
-              (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/internal/memory/auto.go#L341-L420"><code>EnqueueJob</code></a>).
+              The user says, “We upgraded production to Go 1.24.” At the end of the run, Runner triggers automatic memory extraction. <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/internal/memory/auto.go#L802-L855"><code>scanDeltaSince</code></a> scans events after <code>Session.State["memory:last_extract_at"]</code>, skipping empty messages, tool results, and messages containing tool calls.
+              Suppose only the user’s statement and the assistant’s reply are new. With <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/extractor/checker.go#L32-L84"><code>CheckMessageThreshold(2)</code></a>, exactly two messages fall short. The count must exceed two. Use <code>ChecksAll</code> or <code>ChecksAny</code> to combine count and time conditions. If the check fails, no job is queued and the cursor stays put, so the next scan can still pick up the upgrade.
             </p>
             <p>
-              The worker scans only Events newer than <code>Session.State["memory:last_extract_at"]</code>, keeps non-empty user and assistant
-              messages, skips tool outputs (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/internal/memory/auto.go#L802-L872"><code>scanDeltaSince</code></a>),
-              and gates extraction with pure Go <code>Checker</code> functions (strictly more than <code>n</code> messages, elapsed interval,
-              or <code>ChecksAll</code> / <code>ChecksAny</code> compositions; returning false skips cleanly without advancing the cursor;
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/extractor/checker.go#L21-L85"><code>Checker</code></a>).
+              After the check passes, <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/internal/memory/auto.go#L359-L445"><code>EnqueueJob</code></a> uses <code>context.WithoutCancel</code> to detach queued work from the request’s cancellation signal. The defaults are one worker, a queue of ten, and a 30-second job timeout. Within a process, jobs with the same <code>AppName + UserID</code> hash to the same queue.
+              If the queue fills up, a live caller runs extraction synchronously. A cancelled caller skips that fallback. Synchronous extraction can overlap an earlier job. If an old version resurfaces, compare the times of the actual writes.
             </p>
 
             <h3>2.2 Search existing memories first so updates replace stale facts</h3>
@@ -207,7 +201,7 @@ Extractor proposal: update(memory_id="memory-17", memory="The user's production 
             <details>
               <summary>Write-boundary details: cursor advancement, canonical ID rotation, and assistant episodes</summary>
               <ul>
-                <li><strong>Cursor vs. per-op writes</strong>: <code>Session.State["memory:last_extract_at"]</code> advances after extraction and reconciliation finish (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/internal/memory/auto.go#L780-L796">cursor helpers</a>). Search, extractor, or timeout errors keep the cursor intact for retry; single storage-write errors log and continue, requiring operation-level alerting.</li>
+                <li><strong>Cursor and writes.</strong> The <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/internal/memory/auto.go#L470-L553">cursor stays put</a> if both the search and fallback read fail, or the extractor returns an error. During individual writes the worker logs each failure and continues, so the cursor can advance even after a failed write. Check the stored text to verify the upgrade.</li>
                 <li><strong>Consistent canonical ID rotation</strong>: modifying text or identity-bearing episode metadata rotates the canonical ID uniformly across in-memory, Redis, and SQL backends (topics leave identity unchanged). An active target conflict aborts cleanly leaving both records untouched, and <code>UpdateResult.MemoryID</code> changes only after commit (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/memory.go#L180-L193">update contract</a>). Always address user memory across sessions by <code>AppName + UserID</code>.</li>
                 <li><strong>Optional assistant-advice stage</strong>: enabling <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/memory/extractor/assistant.go#L79-L147"><code>WithAssistantEpisodeExtraction</code></a> runs a second pass storing reusable assistant suggestions as regular Episodes (off by default), keeping past advice distinct from executed user facts.</li>
               </ul>
@@ -299,7 +293,7 @@ RRF merge:    [Mt. Fuji trip, Alice + Mt. Fuji, hiking preference] -&gt; 0.80 Ja
             </details>
 
             <p>
-              If a fresh session still answers Go 1.23, check whether the upgrade to Go 1.24 made it into memory, then check its retrieval rank. Letting the model read the original conversation can hide either failure.
+              If a fresh session still answers Go 1.23, first check whether the upgrade qualified for extraction. Changing the text from 1.23 to 1.24 also <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/memory/inmemory/service_test.go#L129-L165">changes the memory ID</a>. Read entries for <code>AppName + UserID</code>, verify the new text, and check where the new ID ranked in retrieval. Access to the original transcript could mask a missed write or retrieval.
               The separate <a href="https://github.com/trpc-group/trpc-agent-go-benchmark/blob/e27ecba1c7c4873b2f2399f5781bbaf3cd0a2e6a/memory/README.md#L359-L371">LongMemEval benchmark</a> uses a fixed manifest and Runner replay to derive one immutable <code>turn-pair-fragment</code> build plan for all memory implementations. At answer time the model sees only the question, its date, and retrieved memories. Evaluate those memory-only scores separately from the LoCoMo results above.
             </p>
 
