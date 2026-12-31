@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>How Hooks Intercept Prompts, Tools, and Turn Completion | Claude Code Source Notes (Part 8)</title>
+    <title>What Claude Code Hooks Can Block | Claude Code Source Notes (Part 8)</title>
     <meta
       name="description"
-      content="Walk through blocking edits to generated/, running type checks after code changes, and restoring context after compaction to see how Claude Code matches Hooks, parses JSON and exit code 2, merges risk decisions, and handles async scripts."
+      content="Follow three Claude Code hooks through matching, permissions, exit codes, and failure handling. Block an edit, report a type error, and restore context after compaction."
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="How Hooks Intercept Prompts, Tools, and Turn Completion" />
+    <meta property="og:title" content="What Claude Code Hooks Can Block" />
     <meta
       property="og:description"
-      content="See where Claude Code places hook checkpoints across prompts, tools, turn completion, and compaction, and how hook output steers the next step."
+      content="Follow three Claude Code hooks through matching, permissions, exit codes, and failure handling. Block an edit, report a type error, and restore context after compaction."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/hook-tool-gate.png" />
@@ -56,238 +56,209 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code Source Notes · Part 8</p>
-            <h1>How Hooks Intercept Prompts, Tools, and Turn Completion</h1>
-            <p class="lead">
-              While fixing <code>discount.test.ts</code> in the order-service repo, the team wants three enforceable guardrails:
-              block any edit inside <code>generated/</code>, run a TypeScript type check automatically after every <code>.ts</code> edit,
-              and re-inject workspace context after long-session compaction. All three run through Hooks—structured checkpoints wired directly into the execution path where your scripts steer what happens next.
-            </p>
+            <h1>What Claude Code Hooks Can Block</h1>
+            <p class="lead">The discount type is generated from a schema. When the model tries to edit <code>generated/discount.ts</code>, you want it to change the schema instead. After that edit, you want a type check. Both scripts can find a problem. Only the first runs in time to prevent the write.</p>
             <div class="meta-line">
               <span>Series 8 / 10</span>
-              <span>Core mechanics: matching, output protocol &amp; risk precedence</span>
-              <span>Scope: 2026-03-31 public mirror snapshot</span>
+              <span>Before a tool, after it, and at turn end</span>
+              <span>Public source snapshot · 2026-03-31</span>
             </div>
             <figure class="hero-image">
-              <img
-                src="../assets/hook-tool-gate.png"
-                alt="Tool hooks along the execution pipeline: PreToolUse runs after argument validation and before permission checks, and PostToolUse runs after tool execution succeeds"
-              />
-              <figcaption>Along the tool pipeline: PreToolUse stands ahead of permissions and execution, while PostToolUse inspects the result right after.</figcaption>
+              <img src="../assets/hook-tool-gate.png" alt="After initial validation, PreToolUse can change arguments or provide a permission decision. PostToolUse can add context and replace MCP output." />
+              <figcaption>For the same call, the pre-execution hook sees the proposed arguments. The post-execution hook also sees the result. The right edge shows delivery. Built-in tools construct the result block before this hook runs.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
+            <div class="reading-contract">
+              <p><strong>Start with the caller waiting for the hook.</strong> The input handler decides whether to send a prompt. The tool runner decides whether an operation can proceed. At turn end, the loop decides whether to ask the model for another step. One exit code can lead to three different actions.</p>
+            </div>
+            <div class="evidence-note">
+              <p>The <a href="https://code.claude.com/docs/en/hooks">Claude Code hooks reference</a> describes events and configuration. The examples follow how the client in this <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">source snapshot</a> interprets output from command hooks.</p>
+            </div>
+
+            <h2 id="1-where-hooks-sit-across-a-turn">1. From the prompt to the proposed edit</h2>
+
             <p>
-              In Claude Code, a Hook works like an automated checkpoint on an assembly line:
-              whenever the runtime reaches a lifecycle boundary, it packages the live state as JSON and passes it to your script.
-              Your script returns a structured reply, and the runtime decides whether to block the action, rewrite tool arguments, or feed check results back into the next model turn.
+              When you enter “Fix the discount tests,” the client first determines whether the input calls for a model request. Only then does it run <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processUserInput.ts#L174-L240"><code>UserPromptSubmit</code></a>. A script could add “The discount type is generated from a schema.” If it returns a blocking error, the client sets <code>shouldQuery</code> to <code>false</code> and returns only a system warning containing the original input.
             </p>
 
-            <div class="reading-contract">
-              <p>
-                <strong>What this chapter covers:</strong> Which checkpoint each Hook owns across a turn;
-                how structured JSON replies and exit code 2 work, and how conflicting hooks resolve by risk precedence;
-                why background async hooks report after the fact, and why compaction fires <code>SessionStart</code> a second time.
-              </p>
-            </div>
-
-            <div class="evidence-note">
-              <p>
-                <strong>Source scope:</strong> Event definitions and configuration follow the
-                <a href="https://code.claude.com/docs/en/hooks">Claude Code Hooks docs</a>.
-                Matching, parsing, decision merging, and call sites are verified against the
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public mirror snapshot</a>.
-              </p>
-            </div>
-
-            <h2>1. Where Hooks Sit Across a Turn</h2>
             <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/entrypoints/sdk/coreSchemas.ts#L355-L410"><code>HOOK_EVENTS</code> and base input schemas</a>
-              define the contract for every checkpoint. Every hook receives the session ID, transcript path, current working directory, and permission mode, plus event-specific fields:
+              Suppose the prompt goes through and the model requests <code>Edit</code>. The client <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L615-L689">checks the schema and the tool’s own validation rules</a> first. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L3418-L3435">pre-execution hook</a> then gets the arguments. Here is an excerpt of the JSON the script reads from standard input.
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-json">{
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Edit",
+  "tool_use_id": "toolu_C",
+  "tool_input": {
+    "file_path": "/project/generated/discount.ts",
+    "old_string": "rate: number",
+    "new_string": "rate: number|null"
+  }
+}</code></pre>
+              <figcaption>The <code>tool_name</code> selects matching tool hooks. The script needs <code>tool_input.file_path</code> to tell which file is about to change.</figcaption>
+            </figure>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/entrypoints/sdk/coreSchemas.ts#L387-L423">base input</a> also includes the session ID, transcript path, and working directory. Permission mode is optional. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L3460-L3476"><code>PostToolUse</code></a> receives the same call ID plus a <code>tool_response</code>, so the two notifications can be matched.
+            </p>
+
+            <h2 id="2-how-matching-scripts-are-selected">2. Why a script might never run</h2>
+
+            <p>
+              To check generated files, set the <code>PreToolUse</code> matcher to <code>Edit|Write</code>. It <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1346-L1375">matches two tool names</a>. The script can resolve the path against the working directory and check it against the project’s <code>generated/</code> directory. This configuration covers those two calls. A write through Bash falls outside the matcher.
+            </p>
+
+            <p>
+              First check <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1978-L2009">execution settings and workspace trust</a>. Disabling all hooks, running in simple mode, or leaving an interactive workspace untrusted skips execution here. Next check <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1492-L1550">configuration sources</a>. The client combines a settings snapshot, registered hooks, and hooks for the current session. Managed-only policy skips plugin and session hooks.
+            </p>
+
+            <p>
+              Finally inspect <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1615-L1633">the event’s match field</a>. <code>SessionStart</code> uses the source, and compaction events use the trigger. Command hooks are deduplicated by <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1444-L1455">source root</a>, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1732-L1756">shell, command, and condition</a>. An optional <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1819-L1848"><code>if</code> filter</a> must be evaluable and match the tool input.
+            </p>
+
+            <h2 id="3-how-the-runtime-reads-your-script-s-reply">3. How a script refuses an edit</h2>
+
+            <p>
+              Suppose the script confirms that the target is the generated file. Have it print this object to standard output and exit successfully. The reason points the model toward the source schema.
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-json">{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "Update the source schema and regenerate generated/discount.ts."
+  }
+}</code></pre>
+              <figcaption>The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L581-L623">client checks the event name and extracts the decision</a>. A <code>deny</code> blocks this call, and the runner builds an error result for <code>toolu_C</code>.</figcaption>
+            </figure>
+
+            <p>
+              <strong>Test a broken script as well.</strong> For synchronous command hooks the client first <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L399-L415">tries to parse stdout</a>. Output starting with <code>{</code> but containing invalid syntax <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L443-L450">falls back to plain text</a>. Valid JSON with an invalid enum value produces a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2499-L2531">non-blocking validation error</a>.
             </p>
 
             <div class="table-wrap">
               <table>
-                <thead>
-                  <tr>
-                    <th>Checkpoint</th>
-                    <th>When It Fires</th>
-                    <th>What It Can Change</th>
-                  </tr>
-                </thead>
+                <thead><tr><th>Script output</th><th>Effect of one synchronous pre-execution hook</th></tr></thead>
                 <tbody>
-                  <tr>
-                    <td><code>UserPromptSubmit</code></td>
-                    <td>After the user hits Enter, before calling the model</td>
-                    <td>Block the submission, or inject extra background context into the turn.</td>
-                  </tr>
-                  <tr>
-                    <td><code>PreToolUse</code></td>
-                    <td>After argument validation, before permission evaluation</td>
-                    <td>Block the tool, rewrite arguments, append context, or suggest allow / ask / deny.</td>
-                  </tr>
-                  <tr>
-                    <td><code>PostToolUse</code></td>
-                    <td>After tool execution returns a result</td>
-                    <td>Surface errors, append context, or—for MCP tools—replace the tool output directly.</td>
-                  </tr>
-                  <tr>
-                    <td><code>SessionStart</code></td>
-                    <td>On startup, resume, <code>/clear</code>, or after compaction</td>
-                    <td>Inject baseline context, initial messages, or watched file paths.</td>
-                  </tr>
-                  <tr>
-                    <td><code>Stop</code></td>
-                    <td>When the model stops calling tools and prepares to finish</td>
-                    <td>Allow the turn to end, or feed back "<code>pnpm test</code> still fails—keep fixing" to continue the loop.</td>
-                  </tr>
-                  <tr>
-                    <td><code>PreCompact</code> / <code>PostCompact</code></td>
-                    <td>Before summary generation / right after the summary completes</td>
-                    <td>Add instructions to steer what compaction preserves; inspect the finished summary afterward.</td>
-                  </tr>
+                  <tr><td>Valid JSON shown above</td><td>Deny this call</td></tr>
+                  <tr><td>Plain text, exit 0</td><td>Success without a permission decision</td></tr>
+                  <tr><td>Plain text, exit 2</td><td>Turn stderr into blocking feedback</td></tr>
+                  <tr><td>Plain text, other nonzero exit</td><td>Report a non-blocking error</td></tr>
+                  <tr><td>Valid JSON with <code>&quot;refuse&quot;</code> as <code>permissionDecision</code></td><td>Validation fails without a denial</td></tr>
                 </tbody>
               </table>
             </div>
 
-            <h2>2. How Matching Scripts Are Selected</h2>
             <p>
-              At each checkpoint, the client gathers and filters runnable hooks in three steps:
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2616-L2696">plain-text branch</a> turns exit code 2 into a blocking error. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L481-L498">pre-execution handler</a> converts that error into a denial. Exceptions reaching the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2698-L2729">general error handler</a> produce non-blocking reports. For a write restriction, test a matching path, an ordinary path, and a broken script separately.
             </p>
-            <ol>
-              <li><strong>Merge sources:</strong> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1492-L1566"><code>getHooksConfig()</code></a> combines hooks registered by settings files, plugins, skills, and the active session (skipping plugin and session hooks when an organization enables managed-hooks-only mode).</li>
-              <li><strong>Match checkpoint keys:</strong> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1603-L1874"><code>getMatchingHooks()</code></a> extracts the event's match value—tool name for tool events, startup source for <code>SessionStart</code>, trigger mode for compaction—supporting exact text, pipe-delimited lists, and regex patterns. Tool hooks also support an extra <code>if</code> filter such as <code>Bash(git *)</code>.</li>
-              <li><strong>Verify trust and deduplicate:</strong> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1952-L2013"><code>executeHooks()</code></a> checks the global hook switch and workspace trust state, then deduplicates hooks by source before spawning processes.</li>
-            </ol>
 
-            <h2>3. How the Runtime Reads Your Script's Reply</h2>
+            <h3 id="3-1-two-hard-safeguards-on-tool-hooks">3.1 Permission decisions and stop signals</h3>
+
             <p>
-              When a hook writes to stdout, Claude Code translates the output through
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L399-L737"><code>parseHookOutput()</code> and <code>processHookJSONOutput()</code></a>.
-              Output starting with <code>{</code> that conforms to the JSON schema executes field by field. Plain text output is governed by exit code:
-              <strong>exit code 0 passes, exit code 2 is a compact hard block that sends the error message back to the model, and any other non-zero exit code surfaces as a standard error to the user.</strong>
+              Several pre-execution hooks can run concurrently. When they all return structured permission decisions, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2820-L2867">the merger</a> gives <code>deny</code> priority over <code>ask</code>, and <code>ask</code> over <code>allow</code>. That precedence covers the permission field. Blocking errors from plain exit code 2 are <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2744-L2766">delivered separately</a>, and the runner <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L831-L841">updates the decision it holds</a>. Configuration order cannot determine the sequence of mixed responses.
+            </p>
+
+            <p>
+              With only <code>{&quot;continue&quot;:false}</code>, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L517-L536">parser</a> sets a flag to stop further processing. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L995-L1001">tool runner</a> still checks permission. An approved tool can finish writing before the runner <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1571-L1582">adds the stop notification</a>. Use an explicit <code>deny</code> to prevent the write.
+            </p>
+
+            <figure class="figure">
+              <img src="../assets/permission-decision-stack.png" alt="Normal permission handling considers denials, asks, and tool safety checks. A hook approval has a separate rule-check path." />
+              <figcaption>The diagram shows normal permission handling. A pre-execution approval can take a shorter rule-check path.</figcaption>
+            </figure>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L347-L406">An <code>allow</code> is conditional</a>. If interaction is still needed or a callback is mandatory, the runner invokes <code>canUseTool</code>. Otherwise it <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1071-L1155">checks rules and tool permissions</a>. Denials stand, and matching ask rules or safety checks send the call back to the permission callback.
+            </p>
+
+            <p>
+              For a hook’s <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L408-L432"><code>ask</code></a>, the terminal callback <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useCanUseTool.tsx#L32-L39">takes that pending decision directly</a>. A hook can also supply only <code>updatedInput</code> for subsequent permission handling. Supply the full input when rewriting it. Initial <code>validateInput()</code> happened before the hook, and the runner does not guarantee a second round of every semantic check.
+            </p>
+
+            <h3 id="3-2-offloading-slow-checks-async-hooks-report-after-execution">3.2 The edit succeeded but the type check failed</h3>
+
+            <p>
+              The model now edits the source file. A <code>PostToolUse</code> script runs <code>tsc --noEmit</code> and finds a missing null check on line 42 of <code>discount.ts</code>. The built-in editor’s <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1476-L1499">result block already exists</a>. The script can give the model extra context while the edit remains on disk.
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-json">// Case 1: PreToolUse blocks edits inside generated/
-{
-  "hookSpecificOutput": {
-    "hookEventName": "PreToolUse",
-    "permissionDecision": "deny",
-    "permissionDecisionReason": "Editing files in generated/ is forbidden. Update the upstream schema and regenerate."
-  }
-}
-
-// Case 2: PostToolUse runs tsc and feeds diagnostics back to the model
-{
+              <pre><code class="language-json">{
   "hookSpecificOutput": {
     "hookEventName": "PostToolUse",
-    "additionalContext": "tsc reported a missing null check in src/discount.ts at line 42."
+    "additionalContext": "rate may be null on line 42 of discount.ts. Handle that case."
   }
 }</code></pre>
-              <figcaption>Structured JSON lets scripts block risky edits or feed exact diagnostics directly into the next model turn.</figcaption>
+              <figcaption>This example turns a type-check result into a diagnostic. For an MCP tool, the hook can also supply <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L133-L151"><code>updatedMCPToolOutput</code></a>. The runner <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1540-L1542">builds that result block afterward</a>.</figcaption>
             </figure>
 
             <p>
-              When three hooks match the same checkpoint and vote allow, ask, and deny at once, the
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2743-L2885">decision merger</a>
-              enforces strict risk precedence: <strong><code>deny &gt; ask &gt; allow</code></strong>. A single deny vote overrides every allow vote.
-            </p>
-
-            <h3>3.1 Two Hard Safeguards on Tool Hooks</h3>
-            <p>
-              Tool hooks obey two fixed boundaries:
-            </p>
-            <ul>
-              <li><strong>A <code>PreToolUse</code> allow still respects configured deny and ask rules:</strong> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L321-L433"><code>resolveHookPermissionDecision()</code></a> still runs rule checks and protected-path validation.</li>
-              <li><strong><code>PostToolUse</code> output replacement applies to MCP tools only:</strong> Built-in tools such as <code>Read</code> and <code>Bash</code> accept appended context while keeping their original output untouched (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L39-L190"><code>toolHooks.ts</code></a>), keeping local file and shell output authentic.</li>
-            </ul>
-
-            <figure class="figure">
-              <img
-                src="../assets/permission-decision-stack.png"
-                alt="Normal permission stack: deny rules, ask rules, tool checks, and safety checks take precedence over bypass modes and default allows"
-              />
-              <figcaption>When PreToolUse recommends allow, Claude Code takes a lighter rule-check fast path while keeping deny rules, ask rules, and safety path checks ahead of approval.</figcaption>
-            </figure>
-
-            <h3>3.2 Offloading Slow Checks: Async Hooks Report After Execution</h3>
-            <p>
-              If you want to run a 30-second test suite after every file edit while keeping the terminal responsive, configure the command hook as <code>async</code> (or print <code>{"async":true}</code> on the first line of stdout).
-            </p>
-
-            <p>
-              Once detached to the background, Claude Code releases the current step immediately and registers the running process in
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks/AsyncHookRegistry.ts#L121-L271"><code>AsyncHookRegistry</code></a>.
-              After the script finishes, a later main-thread turn collects its <code>systemMessage</code> and <code>additionalContext</code> as attachments for the model.
-              <strong>Because the current tool has already moved forward, async hooks handle post-hoc reporting and follow-up diagnostics, while synchronous hooks handle upfront blocking.</strong>
+              If the editor itself throws, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1691-L1725">exception handler</a> attempts to run <code>PostToolUseFailure</code> with the error and interruption status. An earlier <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1023-L1038">permission refusal</a> produces its own error result. When a failure hook seems to be missing, first check whether execution began.
             </p>
 
             <details>
-              <summary>Source detail: active wake-ups with asyncRewake and the two opposite Stop signals</summary>
-              <p>
-                Ordinary async hooks wait for the next main-thread turn to pick up their results. The dedicated <code>asyncRewake</code> branch bypasses the registry:
-                when the background script exits with code 2, it pushes a task notification directly onto the message queue and wakes an idle model.
-              </p>
-              <p>
-                Inside <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query/stopHooks.ts#L65-L98"><code>Stop</code> hooks</a>,
-                two control signals act in opposite directions: returning <code>{"continue": false}</code> halts the turn right away,
-                while returning a blocking error (or exit code 2) keeps the turn alive by feeding the error back to the model so it keeps fixing (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1278-L1305"><code>query.ts</code></a>).
-              </p>
+              <summary>Can a slow type check run asynchronously?</summary>
+              <p>Unless the caller forces synchronous execution, use the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L995-L1019">async setting</a> or print <code>{&quot;async&quot;:true}</code> on the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L1112-L1155">first line of stdout</a>. Once the script moves to the background, the original operation continues. Print the final JSON on one line. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks/AsyncHookRegistry.ts#L171-L212">registry</a> reads line by line for the first JSON object without an <code>async</code> field.</p>
+              <p>The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/attachments.ts#L943-L966">main thread collects completed responses</a> with attachments and converts <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/messages.ts#L4026-L4055"><code>systemMessage</code> and <code>additionalContext</code></a> to reminders. The separate <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L205-L245"><code>asyncRewake</code> path</a> queues a task notification on exit code 2, which can wake an idle model. Neither path rolls back a completed write.</p>
             </details>
 
-            <h2>4. Why Compaction Fires <code>SessionStart</code> a Second Time</h2>
+            <h3>3.3 At Stop, blocking keeps the turn open</h3>
+
             <p>
-              Beyond tool execution, one of the most useful hook relays happens during long-session compaction.
-              In <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L406-L729"><code>compact.ts</code></a>,
-              three hook stages run back to back:
+              As the model wraps up, a script finds that the discount tests still fail. A <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query/stopHooks.ts#L257-L279">blocking error at <code>Stop</code></a> becomes a feedback message. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1278-L1306">loop sends another model request</a> with it. A script can check <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L3670-L3685"><code>stop_hook_active</code></a> next time to avoid repeatedly requesting more work for the same reason.
+            </p>
+
+            <p>
+              To end the turn, return <code>{&quot;continue&quot;:false}</code>. It <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query/stopHooks.ts#L325-L332">takes priority over collected blocking feedback</a>. A model API error has its own path. When the last message is an API error, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1258-L1267">the loop fires <code>StopFailure</code> and returns</a>, skipping the ordinary completion check.
+            </p>
+
+            <h2 id="4-why-compaction-fires-sessionstart-a-second-time">4. Restoring project context after compaction</h2>
+
+            <p>
+              As the conversation grows, the summary may omit the fact that the discount type comes from a schema. The traditional compaction path offers three distinct places to handle that information.
             </p>
 
             <figure class="figure">
-              <img
-                src="../assets/compact-recovery-loop.png"
-                alt="Compaction runs PreCompact, generates a summary, fires SessionStart(compact) to inject recovery context, then runs PostCompact before query installs the new messages"
-              />
-              <figcaption>PreCompact shapes what the summary preserves; SessionStart(compact) restores baseline workspace context at the new starting point.</figcaption>
+              <img src="../assets/compact-recovery-loop.png" alt="Traditional compaction runs PreCompact, produces a summary, collects SessionStart results for compact, and passes the summary to PostCompact before installing the new messages." />
+              <figcaption>A <code>SessionStart</code> hook matching the <code>compact</code> source can put a project reminder into the new context.</figcaption>
             </figure>
 
-            <ol>
-              <li><code>PreCompact</code> runs ahead of summarization, folding custom instructions from your hooks into the summarizer prompt so key rules survive compaction.</li>
-              <li><code>SessionStart</code> fires with source <code>compact</code> right after summarization and before the compacted messages are installed. Because the old conversation has been folded into a fresh handoff summary, branch info and environment hints injected at startup stayed in the old prefix; this hook re-injects them cleanly into the new baseline.</li>
-              <li><code>PostCompact</code> receives the finished summary, and then the query loop swaps the recovered message set into place.</li>
-            </ol>
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L3972-L4024"><code>PreCompact</code></a> contributes successful, nonempty output to the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L412-L443">summary instructions</a>. It can ask for the type’s origin to be preserved. Once the summary exists, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L591-L599"><code>SessionStart</code></a> runs again with source <code>compact</code>. It can <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStart.ts#L129-L175">supply a current project instruction</a> such as “Regenerate the types after changing the schema.”
+            </p>
+
+            <p>
+              Finally <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L4034-L4056"><code>PostCompact</code></a> receives the model’s original summary in <code>compact_summary</code>. The client stores the hook’s <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L719-L743">display message</a> separately. A manual <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands/compact/compact.ts#L119-L124"><code>/compact</code> includes it in the command feedback</a>. When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L328-L338">rebuilding the conversation</a>, the client puts the <code>SessionStart</code> results after the summary, any retained messages, and attachments. That placement determines which reminders reach the next model request.
+            </p>
 
             <div class="note key-point">
-              <p>
-                <strong>Takeaway:</strong> Design Hooks as protocol-driven gates along the turn pipeline—use <code>UserPromptSubmit</code> to attach prompt context,
-                <code>PreToolUse</code> to enforce hard rules like protecting <code>generated/</code>, <code>PostToolUse</code> to run fast post-edit checks,
-                <code>Stop</code> to verify delivery before sign-off, and <code>SessionStart(compact)</code> to re-inject workspace context after compaction.
-              </p>
+              <p><strong>Choose the hook by the action you want to change.</strong> Refuse a write synchronously before execution. Report diagnostics after the edit. Give a specific failure at turn end to request more work. Restore a project instruction when the new context is assembled.</p>
             </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../subagents-fork/">
                 <span class="pager-label">Previous · Part 7</span>
-                <span class="pager-title">← Delegating to a Subagent: Context Isolation and Prefix Reuse</span>
+                <span class="pager-title">← What Can a Subagent See from the Parent Session?</span>
               </a>
               <a class="pager-next" href="../transcript-resume/">
                 <span class="pager-label">Next · Part 9</span>
-                <span class="pager-title">Closing the Terminal and Coming Back: How Claude Code Resumes a Session →</span>
+                <span class="pager-title">Where Does Claude Code Pick Up After a Restart? →</span>
               </a>
             </nav>
 
             <h2 id="sources">Sources &amp; Docs</h2>
             <ul class="source-list">
-              <li><a href="https://code.claude.com/docs/en/hooks">Claude Code Hooks Docs</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/entrypoints/sdk/coreSchemas.ts#L355-L590">coreSchemas.ts: Hook events and input schemas</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/types/hooks.ts#L49-L176">types/hooks.ts: Hook JSON output protocol</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L399-L2885">hooks.ts: matching, parsing, execution, and risk precedence</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks/AsyncHookRegistry.ts#L121-L271">AsyncHookRegistry.ts: async hook registry</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L39-L433">toolHooks.ts: PreToolUse and PostToolUse handling</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processUserInput.ts#L178-L264">processUserInput.ts: UserPromptSubmit path</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStart.ts#L34-L175">sessionStart.ts: SessionStart hook</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query/stopHooks.ts#L65-L210">stopHooks.ts: turn-completion hooks</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L406-L729">compact.ts: three-stage compaction hooks</a></li>
+              <li><a href="https://code.claude.com/docs/en/hooks">Claude Code hooks reference</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/entrypoints/sdk/coreSchemas.ts#L387-L457">Hook input fields</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/types/hooks.ts#L49-L133">Synchronous response schema</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/hooks.ts#L2499-L2555">Command hook JSON validation</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L344-L433">Pre-execution permission decisions</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query/stopHooks.ts#L257-L332">Feedback and stop signals at turn end</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L719-L747">Compaction results and display messages</a></li>
             </ul>
           </section>
         </article>
