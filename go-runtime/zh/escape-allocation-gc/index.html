@@ -253,7 +253,7 @@ if gcBlackenEnabled != 0 {
           <h3>4.3 <code>GOGC</code> 与 <code>GOMEMLIMIT</code> 各守哪道关</h3>
           <p>
             <code>GOGC</code> 按“存活堆 + 根扫描量”的比例设定下一轮堆目标（基础公式约为 <code>live heap + (live heap + roots) × GOGC / 100</code>，默认 100）。
-            <code>GOMEMLIMIT</code> 则给 Go 运行时管理的内存画一条软红线，逼近红线时控制器主动提前触发 GC 守住内存水位。
+            <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/runtime/debug/garbage.go#L182-L234"><code>GOMEMLIMIT</code></a> 约束 Go 运行时管理的内存，口径是 <code>Sys - HeapReleased</code>，包括堆、栈和运行时元数据。接近软上限时，运行时会更积极地回收。设置容器预算时要另留出 C 库、显式映射和突发用量的空间。
           </p>
 
           <div class="table-wrap"><table>
@@ -286,14 +286,18 @@ metrics.Read(samples)</code></pre>
             <thead><tr><th>工具</th><th>最适合回答</th><th>使用注意</th></tr></thead>
             <tbody>
               <tr><td><code>go test -benchmem</code></td><td>单条代码路径的 <code>B/op</code> 与 <code>allocs/op</code></td><td>用代表性输入形状做对照</td></tr>
-              <tr><td>heap profile</td><td>采样瞬间谁还攥着内存没放</td><td>默认展示当前存活（in-use）</td></tr>
-              <tr><td>allocs profile</td><td>一段时间谁造出了最多分配流量</td><td>高累计流量需结合存活堆判断</td></tr>
+              <tr><td>heap profile</td><td>上次完成 GC 时哪些分配点的对象还活着</td><td>默认看 <code>inuse_space</code>，显示分配栈</td></tr>
+              <tr><td>allocs profile</td><td>进程启动以来各分配点的累计分配量</td><td>看一段时间用差值，默认看 <code>alloc_space</code></td></tr>
               <tr><td><code>runtime/metrics</code></td><td>服务长期趋势与告警</td><td>累计计数器要做时间窗差分</td></tr>
               <tr><td><code>GODEBUG=gctrace=1</code></td><td>单进程每轮 GC 暂停、存活和占比摘要</td><td>适合排障与压测期临时开启</td></tr>
               <tr><td>execution trace</td><td>STW、辅助标记与具体请求协程的时间关系</td><td>采 5–10 秒短窗口即可</td></tr>
             </tbody>
           </table></div>
-
+          <h3>分配降了，RSS 为什么还没降</h3>
+          <p>预分配让 64 条结果少换了几次数组，<code>B/op</code> 随之下降。若同样负载下常驻内存仍然很高，先按 GC 周期对齐 <code>heap</code> 和 Go 1.27.5 的<a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/runtime/metrics/description.go#L356-L380">堆内存指标</a>。在 <code>/memory/classes/heap/</code> 下，<code>stacks:bytes</code> 记录栈空间，<code>free:bytes</code> 是可归还却仍保留的空闲内存，<code>released:bytes</code> 才是已归还的部分。还没发生过 GC 时，heap 会列出已知分配。</p>
+          <p>用 Go 1.28rc1 构建的服务若已在受控管理端口启用 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/pprof/pprof.go#L255-L276"><code>net/http/pprof</code></a>，可以直接看 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/runtime/pprof/pprof.go#L127-L174"><code>procmem</code></a>。下面先按累计值看大类，再沿分配栈往下找。</p>
+          <pre><code class="language-bash">go tool pprof -top -cum 'http://admin/debug/pprof/procmem'</code></pre>
+          <p>先看 <code>[Live Heap]</code>。若它持平，<code>[Stacks]</code> 却在涨，就去对照在途 worker 数和 goroutine 栈。<code>[Dead Heap]</code> 归因到最近一次 GC 判为不可达的对象，适合找短命分配。Linux 和 Darwin 上还会用 RSS <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/runtime/pprof/procmem.go#L234-L269">估算 Go 之外的内存</a>。运行时统计可能包含尚未驻留的页面，差额为负时对应估算项会省略，不能据此判定外部分配为零。</p>
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
 go test -run 'Test(AllocationShape|RuntimeMetrics)' -count=20
 go test -bench BenchmarkAllocationShapes -benchmem -count=3
