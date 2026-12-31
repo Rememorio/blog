@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>从模型提出“读文件”到电脑真正执行，中间发生了什么 | Claude Code 源码阅读（四）</title>
+    <title>Claude Code 怎样调度工具并配对结果 | Claude Code 源码阅读（四）</title>
     <meta
       name="description"
-      content="盯着修折扣单测时模型连续发出的四个工具请求，读懂 Claude Code 怎样装配工具环境、按输入分批并发、层层校验与过钩子，并把结果配对送回下一轮。"
+      content="跟着一次折扣修复，看 Claude Code 怎样并发读取和搜索、串行修改文件，再按调用编号配对结果。用两组测试日志区分单条上限与消息预算。"
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="从模型提出“读文件”到电脑真正执行，中间发生了什么" />
+    <meta property="og:title" content="Claude Code 怎样调度工具并配对结果" />
     <meta
       property="og:description"
-      content="模型只能写出一张工具申请单；客户端负责分批调度、参数校验、钩子拦截、权限审核和结果回填。"
+      content="跟着一次折扣修复，看 Claude Code 怎样并发读取和搜索、串行修改文件，再按调用编号配对结果。用两组测试日志区分单条上限与消息预算。"
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/tool-runtime-bridge.png" />
@@ -56,221 +56,174 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code 源码阅读 · 第四篇</p>
-            <h1>从模型提出“读文件”到电脑真正执行，中间发生了什么</h1>
-            <p class="lead">
-              修订单折扣单测时，模型一口气发出了四个动作：读 <code>discount.ts</code>、读 <code>discount.test.ts</code>、
-              改 <code>discount.ts</code>、再跑 <code>pnpm test</code>。模型运行在云端，只能输出纸面调用请求——
-              这一篇就盯着这四个请求，看看客户端怎么把一张纸面申请安全变成电脑上的真实操作。
-            </p>
+            <h1>Claude Code 怎样调度工具并配对结果</h1>
+            <p class="lead">修复折扣计算时，模型先要求读 <code>discount.ts</code>，再搜索覆盖舍入逻辑的测试。假如搜索先结束，Claude Code 要等文件读完才交回搜索结果吗？如果接下来还要修改并重读同一份文件，第二次读取能提前开始吗？</p>
             <div class="meta-line">
               <span>系列 4 / 10</span>
-              <span>主线动作：双读 → 修改 → 跑测试</span>
-              <span>范围：2026-03-31 公开镜像快照</span>
+              <span>读取、搜索、修改、重读</span>
+              <span>2026-03-31 公开源码快照</span>
             </div>
             <figure class="hero-image">
-              <img
-                src="../assets/tool-runtime-bridge.png"
-                alt="Claude Code 工具执行全貌：模型提出 tool_use，经过调度、校验、钩子与权限检查才在本地执行，最后包装成 tool_result 送回下一轮"
-              />
-              <figcaption>模型只负责填申请单，客户端管分批、验身、审批和交回执。</figcaption>
+              <img src="../assets/tool-runtime-bridge.png" alt="模型用 tool_use 提出调用，客户端调度并校验，执行结果或拒绝原因通过同编号的 tool_result 返回" />
+              <figcaption>调度器决定何时动手。结果里的 <code>tool_use_id</code> 告诉模型哪次调用得到了这份答复。</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              最朴素的工具调用循环是收到模型返回的 JSON 后按名字找到函数、直接 <code>await fn(args)</code> 再把结果塞回数组。
-              放进每天要改真实仓库的编程工具里，这种写法很快会撞上四种问题：
-            </p>
-            <ul>
-              <li>模型同时要读十个文件，一个个串行等太慢；可如果把“修改文件”和“读刚改完的文件”也并发跑，就会读到改之前的旧内容。</li>
-              <li>模型偶尔把工具名拼错、或者少传一个必填参数，程序如果直接抛异常崩溃，整轮任务就白费了。</li>
-              <li>用户刚连上一个外部 MCP 工具，界面闭包里存的还是五分钟前的旧工具列表，调用直接扑空。</li>
-              <li>长命令跑到一半会在屏幕上打印几十行进度，如果把这些进度全当成工具结果喂给模型，上下文立刻被刷爆。</li>
-            </ul>
-
-            <p>
-              Claude Code 把这一步拆成了清晰可读的四棒接力：<strong>装工具箱 → 收申请单 → 分批排班 → 逐项查验并回传</strong>。
-            </p>
-
             <div class="reading-contract">
-              <p>
-                <strong>这篇帮你搞清什么：</strong>弄清发给模型的“工具说明书”和留在本地的“运行环境”各装什么；
-                看懂多工具并发为什么按“本次具体参数”判断、且不会越过中间的写操作；以及为什么哪怕工具找不到、参数错、被拒绝，
-                客户端也要老老实实造一条带编号的回执送回给模型。
-              </p>
+              <p><strong>读这四次调用时，分开看三个顺序。</strong> 哪些工具能同时启动，哪些结果可以先返回，工具交给客户端的状态修改又在何时生效？最后用 <code>pnpm test</code> 的日志看看下一轮模型能读到多少内容。</p>
             </div>
-
             <div class="evidence-note">
-              <p>
-                <strong>资料范围：</strong>协议格式参考
-                <a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">Anthropic 工具调用文档</a>与
-                <a href="https://platform.claude.com/docs/en/api/messages">Messages API</a>；
-                客户端调度与校验核对自
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 公开镜像快照</a>。
-              </p>
+              <p><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">Anthropic 的工具调用文档</a>和 <a href="https://platform.claude.com/docs/en/api/messages">Messages API</a> 定义了调用与结果的格式。下文的调度、校验和长度限制取自 <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">Claude Code 源码快照</a>。</p>
             </div>
 
-            <h2>一、发给模型的是“菜单”，留在本地的是“厨房”</h2>
+            <h2 id="一-发给模型的是-菜单-留在本地的是-厨房">一、模型怎样知道有哪些工具可用</h2>
+
             <p>
-              每轮问模型前，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2425"><code>getToolUseContext()</code></a>
-              都会特意从最新全局状态里重新读一遍工具列表、已连上的 MCP 服务和权限配置，避开 React 闭包里可能已经过时的旧快照。
+              假设在你输入问题时，一个 MCP 服务刚连上。终端在<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2425">构造本轮工具环境</a>时会从应用状态里读出当前权限和 MCP 工具，重新组合可用列表。这样，即使界面还没来得及重新渲染，刚接入的工具也有机会进入这次选择。
             </p>
 
             <p>
-              接着客户端把东西一分为二：发给云端模型的，只有每个工具的名字、用途说明和参数格式（就像餐厅菜单）；
-              真正执行工具时要用的取消控制器、文件读取缓存、权限弹窗队列、MCP 客户端连接和界面状态读写器，全都打包进
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L158-L235"><code>ToolUseContext</code></a>，
-              稳稳留在你的电脑上。
+              对模型来说，<code>Read</code> 是一份<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/api.ts#L157-L179">工具定义</a>，其中有名字、用途和参数格式。对执行它的客户端来说，还得知道怎样取消读取、把文件内容记在哪里。连接、取消控制器和文件读取缓存都留在 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L158-L183"><code>ToolUseContext</code></a> 里。稍后检查编辑条件时，客户端还会用到这份缓存。
             </p>
 
-            <h2>二、从模型流里精准收下每一张 <code>tool_use</code> 申请单</h2>
-            <p>
-              请求发出去后，模型开始流式回复。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L545-L568"><code>query.ts</code> 的注释</a>
-              明确指出，判断本轮是否需要执行工具，以流式消息里实际收到的 <code>tool_use</code> 内容块为准，单独依赖返回头里的 <code>stop_reason === 'tool_use'</code> 存在偏差风险。
-            </p>
+            <h2 id="二-从模型流里精准收下每一张-tool-use-申请单">二、收到一个完整调用就能开始吗</h2>
 
             <p>
-              因此 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L823-L845">主循环</a>
-              一边把模型的解释文字推到终端屏幕，一边把所有 <code>tool_use</code> 块收进 <code>toolUseBlocks</code> 数组。
-              如果开启了流式工具执行，完整的申请单会在模型还没彻底说完前就交给 <code>StreamingToolExecutor</code> 提前跑；
-              否则就等整段流结束，再把整组申请单统一交给下一棒 <code>runTools()</code>。
-            </p>
-
-            <h2>三、四个动作怎么排班：连续只读一起跑，写操作单独卡位</h2>
-            <p>
-              现在回到我们的修单测现场。假设模型这一轮按顺序提出了四个调用：
-              <code>Read(discount.ts)</code> → <code>Read(discount.test.ts)</code> → <code>Edit(discount.ts)</code> → <code>Read(discount.ts)</code>。
-            </p>
-
-            <figure class="figure">
-              <img
-                src="../assets/tool-batch-routing.png"
-                alt="runTools 按参数判断并发安全，把连续的安全只读合成一批并发执行，写操作单独成批，写完后才进入下一组读取"
-              />
-              <figcaption>分批原则很朴素：相邻的只读并成一队加速，遇到写操作立起一道栅栏，让后面的读等修改落盘后再跑。</figcaption>
-            </figure>
-
-            <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L91-L116"><code>partitionToolCalls()</code></a>
-              拿到申请单后，先把参数按每个工具的格式解开，再调用该工具自身的判断方法：
-              “按你这次拿到的具体参数，并发执行安全吗（<code>isConcurrencySafe</code>）？”
-              这样一来，连 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L434-L440"><code>BashTool</code></a>
-              都能区分对待——纯查询命令可以跟读文件一起并发，会改文件的命令则自动划归串行；万一判断本身抛了错，程序也保守地按“不安全”处理。
+              模型的答复可以同时包含解释和调用。下面只摘出第一个调用块，文件路径和编号用于示例。
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">模型申请顺序：
-  1. Read(discount.ts)       ──┐ 相邻且都声明并发安全
-  2. Read(discount.test.ts)  ──┴→ 第 1 批：并发执行（默认上限 10）
-  3. Edit(discount.ts)       ───→ 第 2 批：等第 1 批收尾，单独串行执行
-  4. Read(discount.ts)       ───→ 第 3 批：等修改落盘后再读，严格按序执行</code></pre>
-              <figcaption>并发批内部执行可以赛跑，但工具对运行上下文的修改会先排好队，等整批跑完再按 1 → 2 原顺序依次合并。</figcaption>
+              <pre><code class="language-json">{
+  "type": "tool_use",
+  "id": "toolu_A",
+  "name": "Read",
+  "input": {
+    "file_path": "/project/src/discount.ts"
+  }
+}</code></pre>
+              <figcaption><code>id</code> 标识这一次读取。即使稍后再读同一个文件，也会使用另一个编号。</figcaption>
             </figure>
 
             <p>
-              这个“并发干活、按序合账”的细节藏在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L152-L176"><code>runToolsConcurrently()</code></a>
-              里：多个只读工具可以同时去读硬盘（并发上限读环境变量 <code>CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY</code>，默认 10），
-              但它们返回的状态修改函数会先按原始调用顺序排好队，整批结束后再依次生效，保证运行状态不会因为谁先读完谁后读完而乱套。
-              至于串行批，则由 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L118-L149"><code>runToolsSerially()</code></a>
-              跑完一个立刻合并一次状态，再进下一个。
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L551-L568">主循环</a>根据实际收到的 <code>tool_use</code> 块判断是否还要带着工具结果再问模型。源码特意提醒，单看 <code>stop_reason</code> 可能漏掉调用。开启流式工具执行时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L826-L859">每个完整的块</a>都可以先交给执行器，模型还可能在输出后面的内容。关闭时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1380-L1385">主循环等回复结束</a>，一次把收集到的块交给 <code>runTools()</code>。
             </p>
 
-            <h2>四、单个工具动手前，还要过五道安检门</h2>
+            <h2 id="三-四个动作怎么排班-连续只读一起跑-写操作单独卡位">三、搜索先结束，修改还要等谁</h2>
+
             <p>
-              分好批之后，每一个工具调用都会走进
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L337-L490"><code>runToolUse()</code></a>。
-              拿第 3 步的 <code>Edit(discount.ts)</code> 来说，电脑真的去改文件前，必须依次闯过五关：
+              为了看清顺序，假设模型从上文已经知道要替换的文本，在同一条回复里给出四个调用。A 读实现，B 用 <code>Grep</code> 搜测试，C 修改实现，D 重读实现。<strong>模型给出 C 的参数时，还没看到 A 和 B 的结果。</strong> 如果要先看 B 搜到了什么才能决定怎么改，就得把 C 留到下一次模型请求。
             </p>
 
             <figure class="figure">
-              <img
-                src="../assets/hook-tool-gate.png"
-                alt="单个工具调用经过查找工具、参数格式与业务校验、PreToolUse 钩子、权限决定，通过后才执行并跑 PostToolUse，最终输出成功或错误回执"
-              />
-              <figcaption>五关全过才会触碰本地硬盘；任何一关拦下，都会直接生成一条带原因的错误回执交回给模型。</figcaption>
+              <img src="../assets/tool-batch-routing.png" alt="runTools 把 Read A 和 Grep B 放进并发批次，Edit C 单独执行，随后才开始 Read D" />
+              <figcaption>A、B 可以同时运行。C 等两者结束，D 等 C 结束。字母标识调用，A 和 D 读的是同一份文件。</figcaption>
             </figure>
 
-            <ol>
-              <li><strong>先查有没有这个工具：</strong>在当前工具池和少量旧别名里查找。找不到时，客户端直接造一条 <code>is_error: true</code> 的回执告诉模型“工具不存在”，由下一轮自行调整。</li>
-              <li><strong>查参数格式：</strong>用 Zod 对照工具定义做 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L599-L680"><code>safeParse</code></a>。如果是还没加载完整定义的延迟工具，还会特意提示模型先搜索加载这个工具。</li>
-              <li><strong>查工具自己的业务规矩：</strong>调用 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L682-L733"><code>validateInput()</code></a>，比如检查要改的文件路径合不合法、目标文件之前有没有读过。</li>
-              <li><strong>跑 <code>PreToolUse</code> 钩子：</strong>在权限弹窗前先给用户配置的脚本一次机会——它可以补充上下文、改写输入参数、给出权限建议，或者直接叫停。</li>
-              <li><strong>过权限把关：</strong>把钩子意见和权限规则一起交给 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L916-L946"><code>resolveHookPermissionDecision()</code></a> 与权限栈，拿到放行决定后，才真正调用 <code>tool.call()</code> 改文件。</li>
-            </ol>
+            <h3>3.1 整批执行时，结果和状态修改分开处理</h3>
 
-            <details>
-              <summary>展开看源码细节：钩子改写输入与规则快路</summary>
-              <p>
-                <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L775-L792">工具执行层</a>
-                会留一份原始调用参数，另复制一份浅拷贝给钩子和权限观察。只有钩子或权限明确返回新的 <code>updatedInput</code> 时，
-                实际执行的输入才会被替换；需注意初始格式校验与 <code>validateInput()</code> 跑在 <code>PreToolUse</code> 之前。
-              </p>
-              <p>
-                当 <code>PreToolUse</code> 给出放行建议时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L340-L433"><code>resolveHookPermissionDecision()</code></a>
-                仍会走 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1071-L1155"><code>checkRuleBasedPermissions()</code></a>，
-                守住配置里的拒绝/询问规则、工具自检和安全检查，不会让钩子变成越权后门。
-              </p>
-            </details>
-
-            <h2>五、跑完以后：屏幕看进度，模型拿带编号的回执</h2>
             <p>
-              跑 <code>pnpm test</code> 时，终端里可能一行行刷出十几秒的实时日志。
-              Claude Code 把这些输出分成了两条道：给人类看的实时进度通过流式更新直接推到终端界面；
-              给下一轮模型看的，则是一条严格按协议配对的 <code>tool_result</code> 用户消息，里面的 <code>tool_use_id</code> 必须和刚才模型发出的申请编号严丝合缝对上。
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L91-L116"><code>partitionToolCalls()</code></a> 先解析每次调用的参数，再问工具的 <code>isConcurrencySafe</code>。只有相邻且都声明可并发的调用才合为一批。解析失败或判断抛错时，调用单独成批。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L434-L441">Bash 还会按本次命令做只读检查</a>，同一个工具在两次调用里可能得到不同结论。
+            </p>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L152-L176">并发执行器</a>借助 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/generators.ts#L31-L71"><code>Promise.race</code></a> 取出就绪的更新。并发上限<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L8-L12">默认是 10</a>，可由 <code>CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY</code> 调整。B 先返回匹配行，主循环就可以先收下 B 的结果。
+            </p>
+
+            <p>
+              有些工具还会返回修改执行上下文的函数。假如 A、B 各交回一个这样的函数，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L30-L63">调度器先按调用编号暂存</a>，等整批结束再按 A、B 的顺序应用。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L126-L148">串行调用</a>交回的函数则随更新立即生效。这个顺序约束只管 <code>contextModifier</code>，工具直接写文件或更新缓存的时机由各自的实现决定。
+            </p>
+
+            <h3>3.2 流式执行时，队列随回复增长</h3>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L104-L150">流式执行器</a>逐个接收调用。A 还在跑时，B 可以加入。轮到必须独占执行的 C，如果前面还有调用在跑，队列就在这里停下，D 也要等。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L412-L439">取结果时</a>，执行器按队列顺序扫描，能跳过尚未完成的并发调用，所以 B 同样可能先交回结果。
+            </p>
+
+            <p>
+              这里有两个实现差别。流式队列检查正在运行的工具能否并发，没有沿用整批执行的 10 个并发名额。这份源码也<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L379-L395">只为独占执行的工具应用上下文修改函数</a>。
+            </p>
+
+            <h2 id="四-单个工具动手前-还要过五道安检门">四、轮到修改文件时，还要检查什么</h2>
+
+            <p>
+              假设 B 已经搜到目标函数，A 却读取失败，而且缓存里从未记录过这份文件。即便轮到了 C，普通已有文件的<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/FileEditTool/FileEditTool.ts#L275-L292">编辑校验</a>也会发现缺少读取记录。只搜到函数名，仍然要先读文件。
+            </p>
+
+            <figure class="figure">
+              <img src="../assets/hook-tool-gate.png" alt="工具调用经过初始校验、PreToolUse 和权限判断。拒绝会生成错误结果，执行成功后运行 PostToolUse" />
+              <figcaption>调度顺序给了 C 一次执行机会，能否写入还要看参数、钩子和权限。右端表示交付结果，内置工具的结果块在后置钩子前就已构造。</figcaption>
+            </figure>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L337-L405"><code>runToolUse()</code></a> 先按名称查工具，必要时也认旧别名。找到工具后，先<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L615-L687">按输入格式解析</a>，再调用工具自己的 <code>validateInput()</code>。例如缺少 <code>old_string</code> 是格式问题，已有文件缺少读取记录则是编辑条件未满足。前者需要补参数，后者需要补一次读取。
+            </p>
+
+            <p>
+              初次校验之后，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L775-L841"><code>PreToolUse</code></a> 可以改写参数。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L344-L433">权限处理</a>结合钩子的意见和规则得到决定。放行后，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1183-L1215">客户端把最终参数交给工具</a>。这段流程没有统一重跑完整的业务校验，编辑工具自己会在<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/FileEditTool/FileEditTool.ts#L448-L468">写入前再次检查文件是否变过</a>。
+            </p>
+
+            <h2 id="五-跑完以后-屏幕看进度-模型拿带编号的回执">五、回给模型的结果怎样配对</h2>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1384-L1408">主循环</a>先把更新交给界面，再把整理后属于 <code>user</code> 的消息收进后续请求。进度可以随时刷新。工具成功、参数出错或权限遭拒，都能用同一个编号回答原调用。下面是一次可能的返回顺序，省略了正文。
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">上一轮模型发出：
-  assistant: { type: "tool_use", id: "toolu_03", name: "Edit", input: { file_path: "src/discount.ts", ... } }
+              <pre><code class="language-text">assistant  tool_use
+  A Read    B Grep
+  C Edit    D Read
 
-客户端发回下一轮：
-  user:      { type: "tool_result", tool_use_id: "toolu_03", content: "已更新 src/discount.ts 第 42 行" }
-
-如果是被拒绝或报错：
-  user:      { type: "tool_result", tool_use_id: "toolu_03", is_error: true, content: "用户拒绝修改该文件" }</code></pre>
-              <figcaption>无论成功、报错还是被拒绝，都要用同一个编号交回执，这样下一轮对话的因果链才不会断。</figcaption>
+user       tool_result
+  B Grep    A Read
+  C Edit    D Read</code></pre>
+              <figcaption>按 <code>tool_use_id</code> 可以把 B 的搜索结果配回第二个调用。若规则拒绝了 C 且本轮继续，它的结果带上 <code>is_error: true</code>，D 后启动也不能据此推断修改成功。</figcaption>
             </figure>
 
+            <h3>5.1 一条五万字符的测试日志</h3>
+
             <p>
-              主循环在 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1384-L1408">收取工具更新</a> 时，
-              先把消息抛给界面刷新，再把过滤规整后的结果放进下一轮请求数组。至于某些开关启用后生成的工具使用摘要
-              （<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1411-L1457"><code>query.ts</code></a>），
-              那只是辅助展示，真正让模型知道“刚才文件改好了、单测过了”的，始终是这条配对回执。
+              下一轮跑 <code>pnpm test</code>。假设 Bash 成功返回 5 万字符的纯文本。Bash 的<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L420-L425">单条默认门槛是 3 万字符</a>。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L589-L607">命令输出可能已写入文件</a>，如果走到通用处理时仍是完整长文本，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L301-L333">通用处理也会尝试落盘</a>。写成功后，结果带上 <code>&lt;persisted-output&gt;</code> 标记、文件路径和预览。通用处理写入失败时保留原文。
+            </p>
+
+            <h3>5.2 八份各 2.8 万字符的结果</h3>
+
+            <p>
+              再看另一轮。假设启用了<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L447-L462">按消息计算的结果预算</a>，八条 Bash 调用各返回 2.8 万字符的新文本，都会<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L600-L638">合进同一条 <code>user</code> 消息</a>。每份都低于单条门槛，合计却有 22.4 万字符，超过<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/toolLimits.ts#L41-L49">默认预算 20 万</a>。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L552-L573">带预览标记的结果和图片</a>会跳过这次筛选。
+            </p>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L675-L692">选择算法</a>从最大的新结果开始扣减。这里选中一份后，剩下七份合计 19.6 万字符。估算时先扣整份，实际请求还要加回预览，因此 20 万是选择依据，最终长度还取决于预览和写入是否成功。
+            </p>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L369-L394">主会话在准备请求时</a>另记<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L853-L874">这次合计预算产生的替换</a>，包括调用编号和确切预览文本。恢复时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L960-L979">客户端按编号重建映射</a>，有记录就复用原预览，其他已见结果保留原样。单条门槛产生的预览早已写在结果块里。
             </p>
 
             <div class="note key-point">
-              <p>
-                <strong>可以复用的四条工具设计原则：</strong>
-                第一，并发安全由“工具 + 当次具体参数”共同决定，并且只合并相邻安全调用，写操作自动充当顺序栅栏；
-                第二，并发执行时，把对共享状态的修改排队后按原序提交；
-                第三，找不到工具、参数错、被拒绝都转成结构化错误回执交还模型，让循环能自我修正；
-                第四，把给人看的实时进度和给模型看的配对回执彻底拆开。
-              </p>
+              <p><strong>排查一次工具调用，先找编号。</strong> 看调度时找前面有没有必须独占执行的调用，确认改动时看编辑自己的结果，追查缺失的日志时再分清单条预览和按消息保存的替换记录。</p>
             </div>
 
             <nav class="chapter-pager" aria-label="上下篇导航">
               <a href="../context-management/">
                 <span class="pager-label">上一篇 · 第三篇</span>
-                <span class="pager-title">← 对话越来越长时，Claude Code 怎样给上下文减压</span>
+                <span class="pager-title">← 对话越长，Claude Code 会把哪些内容留给模型</span>
               </a>
               <a class="pager-next" href="../permissions/">
                 <span class="pager-label">下一篇 · 第五篇</span>
-                <span class="pager-title">Claude Code 怎样决定一条命令是放行、拦截还是问你 →</span>
+                <span class="pager-title">Claude Code 何时放行、拒绝或请求确认 →</span>
               </a>
             </nav>
 
             <h2 id="sources">参考源码与文档</h2>
             <ul class="source-list">
               <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">Anthropic 工具调用文档</a></li>
-              <li><a href="https://platform.claude.com/docs/en/api/messages">Anthropic Messages API</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2425">REPL.tsx：getToolUseContext</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L158-L235">Tool.ts：ToolUseContext 定义</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L545-L845">query.ts：收集 tool_use 块</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1360-L1457">query.ts：执行工具与收取结果</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L19-L176">toolOrchestration.ts：分批与并发/串行调度</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L337-L946">toolExecution.ts：查找、校验、钩子与执行</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L434-L440">BashTool.tsx：按只读规则判断并发安全</a></li>
+              <li><a href="https://platform.claude.com/docs/en/api/messages">Messages API</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L19-L116">整批工具调度</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L104-L150">流式队列</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L615-L733">工具输入校验</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L55-L77">单条门槛与覆盖设置</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L775-L874">合计预算与替换记录</a></li>
             </ul>
           </section>
         </article>

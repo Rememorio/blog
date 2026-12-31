@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>From a Model's "Read File" Request to Local Execution | Claude Code Source Notes (Part 4)</title>
+    <title>How Claude Code Schedules Tools and Matches Results | Claude Code Source Notes (Part 4)</title>
     <meta
       name="description"
-      content="Track four consecutive tool calls while fixing discount.test.ts to see how Claude Code builds ToolUseContext, partitions parallel and serial batches by input, runs five pre-flight checks, and returns paired tool_result receipts."
+      content="Follow a discount fix through concurrent reads, a serialized edit, and results matched by call ID. Compare one large test log with eight smaller results in a single message."
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="From a Model's &quot;Read File&quot; Request to Local Execution" />
+    <meta property="og:title" content="How Claude Code Schedules Tools and Matches Results" />
     <meta
       property="og:description"
-      content="The model emits structured tool requests; the local client handles batching, schema validation, hooks, permissions, execution, and matched receipts."
+      content="Follow a discount fix through concurrent reads, a serialized edit, and results matched by call ID. Compare one large test log with eight smaller results in a single message."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/tool-runtime-bridge.png" />
@@ -33,7 +33,7 @@
       </a>
       <nav class="local-nav" aria-label="Article shortcuts">
         <a href="../">Claude Code Series</a>
-        <a href="../context-management/">Prev: Context</a>
+        <a href="../context-management/">Previous: Context</a>
         <a href="../permissions/">Next: Permissions</a>
         <a href="#sources">Sources</a>
       </nav>
@@ -56,217 +56,174 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code Source Notes · Part 4</p>
-            <h1>From a Model's "Read File" Request to Local Execution</h1>
-            <p class="lead">
-              While fixing <code>discount.test.ts</code>, the model emits four actions back to back: read <code>discount.ts</code>, read <code>discount.test.ts</code>, edit <code>discount.ts</code>, and run <code>pnpm test</code>.
-              Because the model runs in the cloud and emits JSON proposals, this chapter follows those four requests through the local client that turns them safely into disk and shell operations.
-            </p>
+            <h1>How Claude Code Schedules Tools and Matches Results</h1>
+            <p class="lead">While fixing a rounding bug, the model asks to read <code>discount.ts</code> and search for tests that exercise rounding. If the search finishes first, can Claude Code return its matches right away? If the next two calls edit the file and read it again, how early can that last read start?</p>
             <div class="meta-line">
               <span>Series 4 / 10</span>
-              <span>Actions: two reads → edit → test run</span>
-              <span>Snapshot: 2026-03-31 public archive</span>
+              <span>Read, search, edit, reread</span>
+              <span>Public source snapshot · 2026-03-31</span>
             </div>
             <figure class="hero-image">
-              <img
-                src="../assets/tool-runtime-bridge.png"
-                alt="Claude Code tool execution bridge: model tool_use requests pass through batch scheduling, validation, hooks, and permissions before running locally and returning paired tool_result blocks"
-              />
-              <figcaption>The model submits work orders; the client owns batching, validation, approval, execution, and paired receipts.</figcaption>
+              <img src="../assets/tool-runtime-bridge.png" alt="A tool_use block goes through scheduling and checks. A tool_result with the matching ID carries the output or refusal." />
+              <figcaption>The scheduler decides when work can start. The <code>tool_use_id</code> on a result identifies the call it answers.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              A toy tool loop looks up a function name from JSON, runs <code>await fn(args)</code>, and pushes the return value back into an array.
-              Inside a coding agent editing live repositories, that naive loop hits four failures immediately:
-            </p>
-            <ul>
-              <li>Reading ten files serially drags; running an edit and a follow-up read in parallel reads stale bytes from before the edit landed.</li>
-              <li>A misspelled tool name or missing required field would crash the turn with an unhandled exception.</li>
-              <li>Connecting a new MCP server mid-session leaves stale React closures holding an outdated tool list.</li>
-              <li>Long-running test commands print dozens of live progress lines; dumping every progress line into model messages floods the context window.</li>
-            </ul>
-
-            <p>
-              Claude Code splits tool execution into a clean four-leg relay: <strong>pack the runtime context → collect tool requests → schedule batches → vet, execute, and return receipts</strong>.
-            </p>
-
             <div class="reading-contract">
-              <p>
-                <strong>What you will walk away with:</strong> How tool schemas sent to the model differ from the local <code>ToolUseContext</code>;
-                why concurrency batching evaluates each call's concrete arguments and uses writes as ordering fences; and why missing tools, bad inputs, and denials all produce matched error receipts for the next turn.
-              </p>
+              <p><strong>Track three orders across four calls.</strong> Which calls can start together, which results can arrive first, and when do changes to the execution context take effect? Then follow a <code>pnpm test</code> log into the next model request.</p>
             </div>
-
             <div class="evidence-note">
-              <p>
-                <strong>Scope &amp; sources:</strong> Source code references are pinned to the
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public snapshot</a>;
-                protocol schemas reference the
-                <a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">Anthropic tool use docs</a> and
-                <a href="https://platform.claude.com/docs/en/api/messages">Messages API</a>.
-              </p>
+              <p>The <a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">tool use guide</a> and the <a href="https://platform.claude.com/docs/en/api/messages">Messages API</a> define the call and result formats. Scheduling, validation, and size limits follow this <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">Claude Code source snapshot</a>.</p>
             </div>
 
-            <h2>1. The menu goes to the cloud; the kitchen stays local</h2>
+            <h2 id="1-the-menu-goes-to-the-cloud-the-kitchen-stays-local">1. How the model discovers available tools</h2>
+
             <p>
-              Before each model call, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2425"><code>getToolUseContext()</code></a>
-              reads the current tool pool, active MCP connections, and permission configuration directly from global state, staying current even when React closures hold older renders.
+              Suppose an MCP server connects while you type. When the terminal <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2425">builds the tool context</a>, it reads the current permissions and MCP tools from the application store. A newly connected tool can enter the list even before the UI renders again.
             </p>
 
             <p>
-              The client then splits the data cleanly: the cloud API receives each tool's name, description, and input schema (the menu).
-              The abort controller, file-read cache, permission prompt queue, live MCP clients, and UI state setters stay on your machine inside
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L158-L235"><code>ToolUseContext</code></a>.
+              The model gets a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/api.ts#L157-L179">definition of the tool</a> with a name, description, and input schema. To execute <code>Read</code>, the client also needs a way to cancel the operation and a place to record what it read. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L158-L183"><code>ToolUseContext</code></a> holds connections, an abort controller, and the file cache that the editor will consult later.
             </p>
 
-            <h2>2. Collecting every <code>tool_use</code> block directly from the stream</h2>
-            <p>
-              Once the request goes out, the model streams chunks back. The comment in
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L545-L568"><code>query.ts</code></a>
-              explains that tool execution is keyed strictly on actual <code>tool_use</code> content blocks received in the stream, because relying solely on <code>stop_reason === 'tool_use'</code> can drift under edge-case streams.
-            </p>
+            <h2 id="2-collecting-every-tool-use-block-directly-from-the-stream">2. When can the first call start?</h2>
 
             <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L823-L845">The main loop</a>
-              pushes assistant text straight to the terminal while appending every <code>tool_use</code> block to <code>toolUseBlocks</code>.
-              With streaming tool execution active, completed blocks start early via <code>StreamingToolExecutor</code> before the stream ends;
-              otherwise the full list passes to <code>runTools()</code> as soon as the stream closes.
-            </p>
-
-            <h2>3. Batching four actions: parallel safe reads, fenced serial writes</h2>
-            <p>
-              Back to our discount-test fix. Suppose the model emits four calls in sequence:
-              <code>Read(discount.ts)</code> → <code>Read(discount.test.ts)</code> → <code>Edit(discount.ts)</code> → <code>Read(discount.ts)</code>.
-            </p>
-
-            <figure class="figure">
-              <img
-                src="../assets/tool-batch-routing.png"
-                alt="runTools evaluates concurrency safety per input, grouping adjacent safe reads into parallel batches and isolating writes serially so subsequent reads wait for disk writes"
-              />
-              <figcaption>Batching follows one clear rule: group adjacent safe reads in parallel, and erect a serial fence at every write so later reads see updated files.</figcaption>
-            </figure>
-
-            <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L91-L116"><code>partitionToolCalls()</code></a>
-              parses each block's arguments against its tool schema and asks the tool itself:
-              "With these exact arguments, are you concurrency-safe (<code>isConcurrencySafe</code>)?"
-              That lets even <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L434-L440"><code>BashTool</code></a>
-              distinguish per call: read-only shell commands run alongside file reads, while mutating commands run serially. Any exception during that check defaults safely to serial.
+              A reply may contain both prose and calls. Here is the first call block in isolation, with an illustrative path and ID.
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">Model request order:
-  1. Read(discount.ts)       ──┐ Adjacent and concurrency-safe
-  2. Read(discount.test.ts)  ──┴→ Batch 1: run in parallel (default cap: 10)
-  3. Edit(discount.ts)       ───→ Batch 2: waits for Batch 1, runs serially alone
-  4. Read(discount.ts)       ───→ Batch 3: waits for Edit to land on disk, runs in order</code></pre>
-              <figcaption>Calls inside a parallel batch race on disk I/O, while their context state modifiers queue up and commit in original 1 → 2 order once the batch completes.</figcaption>
+              <pre><code class="language-json">{
+  "type": "tool_use",
+  "id": "toolu_A",
+  "name": "Read",
+  "input": {
+    "file_path": "/project/src/discount.ts"
+  }
+}</code></pre>
+              <figcaption>The ID identifies this particular read. Reading the same file again gets a different ID.</figcaption>
             </figure>
 
             <p>
-              That "run in parallel, commit state in order" design lives in
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L152-L176"><code>runToolsConcurrently()</code></a>:
-              read-only calls execute concurrently up to <code>CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY</code> (default 10),
-              while any context state modifiers they return are queued and applied sequentially in original call order after the batch settles.
-              Serial batches go through <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L118-L149"><code>runToolsSerially()</code></a>,
-              committing each tool's state changes immediately before launching the next call.
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L551-L568">query loop</a> looks for actual <code>tool_use</code> blocks to decide whether to follow up. Its source warns that relying on <code>stop_reason</code> alone can miss a call. With streaming execution enabled, the loop can <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L826-L859">submit each complete block</a> while the model is still producing the rest of its reply. Otherwise it <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1380-L1385">waits for the stream to end</a> and passes all the blocks to <code>runTools()</code>.
             </p>
 
-            <h2>4. Five pre-flight gates before a single tool runs</h2>
+            <h2 id="3-batching-four-actions-parallel-safe-reads-fenced-serial-writes">3. The search finished first. What is the edit waiting for?</h2>
+
             <p>
-              Once batched, every individual call enters
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L337-L490"><code>runToolUse()</code></a>.
-              Take step 3, <code>Edit(discount.ts)</code>: before touching disk, it clears five gates in sequence:
+              To isolate scheduling, suppose the model already knows the text to replace from earlier context. In one reply, A reads the implementation, B uses <code>Grep</code> to find tests, C edits the implementation, and D reads it again. <strong>The model specifies C’s arguments before it sees the results of A or B.</strong> If the choice of edit depends on the search results, C needs to wait for a new model request.
             </p>
 
             <figure class="figure">
-              <img
-                src="../assets/hook-tool-gate.png"
-                alt="Single tool execution gate: tool lookup, schema and domain validation, PreToolUse hooks, permission evaluation, local execution, PostToolUse hooks, and paired result output"
-              />
-              <figcaption>All five gates must pass before local disk or shell execution begins; any stop along the way produces an explanatory error receipt for the model.</figcaption>
+              <img src="../assets/tool-batch-routing.png" alt="runTools groups Read A and Grep B, runs Edit C alone, then starts Read D." />
+              <figcaption>A and B can overlap. C waits for both, and D waits for C. The letters identify calls, so A and D can read the same file.</figcaption>
             </figure>
 
-            <ol>
-              <li><strong>Tool lookup:</strong> Search the active tool pool and legacy aliases. When a tool is missing, the client synthesizes an <code>is_error: true</code> receipt telling the model so it can adjust on the next turn.</li>
-              <li><strong>Schema check:</strong> Validate input shape via Zod <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L599-L680"><code>safeParse</code></a>. For deferred tools whose full schema has yet to load, the error directs the model to load the tool first.</li>
-              <li><strong>Domain validation:</strong> Call <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L682-L733"><code>validateInput()</code></a> to enforce tool-specific invariants—such as valid paths or confirming a file was read before editing.</li>
-              <li><strong><code>PreToolUse</code> hooks:</strong> Give user-configured hooks a turn before permission prompts—they can attach context, rewrite tool arguments, recommend a permission outcome, or stop execution outright.</li>
-              <li><strong>Permission gate:</strong> Combine hook advice with the permission stack via <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L916-L946"><code>resolveHookPermissionDecision()</code></a>; once approved, invoke <code>tool.call()</code> to perform the edit.</li>
-            </ol>
+            <h3>3.1 Batch execution separates results from context changes</h3>
 
-            <details>
-              <summary>Source details: hook input rewrites and the rule-based fast path</summary>
-              <p>
-                <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L775-L792"><code>toolExecution.ts</code></a>
-                keeps the original arguments intact and passes a shallow copy to hooks and permission inspectors. Execution arguments change only when a hook or permission decision returns an explicit <code>updatedInput</code>; schema parsing and <code>validateInput()</code> run ahead of <code>PreToolUse</code>.
-              </p>
-              <p>
-                When a <code>PreToolUse</code> hook recommends <code>allow</code>, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L340-L433"><code>resolveHookPermissionDecision()</code></a>
-                still routes through <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1071-L1155"><code>checkRuleBasedPermissions()</code></a>,
-                enforcing configured deny/ask rules, tool self-checks, and protected-path guards so hooks stay bounded by safety policy.
-              </p>
-            </details>
-
-            <h2>5. After execution: live progress for humans, paired receipts for the model</h2>
             <p>
-              Running <code>pnpm test</code> can stream output line by line for ten seconds.
-              Claude Code splits those outputs onto two separate channels: human-readable live progress streams straight to the terminal UI,
-              while the next model turn receives a strictly matched <code>tool_result</code> user message whose <code>tool_use_id</code> pairs one-to-one with the model's earlier request ID.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L91-L116"><code>partitionToolCalls()</code></a> parses each input and calls the tool’s <code>isConcurrencySafe</code> method. Only adjacent calls that pass join the same concurrent batch. A failed parse or an exception in the check puts the call in its own batch. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L434-L441">Bash checks the specific command for read-only behavior</a>, so two calls to one tool may get different answers.
+            </p>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L152-L176">batch runner</a> uses <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/generators.ts#L31-L71"><code>Promise.race</code></a> to collect updates as they become available. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L8-L12">default concurrency cap is 10</a>, adjustable via <code>CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY</code>. If B produces matches first, the loop can collect B’s result first.
+            </p>
+
+            <p>
+              A tool may also return a function that changes the execution context. If A and B each supplied one, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L30-L63">the scheduler would queue them by call ID</a> and apply them in A, B order after the batch ended. A <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L126-L148">serial call</a> applies its function as the update arrives. That ordering covers <code>contextModifier</code> functions. Tools control the timing of their own direct file and cache writes.
+            </p>
+
+            <h3>3.2 The streaming queue grows with the reply</h3>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L104-L150">streaming executor</a> accepts calls individually. B can join A while it runs. Once the queue reaches C, which requires exclusive execution, it waits for running calls to finish. D has to wait too. When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L412-L439">collecting results</a>, the executor scans in queue order and can pass an unfinished concurrent call, so B can still return first.
+            </p>
+
+            <p>
+              Two implementation details differ. The streaming queue checks compatibility with active tools without applying the batch runner’s cap of ten. In this snapshot it also <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L379-L395">applies context modifiers only for exclusive calls</a>.
+            </p>
+
+            <h2 id="4-five-pre-flight-gates-before-a-single-tool-runs">4. What must happen before an edit?</h2>
+
+            <p>
+              Suppose B finds the function but A fails, and the file has no prior read in the cache. When C gets its turn, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/FileEditTool/FileEditTool.ts#L275-L292">validation for an existing file</a> detects the missing read. Finding a function name in search results still leaves the editor needing a file read.
+            </p>
+
+            <figure class="figure">
+              <img src="../assets/hook-tool-gate.png" alt="Initial validation, PreToolUse, and a permission check precede execution. A refusal produces an error result. Success leads to PostToolUse." />
+              <figcaption>Scheduling gives C its turn. Its arguments, hooks, and permissions determine whether it can write. The right edge shows delivery. Built-in tools construct their result blocks before the post-execution hook.</figcaption>
+            </figure>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L337-L405"><code>runToolUse()</code></a> looks up the tool by name, with a fallback for deprecated aliases. It <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L615-L687">parses the input</a> before calling the tool’s own <code>validateInput()</code>. A missing <code>old_string</code> calls for corrected arguments. A missing read record for an existing file calls for another operation.
+            </p>
+
+            <p>
+              After initial validation, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L775-L841"><code>PreToolUse</code></a> can rewrite the arguments. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L344-L433">Permission handling</a> combines the hook’s answer with applicable checks. If allowed, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1183-L1215">the client calls the tool with the final input</a>. The runner does not repeat the entire semantic validation step after a rewrite. The editor itself <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/FileEditTool/FileEditTool.ts#L448-L468">checks for intervening file changes before writing</a>.
+            </p>
+
+            <h2 id="5-after-execution-live-progress-for-humans-paired-receipts-for-the-model">5. How the model matches results to calls</h2>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1384-L1408">query loop</a> exposes updates to the UI and collects normalized <code>user</code> messages for the next request. Progress can refresh independently. A success, validation error, or permission refusal each answers the original call by ID. Here is one possible sequence, with content omitted.
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">Previous turn from the model:
-  assistant: { type: "tool_use", id: "toolu_03", name: "Edit", input: { file_path: "src/discount.ts", ... } }
+              <pre><code class="language-text">assistant  tool_use
+  A Read    B Grep
+  C Edit    D Read
 
-Client returns on the next turn:
-  user:      { type: "tool_result", tool_use_id: "toolu_03", content: "Updated src/discount.ts line 42" }
-
-On denial or error:
-  user:      { type: "tool_result", tool_use_id: "toolu_03", is_error: true, content: "User declined editing this file" }</code></pre>
-              <figcaption>Success, failure, and denial all return under the exact same tool_use_id so the causal chain across turns stays unbroken.</figcaption>
+user       tool_result
+  B Grep    A Read
+  C Edit    D Read</code></pre>
+              <figcaption>The <code>tool_use_id</code> links B’s matches to the second call. If a rule denies C and the turn continues, its result carries <code>is_error: true</code>. Starting D later says nothing about whether C succeeded.</figcaption>
             </figure>
 
+            <h3>5.1 One test log of 50,000 characters</h3>
+
             <p>
-              As <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1384-L1408"><code>query.ts</code> collects tool updates</a>,
-              it forwards live events to the UI first, then appends normalized results to the next API message list.
-              Feature-gated tool-use summaries (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1411-L1457"><code>query.ts</code></a>) serve display purposes; the paired <code>tool_result</code> receipt is the authoritative signal telling the model that the file edit landed and tests passed.
+              Now run <code>pnpm test</code>. Suppose Bash successfully produces 50,000 characters of plain text. Its <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L420-L425">default per-result threshold is 30,000</a>. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L589-L607">Bash may already have saved the output</a>. If the full text reaches <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L301-L333">the common result handler</a>, it too tries to save it. On success, the result contains a <code>&lt;persisted-output&gt;</code> marker, a path, and a preview. The common handler keeps the original text if saving fails.
+            </p>
+
+            <h3>5.2 Eight separate results of 28,000 characters</h3>
+
+            <p>
+              Consider a different turn with the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L447-L462">per-message budget enabled</a>. Eight Bash calls yield fresh plain-text results of 28,000 characters each, all <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L600-L638">grouped into one <code>user</code> message</a>. Each fits on its own. Together they reach 224,000 characters, above the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/toolLimits.ts#L41-L49">default budget of 200,000</a>. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L552-L573">Marked previews and results containing images</a> skip this selection.
+            </p>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L675-L692">selection algorithm</a> starts with the largest fresh result. Selecting one leaves seven totaling 196,000 characters. The estimate subtracts the full result. The request still carries a preview, so its final size depends on the preview and whether the write succeeds.
+            </p>
+
+            <p>
+              When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L369-L394">preparing a request</a>, the main session separately records <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L853-L874">replacements made by the aggregate budget</a>, including the call ID and exact preview text. On resume the client <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L960-L979">rebuilds the mapping by ID</a>, reuses recorded previews, and leaves other seen results unchanged. A preview produced by the per-result limit is already in the result block.
             </p>
 
             <div class="note key-point">
-              <p>
-                <strong>Four reusable tool-runtime principles:</strong>
-                First, compute concurrency safety from the tool plus its concrete arguments, batching adjacent safe calls while letting writes act as ordering fences.
-                Second, queue shared-state mutations during parallel batches and commit them in original call order.
-                Third, convert missing tools, schema failures, and denials into structured error receipts so the model loop can self-correct.
-                Fourth, keep human progress streams separate from protocol-level <code>tool_result</code> payloads.
-              </p>
+              <p><strong>Start with the call ID.</strong> To explain a delay, look for an earlier call that needs exclusive execution. To confirm a change, inspect the edit’s own result. For a shortened log, check whether the preview came from the result itself or a per-message replacement record.</p>
             </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../context-management/">
                 <span class="pager-label">Prev · Part 3</span>
-                <span class="pager-title">← How Claude Code Relieves Context Pressure as Conversations Grow</span>
+                <span class="pager-title">← What Claude Code Keeps in a Long Conversation</span>
               </a>
               <a class="pager-next" href="../permissions/">
                 <span class="pager-label">Next · Part 5</span>
-                <span class="pager-title">How Claude Code Decides Whether to Allow, Deny, or Ask →</span>
+                <span class="pager-title">When Claude Code Allows, Denies, or Asks for Permission →</span>
               </a>
             </nav>
 
             <h2 id="sources">Sources &amp; References</h2>
             <ul class="source-list">
-              <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">Anthropic tool use documentation</a></li>
-              <li><a href="https://platform.claude.com/docs/en/api/messages">Anthropic Messages API</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2425">REPL.tsx: getToolUseContext</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L158-L235">Tool.ts: ToolUseContext definition</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L545-L845">query.ts: collecting tool_use blocks</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1360-L1457">query.ts: tool execution and result collection</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L19-L176">toolOrchestration.ts: partitioning, parallel, and serial execution</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L337-L946">toolExecution.ts: lookup, validation, hooks, and execution</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L434-L440">BashTool.tsx: read-only concurrency check</a></li>
+              <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview">Anthropic tool use guide</a></li>
+              <li><a href="https://platform.claude.com/docs/en/api/messages">Messages API</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolOrchestration.ts#L19-L116">Batch execution</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/StreamingToolExecutor.ts#L104-L150">Streaming queue</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L615-L733">Tool input validation</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L55-L77">Per-result thresholds and overrides</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L775-L874">Aggregate budget and replacement records</a></li>
             </ul>
           </section>
         </article>
