@@ -54,9 +54,7 @@
           <p class="eyebrow">Go from Request to Production · Chapter IV</p>
           <h1 class="long-title">When Should We Use <code>Channels</code> or Locks?</h1>
           <p class="lead">
-            A worker finishes fetching a URL and hands its result to the aggregator—passing a parcel fits a <code>channel</code>.
-            Every worker increments the same success counter—taking turns on shared memory fits a <code>sync.Mutex</code>.
-            Pick the primitive from the coordination protocol first, then trace how Go parks, wakes, and synchronizes both.
+            A batch response needs a count of successful fetches. A dashboard needs the same count across the service. Why can the collector compute one as it goes, while the other might benefit from a concurrent counter?
           </p>
           <div class="meta-line"><span>Source: Go development snapshot</span><span>Path: chansend → sudog → selectgo / Mutex → sema</span><span>Lab: concurrency_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/channel-or-lock-overview.png" alt="A workshop comparing value handoff with shared-state protection: a channel copies element values and a send waits when the buffer is full with no receiver; sync.Mutex protects changes to shared state inside a critical section" /></figure>
@@ -73,9 +71,7 @@
 
           <h2>1. Two Different Concurrency Shapes</h2>
           <p>
-            In <code>fetchd</code>, each worker hands one <code>fetchResult</code> to the aggregator to encode as JSON.
-            That is a <strong>one-way handoff of work</strong>, so a channel expresses sender, receiver, and queue capacity cleanly.
-            When multiple workers increment a shared counter or update an in-memory map, they mutate <strong>the same state in place</strong>, where a <code>sync.Mutex</code> around the short read-modify-write is direct and clear.
+            Each <code>fetchd</code> worker sends one <code>fetchResult</code>. To include a success count in the response, have the collector increment it for each 2xx result with no error. One goroutine owns the count and knows the total at the last receive. If several handlers update a shared per-host cache, protect the map lookup and update together with a <code>sync.Mutex</code>.
           </p>
           <p>
             Ask four protocol questions before picking syntax: who may write the data after handoff, who waits under backpressure, who signals completion, and how receivers know production ended?
@@ -86,15 +82,28 @@
             <tbody>
               <tr><td>Hand off jobs or results to another goroutine</td><td><code>channel</code></td><td>Sender/receiver roles, buffer cap, closure broadcast</td><td>Blocked send with no receiver, double close panic</td></tr>
               <tr><td>Wait on multiple events plus cancellation</td><td><code>select</code> + channel/context</td><td>Ready set and exit path</td><td>Never-ready branch, busy-looping <code>default</code></td></tr>
-              <tr><td>Guard a shared map, counter, or cache</td><td><code>sync.Mutex</code></td><td>Exclusive access during a short critical section</td><td>Holding a lock across I/O, lock-order deadlock, copying Mutex</td></tr>
+              <tr><td>Update related fields in a shared map</td><td><code>sync.Mutex</code></td><td>Exclusive access during a short critical section</td><td>Holding a lock across I/O, lock-order deadlock, copying Mutex</td></tr>
               <tr><td>Single-variable lock-free counter or flag</td><td><code>sync/atomic</code></td><td>Atomic update on one word</td><td>Splitting a multi-field invariant</td></tr>
             </tbody>
           </table></div>
 
-          <p>
-            Channels hold an internal lock, and contended Mutexes park goroutines just like channels.
-            The difference is the contract exposed to callers: wrapping a map behind a command channel invents an extra goroutine, reply messages, and shutdown plumbing, while faking a bounded work queue with a Mutex buries queueing and backpressure inside condition variables.
-          </p>
+          <p>On the dashboard, writes from workers across the service can outnumber scrapes by orders of magnitude. If contention is measurable and a scrape may miss concurrent updates, try <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/sync/counter.go#L12-L55"><code>sync.Counter</code></a> in Go 1.28rc1. It shards writes by P. A call to <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/sync/counter.go#L57-L90"><code>Value</code></a> sums shards and can take time proportional to <code>GOMAXPROCS</code>. To claim the last slot, check and decrement under one lock or use an atomic compare-and-swap on a single variable.</p>
+          <p>Give a single batch its own counter and let three workers update it. When can we read the exact total?</p>
+          <pre><code class="language-go">var successes sync.Counter[int64]
+results := make(chan int, 3)
+for _, status := range []int{200, 503, 201} {
+    go func() {
+        if status &gt;= 200 &amp;&amp; status &lt; 300 {
+            successes.Add(1)
+        }
+        results &lt;- status
+    }()
+}
+for range 3 {
+    &lt;-results
+}
+fmt.Println(successes.Value()) // 2</code></pre>
+          <p>Every <code>Add</code> precedes a send. The <a href="https://go.dev/ref/mem#chan">matching receive</a> makes that update visible. After three receives and with no other writers to this integer counter, the total is 2. Polling <code>Value()</code> alone cannot establish that a result is ready. In <code>fetchd</code>, the collector already sees each result and can simply count it there.</p>
 
           <h2>2. <code>hchan</code> Combines a Ring Buffer with Wait Queues</h2>
           <pre><code class="language-text">One fetchd result handoff:
@@ -102,7 +111,7 @@ the handler creates a channel of capacity N
   → each worker fills its own fetchResult
   → waiting receiver present: copy straight into receiver memory
   → otherwise free buffer slot: copy into the ring buffer
-  → neither available: enqueue sender on sendq and park
+  → with a smaller, full buffer and no receiver: park on sendq
   → handler collects N values and encodes JSON</code></pre>
           <p>
             <code>make(chan fetchResult, n)</code> allocates a <code>runtime.hchan</code>. Group its fields into four roles:
@@ -164,7 +173,7 @@ if c.qcount &lt; c.dataqsiz {
 
           <h3>2.2 How a full channel parks the sender with a <code>sudog</code></h3>
           <p>
-            When no receiver waits and the buffer is full, <code>chansend</code> acquires a <code>sudog</code> wait ticket linking the goroutine, element pointer, and channel, enqueues it in <code>sendq</code>, and calls <code>gopark</code> so the OS thread M moves on to another G.
+            The original buffer has N slots for N sends. Reduce its capacity to one. Let one worker fill the slot, then have another send before the collector starts reading. With the buffer full, <code>chansend</code> records the G, element pointer and channel, joins <code>sendq</code> and calls <code>gopark</code>. The diagram above and the listing below use <code>sudog</code> from the original snapshot. Look for <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/runtime/runtime2.go#L396-L445"><code>waitingG</code></a> in the development tree.
           </p>
 
           <pre><code class="language-go">gp := getg()
@@ -354,7 +363,7 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
           <h2>7. Seven Rules Back in <code>fetchd</code></h2>
           <ol>
             <li><strong>Pass results over channels.</strong> Once a worker sends <code>fetchResult</code>, it stops mutating it; if downstream persistence needs confirmation, signal back explicitly.</li>
-            <li><strong>Guard shared state with a Mutex.</strong> Keep counters, maps, and caches inside a short critical section.</li>
+            <li><strong>Choose by what the reader needs.</strong> Count batch successes at the receiver. Approximate service totals can use shards. Update related shared fields under one lock.</li>
             <li><strong>Budget channel capacity explicitly.</strong> Decide how many items and bytes may queue before producers slow down.</li>
             <li><strong>Give every blocking send an exit path.</strong> Either the receiver outlives the sender, <code>select</code> watches <code>ctx.Done()</code>, or the buffer covers every bounded item.</li>
             <li><strong>Close from the side that knows all senders finished.</strong> With multiple senders, wait on a <code>WaitGroup</code> first, then close once.</li>

@@ -54,9 +54,7 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第四篇</p>
           <h1 class="long-title">什么时候 <code>channel</code>，什么时候锁</h1>
           <p class="lead">
-            worker 抓完网页要把结果递给汇总协程——像把快递交到下一个人手里，用 <code>channel</code> 最顺手；
-            几个 worker 都要给同一个“成功次数”加一——像轮流改同一本账，用 <code>sync.Mutex</code> 最直接。
-            先按协作方式挑工具，再看源码里它们怎样挂起、唤醒和保证内存可见性。
+            一批请求收齐后要报出成功数，仪表盘也要显示全站成功数。两个数字都靠加一得来，为什么一个在接收端顺手就能算，另一个才值得考虑并发计数器？
           </p>
           <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：chansend → sudog → selectgo / Mutex → sema</span><span>实验：concurrency_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/channel-or-lock-overview.png" alt="交接值与保护共享状态的工作台：channel 复制元素值，在缓冲已满且没有接收者时发送等待；sync.Mutex 保护临界区内对同一共享状态的修改" /></figure>
@@ -73,8 +71,7 @@
 
           <h2>一、先分清两种截然不同的并发场景</h2>
           <p>
-            在 <code>fetchd</code> 里，worker 抓完网页把 <code>fetchResult</code> 交出去，汇总协程接手后再编成 JSON——这是<strong>把成果转交给下一棒</strong>，channel 把发送方、接收方和排队上限都写进了类型与容量。
-            如果需求换成“给同一个成功计数器加一”或“更新同一份内存缓存”，大家要动的是<strong>同一块原地状态</strong>，一把 <code>sync.Mutex</code> 把读、改、写包住最省事。
+            每个 <code>fetchd</code> worker 只发一份 <code>fetchResult</code>。如果要在响应里加一个成功数，收集方每收到一份结果就检查一次，错误为空且状态码为 2xx 才加一。只有这个 goroutine 写计数，收到最后一份就知道总数。换成多个 handler 同时更新按域名分组的缓存，查找和修改同一份 map 才需要一起放进 <code>sync.Mutex</code> 的临界区。
           </p>
           <p>
             选工具前先回答四个实际问题：数据发出去后谁还允许修改？下游忙不过来时谁该停下来等？由谁发出结束信号？消费方怎样知道所有任务已送完？答案出来，工具自然定了。
@@ -85,15 +82,28 @@
             <tbody>
               <tr><td>把任务或结果转交给别的协程</td><td><code>channel</code></td><td>发收分工、排队容量、关闭广播</td><td>无人接收导致阻塞、重复关闭 panic</td></tr>
               <tr><td>多路事件里选一个并响应取消</td><td><code>select</code> + channel/context</td><td>就绪集合与提前退出点</td><td>分支永远不就绪、滥用 <code>default</code> 空转</td></tr>
-              <tr><td>短时间内读写同一份 map/计数器/缓存</td><td><code>sync.Mutex</code></td><td>同一时刻的独占修改权</td><td>持锁做网络 I/O、锁序混乱、复制 Mutex</td></tr>
+              <tr><td>一起更新共享 map 中的多个字段</td><td><code>sync.Mutex</code></td><td>同一时刻的独占修改权</td><td>持锁做网络 I/O、锁序混乱、复制 Mutex</td></tr>
               <tr><td>单个计数或标志位的无锁读写</td><td><code>sync/atomic</code></td><td>单变量原子更新</td><td>把多字段联合不变量拆散</td></tr>
             </tbody>
           </table></div>
 
-          <p>
-            channel 底层一样有一把内部锁，Mutex 抢不到时一样会把 goroutine 休眠。两者的差别在于写给业务看的协议：
-            硬用命令 channel 护一张 map，平白多出常驻协程、请求应答消息和退出协议；硬用 Mutex 搭任务队列，又会把等待容量和收尾逻辑藏进一堆条件变量里。
-          </p>
+          <p>仪表盘每隔几秒读一次，全站 worker 却每秒都在写。如果写入竞争已经成了热点，仪表盘也允许下次采样再看到部分并发更新，可以试 Go 1.28rc1 的 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/sync/counter.go#L12-L55"><code>sync.Counter</code></a>。它按 P 分散写入，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/sync/counter.go#L57-L90"><code>Value</code></a> 读时加总，最坏耗时随 <code>GOMAXPROCS</code> 增长。要抢最后一个名额，就把检查和扣减放在同一个临界区，或对单个变量做原子比较交换。</p>
+          <p>把计数器缩小到一批请求，故意让三个 worker 各自加一或跳过，看看什么时候能读到精确值。</p>
+          <pre><code class="language-go">var successes sync.Counter[int64]
+results := make(chan int, 3)
+for _, status := range []int{200, 503, 201} {
+    go func() {
+        if status &gt;= 200 &amp;&amp; status &lt; 300 {
+            successes.Add(1)
+        }
+        results &lt;- status
+    }()
+}
+for range 3 {
+    &lt;-results
+}
+fmt.Println(successes.Value()) // 2</code></pre>
+          <p>这里每次 <code>Add</code> 都发生在发送之前，<a href="https://go.dev/ref/mem#chan">对应接收</a>完成后能看到这次更新。三次接收都完成，且没有其他人写这个整数计数器，所以读到 2。只轮询 <code>Value()</code> 不能用来判断结果是否写好。实际的 <code>fetchd</code> 已经逐条接收结果，直接在接收端计数就够了。</p>
 
           <h2>二、<code>hchan</code> 把环形缓冲和等待队列绑在一起</h2>
           <pre><code class="language-text">fetchd 一次请求的结果交接：
@@ -101,7 +111,7 @@ handler 建一个容量为 N 的结果 channel
   → 每个 worker 各自填好自己的 fetchResult
   → 接收方已经在等：直接把值抄给接收方
   → 否则缓冲区有空位：抄进环形缓冲
-  → 两边都没空：发送方进入等待队列休眠
+  → 若缩小缓冲且已满：发送方进入等待队列休眠
   → handler 收齐 N 份后负责编码输出</code></pre>
           <p>
             <code>make(chan fetchResult, n)</code> 在堆上造出一个 <code>runtime.hchan</code>。把它的字段按功能拆成四组很好记：
@@ -163,7 +173,7 @@ if c.qcount &lt; c.dataqsiz {
 
           <h3>2.2 缓冲区满了，发送者怎样带着 <code>sudog</code> 休眠</h3>
           <p>
-            既没人接收、缓冲又满了，<code>chansend</code> 就从池里领一张等待票 <code>sudog</code>，记上当前 G、要发的值地址和目标 channel，挂进 <code>sendq</code>，最后调用 <code>gopark</code> 休眠并让出线程 M。
+            原例容量为 N，一共只发 N 次。要走到阻塞分支，可以把容量改为 1，等一个 worker 填满唯一的槽，再让另一个 worker 在收集方开始读之前发送。<code>chansend</code> 把当前 G、待发送值的地址和 channel 记在一条等待记录里，挂进 <code>sendq</code> 再调用 <code>gopark</code>。上面的四路径图和下方代码沿用原快照的 <code>sudog</code>，在开发快照里查这条记录要找 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/runtime/runtime2.go#L396-L445"><code>waitingG</code></a>。
           </p>
 
           <pre><code class="language-go">gp := getg()
@@ -353,7 +363,7 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
           <h2>七、回到 <code>fetchd</code> 的七条并发法则</h2>
           <ol>
             <li><strong>交接结果用 channel。</strong>worker 把 <code>fetchResult</code> 单向交出后停写；如果要等下游处理落盘，另发确认信号。</li>
-            <li><strong>保护共享状态用 Mutex。</strong>计数器、map 和缓存直接进短临界区，别为一次加一另起一个 actor 协程。</li>
+            <li><strong>按读数用途选同步方式。</strong>本批成功数由接收端统计，跨批近似统计可以分片。一起变化的共享字段放进同一个临界区。</li>
             <li><strong>把缓冲容量当成背压预算。</strong>定清楚允许积压多少条和多少内存，防止慢消费者把内存撑爆。</li>
             <li><strong>每条可能阻塞的发送都要留逃生门。</strong>接收方活得更久、用 <code>select</code> 监听 <code>ctx.Done()</code>，或容量覆盖有界任务数。</li>
             <li><strong>由确知所有发送方已结束的一侧调用 <code>close</code>。</strong>多生产者先 <code>wg.Wait()</code> 再统一关闭。</li>
