@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>How Claude Code Decides Whether to Allow, Deny, or Ask | Claude Code Source Notes (Part 5)</title>
+    <title>When Claude Code Allows, Denies, or Asks for Permission | Claude Code Source Notes (Part 5)</title>
     <meta
       name="description"
-      content="Pause right at the gate before a tool runs to see how Claude Code combines rules, tool self-checks, protected paths, five permission modes, and single-winner prompt racing into allow, deny, or ask."
+      content="Why can an edit to discount.ts proceed while a change to .git/config prompts for permission? Follow the rules, background prompts, and the timing of hook updates."
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="How Claude Code Decides Whether to Allow, Deny, or Ask" />
+    <meta property="og:title" content="When Claude Code Allows, Denies, or Asks for Permission" />
     <meta
       property="og:description"
-      content="Trace Claude Code's permission funnel, how each runtime mode handles ask outcomes, and how interactive prompt races guarantee one clean winner."
+      content="Why can an edit to discount.ts proceed while a change to .git/config prompts for permission? Follow the rules, background prompts, and the timing of hook updates."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/permission-decision-stack.png" />
@@ -33,8 +33,8 @@
       </a>
       <nav class="local-nav" aria-label="Article shortcuts">
         <a href="../">Claude Code Series</a>
-        <a href="../tools/">Prev: Tools</a>
-        <a href="../commands-skills-mcp/">Next: Capabilities</a>
+        <a href="../tools/">Previous: Tools</a>
+        <a href="../commands-skills-mcp/">Next: Extensions</a>
         <a href="#sources">Sources</a>
       </nav>
       <nav class="site-actions" aria-label="Site actions">
@@ -56,221 +56,149 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code Source Notes · Part 5</p>
-            <h1>How Claude Code Decides Whether to Allow, Deny, or Ask</h1>
-            <p class="lead">
-              During our discount-test fix, the model edits <code>discount.ts</code>, runs <code>pnpm test</code>, and might accidentally try to touch <code>.git/config</code>.
-              Why does one call execute immediately, another pause for confirmation, and a third get blocked outright?
-              This chapter stops right at the permission gate and unpacks the braking logic.
-            </p>
+            <h1>When Claude Code Allows, Denies, or Asks for Permission</h1>
+            <p class="lead">You allow Claude Code to edit project files automatically. It changes <code>discount.ts</code>, then asks for confirmation before touching <code>.git/config</code>. Later, a subagent running tests in the background sends a permission request of its own. What caused each prompt?</p>
             <div class="meta-line">
               <span>Series 5 / 10</span>
-              <span>Outcomes: allow / deny / ask</span>
-              <span>Snapshot: 2026-03-31 public archive</span>
+              <span>Rules, modes, and prompts</span>
+              <span>Public source snapshot · 2026-03-31</span>
             </div>
             <figure class="hero-image">
-              <img
-                src="../assets/permission-decision-stack.png"
-                alt="Claude Code permission funnel: deny and ask rules run first, followed by tool self-checks and protected path guards, then bypass mode and allow rules, with remaining actions forwarded to outer ask handling"
-              />
-              <figcaption>Permission evaluation runs strict-to-permissive: hard blocks fire first, protected paths guard the middle, and allow rules come last.</figcaption>
+              <img src="../assets/permission-decision-stack.png" alt="The normal path checks tool-wide denials and requests for confirmation, then the input. Certain asks survive before bypass mode and tool-wide allows are considered." />
+              <figcaption>First find the check that produced <code>ask</code>. Then follow what the current environment does with it.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              In an interactive terminal, permissions look like a simple "press y to allow / n to deny" dialog.
-              Switch to a background subagent or a headless CI job, however, and nobody is sitting at the keyboard to click a prompt.
-              Claude Code splits "evaluating risk" from "interacting with a user" into two layers:
-              <strong>the inner layer computes a clean three-way verdict (<code>allow</code>, <code>deny</code>, or <code>ask</code>), and the outer layer decides how the active runtime handles an <code>ask</code>.</strong>
-            </p>
-
             <div class="reading-contract">
-              <p>
-                <strong>What you will walk away with:</strong> The exact sequence of checks each tool call passes through;
-                why touching <code>.git/</code> still triggers a check even under <code>bypassPermissions</code>; how <code>dontAsk</code>, <code>auto</code>, and headless runs resolve <code>ask</code> verdicts;
-                and how competing responders (user clicks, hooks, classifiers) race safely so exactly one decision wins.
-              </p>
+              <p><strong>Follow two decisions.</strong> Which rule or file check requested confirmation? Who can answer in this environment? Those answers also help explain why a choice might affect one call, the rest of the session, or later visits to the project.</p>
             </div>
-
             <div class="evidence-note">
-              <p>
-                <strong>Scope &amp; sources:</strong> Source code references are pinned to the
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public snapshot</a>;
-                configuration and security behavior references the Claude Code
-                <a href="https://code.claude.com/docs/en/settings">settings</a>,
-                <a href="https://code.claude.com/docs/en/hooks">hooks</a>, and
-                <a href="https://code.claude.com/docs/en/security">security docs</a>.
-              </p>
+              <p>The <a href="https://code.claude.com/docs/en/permissions">permissions guide</a> and <a href="https://code.claude.com/docs/en/settings">settings reference</a> cover configuration. The branches below follow this <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">Claude Code source snapshot</a>. Some classification and agent features depend on feature flags.</p>
             </div>
 
-            <h2>1. Put the policy inputs on the table: <code>ToolPermissionContext</code></h2>
+            <h2 id="1-put-the-policy-inputs-on-the-table-toolpermissioncontext">1. What does a one-time approval change?</h2>
+
             <p>
-              Every decision draws from a per-turn configuration snapshot called
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L123-L148"><code>ToolPermissionContext</code></a>.
-              It holds four pieces: the active permission mode (<code>default</code>, <code>plan</code>, <code>acceptEdits</code>, <code>bypassPermissions</code>, <code>dontAsk</code>, plus feature-gated <code>auto</code>),
-              three rule tables (<code>alwaysAllowRules</code>, <code>alwaysDenyRules</code>, <code>alwaysAskRules</code>), extra allowed directories,
-              and runtime flags recording whether the environment can display interactive prompts.
+              Suppose a prompt appears before <code>pnpm test</code>. A one-time approval lets that invocation proceed. Choosing to remember a rule also sends a permission update. The next check can consult <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L123-L138"><code>ToolPermissionContext</code></a> for allow, deny, and ask rules grouped by source, along with the current mode, additional working directories, and prompt settings.
             </p>
 
             <p>
-              Choosing "Allow once" versus "Always allow" in a dialog diverges right here:
-              the first approves only the current call, whereas the second invokes
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/PermissionUpdate.ts#L55-L265"><code>applyPermissionUpdate()</code></a>
-              to append a rule and persist it to your chosen user, project, or local settings file.
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L139-L147">interactive handler</a> applies updates to the current state. A <code>session</code> rule lives for the session. Only <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/PermissionUpdate.ts#L208-L241">user, project, and local settings</a> support writing rules to configuration files. If a prompt returns after you reopen the project, check the scope of the earlier approval.
             </p>
 
-            <h2>2. The inner funnel: strictest checks first, permissive checks last</h2>
+            <h2 id="2-the-inner-funnel-strictest-checks-first-permissive-checks-last">2. Why changing the path can trigger a prompt</h2>
+
             <p>
-              Core evaluation lives in
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1158-L1315"><code>hasPermissionsToUseToolInner()</code></a>.
-              Follow its top-to-bottom order—<strong>hard denies sit at the top, and sensitive-path protections stand ahead of every auto-allow</strong>:
+              Take a normal <code>Edit</code> call. Both files have been read, the inputs passed validation, and no pre-execution hook supplied a decision. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1158-L1206">normal check</a> starts with a denial covering the entire tool, followed by a rule requiring confirmation for the entire tool. A match can settle the check here.
             </p>
 
-            <figure class="shape-example">
-              <pre><code class="language-text">When a tool call (file edit or shell command) enters the funnel:
-  1. Tool-wide deny rule match         → Immediate deny; stop right here
-  2. Tool-wide ask rule match          → Return ask (also when sandbox auto-allow conditions fail)
-  3. Tool's own checkPermissions()     → The tool inspects its arguments and can deny or force interaction
-  4. Content ask rules + safety paths  → Edits to .git/, .claude/, .vscode/, or shell rc files stay on ask
-  5. Bypass mode &amp; allow rules         → Only calls that cleared steps 1–4 can resolve to allow here
-  6. Remaining passthrough             → Default to ask and hand off to the outer runtime layer</code></pre>
-              <figcaption>This top-down funnel ensures that permissive modes stay guarded against high-risk targets.</figcaption>
-            </figure>
-
             <p>
-              Pay special attention to step 4: even when you launch with <code>bypassPermissions</code> to cut down prompts,
-              attempting to modify <code>.git/</code>, <code>.claude/</code>, <code>.vscode/</code>, or shell startup files triggers
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1238-L1260">protected-path and content-level ask checks</a>
-              first, holding the verdict at <code>ask</code>.
-            </p>
-
-            <details>
-              <summary>Source details: PreToolUse hook fast path and plan mode's bypass branch</summary>
-              <p>
-                When a <code>PreToolUse</code> hook from Part 4 returns <code>allow</code> without requiring user interaction or a forced callback,
-                <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L340-L433"><code>resolveHookPermissionDecision()</code></a>
-                takes the rule-based fast path
-                <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1071-L1155"><code>checkRuleBasedPermissions()</code></a>:
-                it bypasses outer mode routing while still running input parsing, <code>tool.checkPermissions()</code>, configured deny/ask rules, and protected-path checks.
-              </p>
-              <p>
-                Around <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1262-L1286">line 1262 of <code>permissions.ts</code></a>,
-                sessions that retain bypass availability can also hit that allow branch after switching into <code>plan</code> mode.
-              </p>
-            </details>
-
-            <h2>3. Outer routing: how five runtime modes resolve an <code>ask</code></h2>
-            <p>
-              Once the inner funnel produces <code>ask</code>, the outer layer in
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L473-L956"><code>hasPermissionsToUseTool()</code></a>
-              dispatches it according to the active mode:
+              If neither rule settles the call, the client invokes <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1208-L1259"><code>tool.checkPermissions()</code></a>. Changing just the path shows what this input-specific check contributes.
             </p>
 
             <div class="table-wrap">
               <table>
-                <thead>
-                  <tr>
-                    <th>Mode / environment</th>
-                    <th>How <code>ask</code> is handled</th>
-                    <th>Design intent</th>
-                  </tr>
-                </thead>
+                <thead><tr><th>Edit target</th><th>Condition</th><th>File check</th></tr></thead>
                 <tbody>
-                  <tr>
-                    <td><code>default</code> (interactive terminal)</td>
-                    <td>Queues an interactive dialog so the human can approve or decline.</td>
-                    <td>A human is present; ambiguous actions get a quick pair of eyes.</td>
-                  </tr>
-                  <tr>
-                    <td><code>dontAsk</code></td>
-                    <td>Converts straight to <code>deny</code>.</td>
-                    <td>Zero prompt interruptions; unapproved actions stop immediately.</td>
-                  </tr>
-                  <tr>
-                    <td>Headless / background subagent</td>
-                    <td>Runs <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L390-L450"><code>PermissionRequest</code> hooks</a> first; falls back to <code>deny</code> if hooks return no decision.</td>
-                    <td>Unattended runs resolve deterministically without hanging on input.</td>
-                  </tr>
-                  <tr>
-                    <td><code>auto</code> mode</td>
-                    <td>Excludes protected non-auto-approvable actions, tries cheap edit fast paths and allowlists, then evaluates with <code>classifyYoloAction()</code>; falls back or blocks conservatively on errors or overflow.</td>
-                    <td>Layered automation with built-in brakes when classification fails.</td>
-                  </tr>
-                  <tr>
-                    <td>Multi-agent (Coordinator / Swarm)</td>
-                    <td>Coordinators consult hooks and classifiers before falling back to a dialog; Swarm workers try classifiers and forward unresolved asks via mailbox to the lead agent.</td>
-                    <td>Routes approval to whichever agent holds decision authority.</td>
-                  </tr>
+                  <tr><td><code>src/discount.ts</code></td><td>In scope, earlier checks passed, <code>acceptEdits</code> active</td><td><code>allow</code></td></tr>
+                  <tr><td><code>.git/config</code></td><td>Protected path check matched</td><td><code>ask</code> with <code>safetyCheck</code></td></tr>
+                  <tr><td>Ordinary source file</td><td>An ask rule matches the path</td><td><code>ask</code> with <code>rule</code></td></tr>
                 </tbody>
               </table>
             </div>
 
-            <h2>4. Multi-source races when a dialog is open</h2>
             <p>
-              Even when a standard terminal prompt appears on screen, several evaluators can be running alongside you.
-              While <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useCanUseTool.tsx#L27-L180"><code>handleInteractivePermission()</code></a>
-              enqueues the UI prompt, <code>PermissionRequest</code> hooks, a Bash safety classifier, and remote bridge or channel responders may all run concurrently.
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/filesystem.ts#L1302-L1375">file check</a> considers protected paths and path-specific ask rules before automatic edits in working directories. Back in the common permission code, tool denials, required interactions, explicit content-based asks, and safety checks all return early. When <code>.git/config</code> triggers this protection, the inner check keeps <code>ask</code> even in <code>bypassPermissions</code> mode.
+            </p>
+
+            <p>
+              In the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1262-L1310">remaining branches</a>, the client refreshes the mode, considers bypass, then checks for a tool-wide allow rule. Otherwise it keeps the tool’s decision and turns an undecided <code>passthrough</code> into <code>ask</code>. The same status can therefore indicate a protected file or simply a lack of prior authorization.
+            </p>
+
+            <details>
+              <summary>What changes for Bash, plan mode, and pre-execution hooks?</summary>
+              <p><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1183-L1206">Bash</a> can proceed past a tool-wide ask to command-specific checks when sandboxing and sandbox auto-approval are enabled and the command will actually use the sandbox. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1262-L1272">Plan mode</a> can also enter the bypass branch if the session retains the bypass availability flag.</p>
+              <p>After a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolHooks.ts#L347-L406">pre-execution hook approves</a>, the client can take a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1071-L1155">dedicated rule-check path</a> if interaction requirements are satisfied and no callback is mandatory. Denials still apply. A matching ask rule or safety check sends the call back to the permission callback.</p>
+            </details>
+
+            <h2 id="3-outer-routing-how-five-runtime-modes-resolve-an-ask">3. Who answers an ask?</h2>
+
+            <p>
+              When the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L503-L525">outer check</a> sees <code>ask</code>, it first handles <code>dontAsk</code> by denying the call. An ordinary terminal in <code>default</code> mode can send unresolved requests to the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useCanUseTool.tsx#L93-L168">interactive handler</a>. A feature flag also enables <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/types/permissions.ts#L16-L38"><code>auto</code> mode</a>.
+            </p>
+
+            <h3>3.1 Which decisions can be automated?</h3>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L518-L548">Auto mode</a> checks whether a safety decision is eligible for classification. A <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/filesystem.ts#L630-L660">suspicious Windows path pattern</a>, for example, requires a person and leads to denial if prompts are unavailable. Sensitive files can qualify for classification. For eligible calls, the client <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L593-L701">tries automatic edit checks and a safe-tool list</a> before consulting the classifier.
+            </p>
+
+            <p>
+              If <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L818-L875">the transcript exceeds the classifier’s context window</a>, the client falls back to human review when possible and aborts when prompts are unavailable. A separate setting controls service failures. It defaults to denial and can instead return the request to normal permission handling.
+            </p>
+
+            <h3>3.2 A background task can ask in the parent terminal</h3>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/runAgent.ts#L436-L462"><code>runAgent()</code></a> first checks for an explicit <code>canShowPermissionPrompts</code> option. Otherwise the internal <code>bubble</code> mode lets a question reach the parent terminal. Only then does the asynchronous execution flag supply the default. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/forkSubagent.ts#L45-L68">experimental fork subagent</a> declares <code>bubble</code>.
+            </p>
+
+            <p>
+              A background agent that can prompt <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/coordinatorHandler.ts#L26-L62">waits for permission hooks and then an applicable Bash classifier</a> before proceeding to interaction. With Swarm enabled, an eligible <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/swarmWorkerHandler.ts#L40-L123">worker</a> can forward an unresolved request to its leader by mailbox.
+            </p>
+
+            <p>
+              If an ordinary ask reaches the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L929-L952">no-prompt branch</a>, the client tries <code>PermissionRequest</code> hooks. It uses an explicit allow or deny and otherwise denies, including when the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L444-L470">hook fails</a>. This branch only handles requests that reach it. The earlier <code>dontAsk</code> check has already returned.
+            </p>
+
+            <h2 id="4-multi-source-races-when-a-dialog-is-open">4. What if you and a hook answer together?</h2>
+
+            <p>
+              Back in the terminal, a <code>PermissionRequest</code> hook is still running when a dialog appears. You decline just as the hook approves. How many answers reach the code waiting to run the tool?
             </p>
 
             <figure class="figure">
-              <img
-                src="../assets/permission-dialog-race.png"
-                alt="Interactive permission race: user clicks, PermissionRequest hooks, classifiers, remote bridges, and channels race concurrently through a resolve-once lock so only the first winner commits"
-              />
-              <figcaption>Multiple decision sources race toward the finish line; a single-claim lock lets the first responder commit and dismiss the prompt cleanly.</figcaption>
+              <img src="../assets/permission-dialog-race.png" alt="A user choice and a PermissionRequest hook compete to deliver one answer. An allow hook can save rules before claim()." />
+              <figcaption>The caller receives one final answer. A hook carrying permission updates can write them before calling <code>claim()</code>.</figcaption>
             </figure>
 
             <p>
-              That concurrency creates a classic race: you click "Deny" at the exact millisecond a classifier returns "Allow."
-              If both ran their cleanup paths, settings writes, logs, and dialog dismissal would collide.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L75-L94"><code>createResolveOnce()</code></a> tracks two facts separately. Has a callback claimed the answer? Has it been delivered? <code>claim()</code> reserves the response for an asynchronous callback, and <code>resolve()</code> checks for prior delivery. Available remote channels and the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/interactiveHandler.ts#L433-L459">Bash classifier</a> can participate too.
             </p>
 
             <p>
-              Claude Code prevents that with a tiny lock called <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L63-L94"><code>createResolveOnce()</code></a>:
-              every contender—button click, hook result, classifier verdict, or remote reply—must synchronously call <code>claim()</code> before updating rules or dismissing the dialog.
-              The first caller to acquire the claim closes the prompt and applies its side effects; later arrivals see the claim already taken and exit quietly.
+              When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/interactiveHandler.ts#L154-L202">you click Allow</a>, the callback claims the response before processing rule updates. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/interactiveHandler.ts#L410-L429">hook callback</a> waits for <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L216-L240"><code>runHooks()</code></a> before claiming it. If the hook approves with new rules, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L319-L335"><code>handleHookAllow()</code></a> may already have saved them and logged its decision. Even if your refusal settles this call, a later call may see that rule.
             </p>
 
-            <h2>5. Why a denial still goes back to the model</h2>
+            <h2 id="5-why-a-denial-still-goes-back-to-the-model">5. Does the model continue after a refusal?</h2>
+
             <p>
-              Suppose while fixing <code>discount.test.ts</code>, the model proposes a destructive cache-wiping shell command and you click "Deny."
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L995-L1103"><code>toolExecution.ts</code></a>
-              halts local execution immediately and packages an error receipt under the original <code>tool_use_id</code> for the next model turn:
+              Suppose the model proposes clearing the test cache. You decline and add “Keep the cache. Run only the discount tests.” The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1023-L1071">execution layer</a> skips the operation and builds an error result with the original ID. This example shortens the message and keeps only the essential fields.
             </p>
 
             <figure class="shape-example">
               <pre><code class="language-json">{
-  "role": "user",
-  "content": [{
-    "type": "tool_result",
-    "tool_use_id": "toolu_04",
-    "content": "Permission denied: Do not delete the cache directory; edit source code only and run pnpm test.",
-    "is_error": true
-  }]
+  "type": "tool_result",
+  "tool_use_id": "toolu_04",
+  "is_error": true,
+  "content": "Keep the cache. Run only the discount tests."
 }</code></pre>
-              <figcaption>The denial reason becomes an explicit constraint on the next turn, steering the model toward a safe fix.</figcaption>
+              <figcaption>If the turn continues, the next model request can include this feedback.</figcaption>
             </figure>
 
             <p>
-              Any note you type alongside a denial—as well as reasons returned by rules or hooks—flows directly into <code>content</code>.
-              When an automatic classifier denies an action, the client also triggers
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1073-L1101"><code>PermissionDenied</code> hooks</a>,
-              allowing external policies to append retry guidance when appropriate.
+              In the main session, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L154-L173">declining without feedback or other content</a> triggers cancellation. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L1484-L1516">query loop ends the turn</a> when it sees the cancellation. Including feedback gives the model a chance to adapt. An auto-mode classifier denial can also trigger <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1073-L1103"><code>PermissionDenied</code></a>. A hook’s <code>retry: true</code> adds guidance that a retry is possible. Retrying still takes a new call.
             </p>
 
             <div class="note key-point">
-              <p>
-                <strong>Permission design rules worth reusing:</strong>
-                First, decouple risk classification (<code>allow</code> / <code>deny</code> / <code>ask</code>) from prompt delivery so one policy engine drives interactive terminals, background subagents, and CI alike.
-                Second, place hard deny lists and sensitive-path guards above every permissive mode.
-                Third, feed clear denial reasons back into the model loop so every block guides the next attempt onto a safe track.
-              </p>
+              <p><strong>Check the current outcome and future permissions separately.</strong> For a blocked call, inspect its decision reason and cancellation state. For a missing prompt on the next call, check the saved rules and whether the agent can reach a person.</p>
             </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../tools/">
                 <span class="pager-label">Prev · Part 4</span>
-                <span class="pager-title">← From a Model's "Read File" Request to Local Execution</span>
+                <span class="pager-title">← How Claude Code Schedules Tools and Matches Results</span>
               </a>
               <a class="pager-next" href="../commands-skills-mcp/">
                 <span class="pager-label">Next · Part 6</span>
@@ -280,19 +208,13 @@
 
             <h2 id="sources">Sources &amp; References</h2>
             <ul class="source-list">
-              <li><a href="https://code.claude.com/docs/en/settings">Claude Code settings documentation</a></li>
-              <li><a href="https://code.claude.com/docs/en/security">Claude Code security documentation</a></li>
-              <li><a href="https://code.claude.com/docs/en/iam">Claude Code IAM documentation</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/Tool.ts#L123-L148">Tool.ts: ToolPermissionContext</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/types/permissions.ts#L16-L38">types/permissions.ts: permission mode definitions</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/PermissionUpdate.ts#L55-L265">PermissionUpdate.ts: applying and persisting rule updates</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L390-L1315">permissions.ts: inner funnel and outer mode routing</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useCanUseTool.tsx#L27-L180">useCanUseTool.tsx: interactive permission entry</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/PermissionContext.ts#L63-L94">PermissionContext.ts: createResolveOnce single-claim lock</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/interactiveHandler.ts#L92-L530">interactiveHandler.ts: dialog, hook, and classifier racing</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/coordinatorHandler.ts#L16-L62">coordinatorHandler.ts: coordinator permission routing</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/swarmWorkerHandler.ts#L26-L120">swarmWorkerHandler.ts: Swarm worker permission forwarding</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L916-L1103">toolExecution.ts: denial receipts and PermissionDenied hooks</a></li>
+              <li><a href="https://code.claude.com/docs/en/permissions">Claude Code permissions</a></li>
+              <li><a href="https://code.claude.com/docs/en/settings">Claude Code settings</a></li>
+              <li><a href="https://code.claude.com/docs/en/security">Claude Code security</a></li>
+              <li><a href="https://code.claude.com/docs/en/hooks">Permission hook configuration</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/permissions/permissions.ts#L1158-L1310">Normal permission checks</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useCanUseTool.tsx#L93-L168">Interactive request handling</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/toolPermission/handlers/interactiveHandler.ts#L410-L459">Hook and classifier responses</a></li>
             </ul>
           </section>
         </article>
