@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OpenClaw 源码阅读（八）：自动化任务与重启恢复怎样让 OpenClaw 持续在线</title>
-  <meta name="description" content="沿 OpenClaw 的 Automations、会话持久状态与最新重启恢复机制，看懂巡检任务、定时执行、优雅停机标记、崩溃区间恢复和熔断保护。" />
+  <meta name="description" content="早上七点的日报没到，先查调度、执行和投递记录。沿 OpenClaw 源码区分短暂故障重试、重启时的权限复核，以及怎样核对结果未知的命令。" />
   <meta name="theme-color" content="#f5f1e8" />
   <meta property="og:title" content="OpenClaw 源码阅读（八）：自动化任务与重启恢复怎样让 OpenClaw 持续在线" />
   <meta property="og:type" content="article" />
@@ -30,26 +30,27 @@
         <section class="article-hero">
           <p class="eyebrow">OpenClaw 源码阅读 · 第八篇</p>
           <h1>自动化任务与重启恢复怎样让 OpenClaw 持续在线</h1>
-          <p class="lead">一次模型调用只有短短几十秒，OpenClaw 却要跨过几小时甚至几天持续工作。它把触发、执行、记录和投递拆到不同模块：Automations 负责定时和巡检，会话与各自执行器记录运行结果，投递队列保留外部发送回执；Gateway 重启时再根据数据库里的标记、崩溃区间和权限核验，安全接回中断的工作。</p>
-          <div class="meta-line"><span>系列 8 / 8</span><span>源码快照：762aa00</span><span>主题：自动化 · 持久化 · 重启恢复 · 熔断</span><span>前置：多 Agent</span></div>
+          <p class="lead">工作日早上七点，值班 Agent 应该把昨晚的构建结果发到群里。七点零五分，群里没收到日报，Gateway 刚刚重启。怎样查出任务有没有启动、测试跑到了哪一步，以及现在补发会不会发重？</p>
+          <div class="meta-line"><span>系列 8 / 8</span><span>源码快照：88b4716a</span><span>主题：自动化 · 持久化 · 重启恢复 · 熔断</span><span>前置：多 Agent</span></div>
           <nav class="series-strip"><a href="../overview/"><strong>01</strong> 主线</a><a href="../gateway/"><strong>02</strong> Gateway</a><a href="../routing-sessions/"><strong>03</strong> 路由</a><a href="../context-memory/"><strong>04</strong> 上下文</a><a href="../capability-assembly/"><strong>05</strong> 能力装配</a><a href="../security-boundaries/"><strong>06</strong> 安全边界</a><a href="../multi-agent/"><strong>07</strong> 多 Agent</a><span class="series-current"><strong>08</strong> 常驻恢复</span></nav>
           <figure class="hero-image">
             <img src="../assets/always-on-time-sources.png" alt="Automations 保存触发规则与普通巡检任务；会话与运行保存对话和执行结果；完成与投递分别记录交给会话与发送确认" />
-            <figcaption>触发、执行、发送三本账分开记：巡检已经收编为普通 Automation 任务，异步完成事件则走各自会话与投递路径。</figcaption>
+            <figcaption>定时巡检由自动化任务触发。任务执行、结果交给会话、消息发往渠道，分别留下记录。</figcaption>
           </figure>
         </section>
 
         <section class="article-body">
-          <p>设想一个值班 Agent：每半小时巡检一次异常，工作日上午七点出日报，长任务跑完立刻汇报，遇到 Gateway 升级重启还要接着干完手头的活。如果拿一个 <code>while (true) { sleep(...) }</code> 硬扛，马上会遇到四个难题：停机期间错过的点要不要补跑、运行记录存哪、消息怎么防止发两遍、进程挂在半路谁来判断刚才做到哪一步。</p>
-          <p>OpenClaw 把这四件事分给四个负责人：调度器管什么时候醒，会话和 Agent 运行时管执行，各执行器与历史表记下结果，投递队列记外部发送回执。内存里的 Promise、连接和模型流随进程消散，新启动的 Gateway 只看 SQLite 里的持久证据作决定。</p>
+          <p>先看这一次的运行历史。调度器可能还在等会话空闲，测试也可能早就完成，只是渠道没能送出报告。两种情况都能让群里一片安静，前者要查触发条件，后者要查投递回执。</p>
+          <p>例如，日报要求必须发到群里。运行记录里可以同时出现 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/delivery.md#L200-L204"><code>status: "ok"</code> 和 <code>completionStatus: "failed"</code></a>。测试已经跑完，失败的是必需的投递。执行退避不会因此改变，先查目标群和渠道状态，免得把昂贵的测试再跑一次。</p>
+          <p>再看谁能接手。自动化任务有自己的补跑规则。你在聊天里临时交代的“顺便查查昨天那次失败”，则由 Gateway 找回中断的会话，核验发起人的权限，再决定如何继续。</p>
 
           <div class="note evidence-note">
-            <p><strong>源码快照：</strong>本文对应 OpenClaw 提交 <a href="https://github.com/openclaw/openclaw/commit/762aa006f9482f44d7975efe9cef2679d498c885"><code>762aa00</code></a>（2026-11-26）。旧版 <code>src/agents/main-session-recovery/*</code> 与 <code>src/auto-reply/reply/restart-recovery-source.ts</code> 已整体退役，重启续跑现由 <code>src/gateway/session-restart-resume.ts</code>、<code>src/gateway/session-restart-shell.ts</code> 与 <code>src/config/sessions/session-restart-recovery.ts</code> 承担。</p>
+            <p>本文依据 OpenClaw <a href="https://github.com/openclaw/openclaw/commit/88b4716a1f2754cd245380c5390184a5eabafe4d">88b4716a</a>（2026-12-31）的<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/how-it-works.md">自动化调度</a>与<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md">重启恢复</a>实现。</p>
           </div>
 
           <h2>一、时间触发与普通巡检任务</h2>
 
-          <h3>1.1 把“常驻”拆成四本账</h3>
+          <h3>1.1 日报走到哪一步了</h3>
           <div class="table-wrap">
             <table>
               <thead><tr><th>问题</th><th>谁负责</th><th>持久记录</th><th>独立边界</th></tr></thead>
@@ -64,7 +65,7 @@
           <p>很多“偶尔重复提醒”或“重启后任务丢了”的故障，根源都是把上面某两本账混成了一本。后台命令完成、子代理返回、Webhook 和重启续跑都能把 Agent 唤醒，它们都走普通会话执行路径，彼此保留独立的来源身份和去重规则，也不依赖定时巡检或 Cron 开关。</p>
 
           <h3>1.2 巡检收编成普通可编辑的 Automation 任务</h3>
-          <p>旧版独立的 Heartbeat 执行器已经退役。全新初始化时，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/default-proactive-job.ts#L26-L56"><code>createDefaultProactiveJob</code></a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/default-proactive-job.ts#L76-L143"><code>provisionDefaultProactiveJob</code></a> 只为默认所有者创建一条名为 <strong>Proactive check</strong> 的普通 <code>agentTurn</code> 任务，且<strong>初始保持禁用（<code>enabled: false</code>）</strong>，等用户手动启用后按默认每 30 分钟运行一次（供应商可指定不同初始间隔），瞄准主会话并投递给 owner。一次性创建回执会持久保存，后续修改或删除都不会在重启或重载配置时被覆盖。</p>
+          <p>旧版独立的 Heartbeat 执行器已经退役。全新初始化时，<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/default-proactive-job.ts#L25-L55"><code>createDefaultProactiveJob</code></a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/default-proactive-job.ts#L73-L140"><code>provisionDefaultProactiveJob</code></a> 只为默认所有者创建一条名为 <strong>Proactive check</strong> 的普通 <code>agentTurn</code> 任务，且<strong>初始保持禁用（<code>enabled: false</code>）</strong>，等用户手动启用后按默认每 30 分钟运行一次（供应商可指定不同初始间隔），瞄准主会话并投递给 owner。一次性创建回执会持久保存，后续修改或删除都不会在重启或重载配置时被覆盖。</p>
           <pre><code class="language-javascript">// 默认巡检任务的核心结构（全新安装初始 enabled: false，手动启用后生效）
 {
   schedule: { kind: "every", everyMs: 1800000 },
@@ -77,32 +78,37 @@
   },
   delivery: { mode: "announce", target: "owner" }
 }</code></pre>
-          <p>升级老版本时，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/heartbeat.md#L27-L90"><code>openclaw doctor --fix</code></a> 会把旧监控迁移成普通任务并保留历史、便笺（scratch）和调度相位，同时备份 <code>HEARTBEAT.md</code>。巡检没事可报时返回 <code>NO_REPLY</code>，或在运行中调用自作用域的 <code>record_result</code> 记录 <code>no_change</code>、<code>progress</code>、<code>done</code>、<code>blocked</code>、<code>needs_attention</code>；其中 <code>no_change</code> 会静默抑制外部通知，真实报错仍记为运行失败。</p>
+          <p>升级老版本时，<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/heartbeat.md#L18-L61"><code>openclaw doctor --fix</code></a> 会把旧监控迁移成普通任务并保留历史、便笺（scratch）和调度相位，同时备份 <code>HEARTBEAT.md</code>。巡检没事可报时返回 <code>NO_REPLY</code>，或在运行中调用自作用域的 <code>record_result</code> 记录 <code>no_change</code>、<code>progress</code>、<code>done</code>、<code>blocked</code>、<code>needs_attention</code>；其中 <code>no_change</code> 会静默抑制外部通知，真实报错仍记为运行失败。</p>
 
           <h3>1.3 执行前检查：时间窗、空闲保护和空便笺跳过</h3>
-          <p>每次任务到点准备启动时，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/timer-execution.ts#L131-L230"><code>executeJobCore</code></a> 先依次过三道前置检查：当前时间是否在 <code>activeHours</code> 活动窗口内；配置了 <code>idleOnly</code> 且 Agent 正忙时等待或延期（等完后再复查时间窗）；开启 <code>skipIfScratchEmpty</code> 且便笺显式为空时直接安静完成、省掉一次模型调用（未设置便笺时仍正常运行）。<code>sessionTarget</code> 决定去哪读上下文和执行，<code>delivery</code> 决定结果发去哪，两件事分开配。</p>
+          <p>每次任务到点准备启动时，<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/timer-execution.ts#L52-L251"><code>executeJobCore</code></a> 先依次过三道前置检查：当前时间是否在 <code>activeHours</code> 活动窗口内；配置了 <code>idleOnly</code> 且 Agent 正忙时等待或延期（等完后再复查时间窗）；开启 <code>skipIfScratchEmpty</code> 且便笺显式为空时直接安静完成、省掉一次模型调用（未设置便笺时仍正常运行）。<code>sessionTarget</code> 决定去哪读上下文和执行，<code>delivery</code> 决定结果发去哪，两件事分开配。</p>
 
           <h2>二、定时调度、执行形态与运行证据</h2>
 
           <h3>2.1 四种会话执行形态与无人值守权限</h3>
-          <p>Automations 在 Gateway 进程内调度，定义、状态和历史全落在共享 SQLite，支持一次性 <code>at</code>、固定间隔 <code>every</code>、带时区的 <code>cron</code> 以及 <code>on-exit</code>、<code>stream</code> 等触发源。一次性任务成功后默认自动清理。按 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/automation/cron-jobs/payloads.md#L557-L564"><code>payloads.md</code></a>，同一个任务有四种会话落点：</p>
+          <p>Gateway 把任务定义、调度状态和运行历史保存在 SQLite。早上七点出日报可以用带时区的 <code>cron</code>，每半小时巡检用 <code>every</code>，只补查一次用 <code>at</code>。选好触发时间后，还要决定<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/payloads.md#L239-L269">任务能读哪段对话，在哪个目录运行</a>。</p>
           <div class="table-wrap">
             <table>
               <thead><tr><th><code>sessionTarget</code></th><th>上下文与执行方式</th><th>适用场景</th><th>关键边界</th></tr></thead>
               <tbody>
                 <tr><td><code>main</code></td><td>进入所属 Agent 主会话普通队列</td><td>提醒、主会话巡检</td><td>等待回合落定后才记完成</td></tr>
                 <tr><td><code>isolated</code></td><td>独立会话 <code>cron:&lt;jobId&gt;</code>，全新历史</td><td>日报、后台分析</td><td>需要自包含提示词和明确投递目标</td></tr>
-                <tr><td><code>current</code></td><td>独立子运行，带创建会话的有界历史</td><td>需要上下文背景的周期任务</td><td>不继承创建会话的工作树或云端放置</td></tr>
-                <tr><td><code>session:&lt;key&gt;</code></td><td>进入指定会话普通队列</td><td>沿同一对话和工作目录续跑</td><td>绑定的工作树失效或退休时直接停止</td></tr>
+                <tr><td><code>current</code></td><td>独立的 <code>cron:&lt;jobId&gt;</code> 会话，可读创建对话的近期消息</td><td>沿用项目环境，单独记录检查过程</td><td>沿用记忆、工作区、工作目录和强制沙箱。模型与凭据由定时任务所属 Agent 决定</td></tr>
+                <tr><td><code>session:&lt;key&gt;</code></td><td>进入指定会话，等待活跃工作结束</td><td>在原对话中续查 CI</td><td>复用保存的工作区和工作树，后续消息写进同一段历史</td></tr>
               </tbody>
             </table>
           </div>
-          <p>无人值守任务执行时旁边没有人点确认，高风险操作最好拆成“定时只读检查 + 提醒人类前台操作”。工具权限上，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/cron-tool-creator-cap.ts#L332-L401"><code>capCronJobToolsAllow</code></a> 规定：普通 <code>agentTurn</code> 省略 <code>--tools</code> 或填 <code>*</code> 时存为 <code>*</code>，每次按所属会话当前策略解析；Agent 请求的有限工具列表受创建回合的有效工具封顶；脚本负载（script）、条件触发器和带 Codex 应用授权的任务保留创建时捕获的列表。至于 <code>command</code> 负载，它由 <code>operator.admin</code> 授权，直接在 Gateway 宿主机跑进程，走运维级接口，跳过模型可见的 <code>exec</code> 工具审批。</p>
+          <p>比如你在修复分支里说“十分钟后再查一次 CI”。选 <code>current</code>，检查能读到这份工作目录，过程记在自己的会话里。选 <code>session:&lt;key&gt;</code>，检查会等原对话里的工作结束再接着跑。这两条路径遇到已移除的托管工作树都会先尝试恢复，恢复失败则本次运行报错。</p>
+          <p>无人值守任务执行时旁边没有人点确认，高风险操作最好拆成“定时只读检查 + 提醒人类前台操作”。工具权限上，<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/agents/tools/cron-tool-creator-cap.ts#L357-L406"><code>capCronJobToolsAllow</code></a> 规定：普通 <code>agentTurn</code> 省略 <code>--tools</code> 或填 <code>*</code> 时存为 <code>*</code>，每次按所属会话当前策略解析；Agent 请求的有限工具列表受创建回合的有效工具封顶；脚本负载（script）、条件触发器和带 Codex 应用授权的任务保留创建时捕获的列表。至于 <code>command</code> 负载，它由 <code>operator.admin</code> 授权，直接在 Gateway 宿主机跑进程，走运维级接口，跳过模型可见的 <code>exec</code> 工具审批。</p>
+          <h3>2.2 给一次巡检设预算，给临时任务设期限</h3>
+          <p>值班 Agent 每半小时扫一遍日志，可以给 <code>isolated</code> 任务的 <code>agentTurn</code> 设置 <code>tokenBudget</code>。假设预算是 50,000，模型这次响应让累计用量从 48,000 涨到 52,000。如果响应已给出最终报告，内置运行时保留它。如果模型还要调工具，运行时会在下一步开始前<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/isolated-agent/run-token-budget.ts#L25-L76">检查累计用量</a>，停止本次运行并记录错误。调度器跳过这次重试，下一个巡检时间仍然有效。</p>
+          <p><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/how-it-works.md#L29-L36">预算</a>依赖运行时上报的用量，连同缓存 token、切换模型和续跑的消耗一起算。没有用量报告时，这个阈值无法生效。</p>
+          <p>只查一次的 <code>at</code> 任务成功后默认删除。设了 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/schedules.md#L45-L53"><code>lifetime</code></a>，<code>temporary</code> 任务完成后进入默认 30 天的保留期，<code>lasting</code> 任务则暂停。若必需的投递失败或结果未知，一次性任务会保留为停用状态，方便先查收据。</p>
 
           <details>
             <summary>展开查看：运行证据归谁管，以及子任务汇总怎样衔接</summary>
             <ul>
-              <li><strong>各执行器自管账本：</strong>旧版统一的 Tasks/TaskFlow 表和接口已退役。现在 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/run-recovery.ts#L10-L36">Cron 恢复</a>、会话待处理输入、原生子代理登记表和媒体完成机制各自保留自己的运行与交付证据。</li>
+              <li><strong>各执行器自管账本：</strong>旧版统一的 Tasks/TaskFlow 表和接口已退役。现在 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/run-recovery.ts#L10-L35">Cron 恢复</a>、会话待处理输入、原生子代理登记表和媒体完成机制各自保留自己的运行与交付证据。</li>
               <li><strong>隔离任务带子代理：</strong>隔离自动化若要汇总多个子任务结果，开启 <code>collect: true</code> 并在结束前通过 <code>agents_wait</code> 收齐；投递会在原运行截止时间内等待后代终态，避免把父 Agent 的过渡语句发出去。</li>
               <li><strong>区分执行报错与业务结果：</strong>模型正常结束并汇报“遇到阻碍”，调度器按普通成功回复投递，只有真正的运行时错误、超时或脚本抛错才会记为运行失败并进入失败告警统计。</li>
             </ul>
@@ -112,42 +118,43 @@
 
           <h3>3.1 优雅停机写标记，崩溃看启动账本</h3>
           <figure class="hero-image">
-            <img src="../assets/always-on-restart-recovery.png" alt="启动扫描读取 SQLite 持久状态，决定允许续跑、核对未知结果或停止恢复，并结合投递回执确认外部发送" />
-            <figcaption>图示概括了“先读 SQLite 证据再分支处理”的核心思路。在 <code>762aa00</code> 快照中，旧版 <code>tombstone</code> 门控已退役并在升级时自动修复；当前停止恢复的常见原因变为部署范围令牌变化、请求者权限撤销或会话归档。</figcaption>
+            <img src="../assets/always-on-restart-recovery.png" alt="Gateway 读取恢复记录后核验原请求者，按权限有效、暂时无法核验或权限撤销分三路处理" />
+            <figcaption>同一条恢复记录，核验结果会决定是发出续跑请求、留待重试，还是终止恢复。执行结果和渠道回执要另外核对。</figcaption>
           </figure>
-          <p>最新版的重启恢复做了一次大刀阔斧的化繁为简（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/restart-recovery.md#L11-L44"><code>restart-recovery.md</code></a>）：Gateway 彻底删掉了旧版复杂的“重演执行现场”和三次预算 <code>tombstone</code> 机制，改为两套干净的持久证据：</p>
+          <p>如果聊天里的排障工作在七点前中断，Gateway 怎样找到需要接手的会话？<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume.ts#L735-L838">启动扫描</a>有两种线索。</p>
           <ol>
-            <li><strong>优雅停机 / 重启：</strong>提交停机后，Gateway 先关掉新请求入口，随后 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-resume.ts#L66-L173"><code>persistRunningSessionsForRestart</code></a> 扫描内存中所有正在干活的根会话（自身在跑、有活跃子代理或后台命令）以及停在 <code>sessions_yield</code> 的会话，并行往各会话存储写入私有的 <code>resumeAfterRestart</code> 标记（连同原请求者的有界认证来源），再快速中止运行中的任务（留约 2 秒让流式回复写出部分内容，标记持久化与子代理收尾上限 10 秒）并收尾 <code>session_end</code> 钩子（<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/active-sessions-shutdown-drain.ts#L13-L78"><code>drainActiveSessionsForShutdown</code></a>）。</li>
+            <li><strong>正常停机。</strong>Gateway 停止接受新请求，用 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume.ts#L151-L264"><code>persistRunningSessionsForRestart</code></a> 把 <code>resumeAfterRestart</code> 标记和可恢复的请求者信息写入会话库。正在运行的 Agent 只有约两秒钟发出已有的回复。关机还要等待持久化写入和 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/active-sessions-shutdown-drain.ts#L25-L73"><code>session_end</code> 钩子</a>收尾。</li>
             <li><strong>硬崩溃 / <code>SIGKILL</code>：</strong>来不及写停机标记时，启动扫描对照 SQLite 启动账本里尚未恢复的崩溃生命周期区间，识别出“接收普通文本时已入库非终态运行 ID、但新进程里已无执行者”的根会话。每个 Agent 的待恢复崩溃区间都会保留到扫描真正完成为止，每条非终态运行 ID 只消费一次。</li>
           </ol>
 
-          <h3>3.2 启动后投递一条普通续跑提示，未知 shell 副作用直接暂停</h3>
-          <p>新 Gateway 拉起后，<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-resume.ts#L287-L346"><code>resumeMarkedSessions</code></a> 按物理 Agent 并行恢复：清除标记、重新校验原请求者的当前认证与会话访问权（撤销或不可用就直接报错，不会拿管理员或其他人顶替），然后在独立的 <code>restart-recovery</code> 通道里注入一条普通系统输入（<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-resume-prompt.ts#L1-L11"><code>GATEWAY_RESTART_RESUME_TEXT</code></a>）：提示 Agent 刚才因重启中断，请先检查文件、进程、子代理和外部状态，确认没有重复副作用再继续。这条续跑提示会留在对话记录供模型看，但在 Control UI 聊天流里自动隐藏；已接收却还在排队的用户消息紧随其后按先进先出顺序执行。</p>
-          <p>遇到一个尤其危险的边界——重启刚好切断了一条来不及确认结果的 shell 命令——系统不会让模型盲目续跑或重敲命令。<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-shell.ts#L4-L50"><code>pauseInterruptedShellTurn</code></a> 会调用 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/config/sessions/session-restart-recovery.ts#L35-L137"><code>recordInterruptedShellNotice</code></a>，用幂等键往对话记录和原渠道发出一条清晰通知：“Gateway 在确认该 shell 命令结果前重启，效果未知，已暂停本轮且未重试，请核对后再发新请求”，然后清除标记停下来。</p>
+          <h3>3.2 续跑前先查权限，再核对命令结果</h3>
+          <p><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume.ts#L848-L892"><code>resumeMarkedSessions</code></a> 按原请求者的当前权限检查会话。如果登录信息没有保存或访问权已经撤销，会话会显示拒绝。身份服务还在连接时，Gateway 保留记录并记下 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume.ts#L1253-L1279"><code>waiting-for-access</code></a>。这时应用发来的新消息需要稍后重发。用应用里的 Stop 可以结束被中断的回合，重启前排队的消息仍会保留。<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md#L16-L26">渠道消息</a>连同 <code>/stop</code> 一起等待核验恢复。</p>
+          <p>假设 Agent 刚用 Shell 调了构建系统，进程就退出了。命令可能已触发构建，回执却没来得及写进记录。Gateway 先<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/config/sessions/session-restart-recovery.ts#L106-L139">核对已保存的命令结果</a>。即使还缺少终态，正常路径也会把这个事实写进<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume-prompt.ts#L5-L16">续跑提示</a>，要求 Agent 报告未知影响、避免重试该动作，继续处理其余工作。此时可以先查对应提交的构建记录。</p>
+          <p><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume.ts#L993-L1049">续跑接纳失败</a>且仍有待核对的命令时，才会走 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-shell.ts#L7-L61"><code>pauseInterruptedShellTurn</code></a> 写入暂停通知。日志中的 <code>resumed</code> 只说明 Gateway 已交出续跑请求。要确认日报真的进了群，还得找对应的渠道回执。</p>
 
           <details>
             <summary>展开查看：部署隔离令牌、子代理/Cron 恢复、主线程卡死自救与旧版本升级</summary>
             <ul>
-              <li><strong>部署边界令牌（<code>OPENCLAW_GATEWAY_RESTART_RESUME_SCOPE</code>）：</strong>运维或进程管理器可以每次部署设置不同的不透明令牌。停机标记和运行记录都会带上当前令牌；下一次启动若换了令牌，旧标记会被清理并计为 <code>scope-changed</code>，不会跨部署自动续跑旧任务（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/restart-recovery.md#L45-L70"><code>restart-recovery.md</code></a>）。</li>
-              <li><strong>子代理与 <code>sessions_yield</code>：</strong>优雅停机时正在跑的子代理会被静默取消，由顶层根会话拿那一条续跑提示统一核对；如果父会话原本停在 <code>sessions_yield</code> 且等待的唤醒源仍然存活，启动后会保持停泊状态（<code>parked</code>），完全不发模型请求；等待源丢失则收尾为可见失败并唤醒父级（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/restart-recovery.md#L713-L793"><code>restart-recovery.md</code></a>）。</li>
-              <li><strong>Cron 定时任务自管恢复：</strong>优雅停机不会把定时任务转成人工续跑。启动时 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/startup-run-repair.ts#L30-L81"><code>markInterruptedStartupRun</code></a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/jobs-scheduling.ts#L31-L49"><code>resolveCronRestartRetryAtMs</code></a> 会把被切断的旧运行记为中断，对仍启用且符合条件的定时 <code>agentTurn</code> 安排一次按当前权限执行的新重试，<code>command</code>/<code>script</code>/<code>event</code>/<code>on-exit</code> 保留中断记录交由人工核查。</li>
-              <li><strong>主线程卡死看门狗：</strong>工作线程心跳监控若发现 Gateway 主线程连续 5 分钟毫无进展，会往 stderr 打印堆栈诊断并发 <code>SIGKILL</code> 强制退出，交给 systemd 或 launchd 自动拉起后走崩溃恢复（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/restart-recovery.md#L167-L192"><code>restart-recovery.md</code></a>）。</li>
-              <li><strong>老版本升级修复：</strong>从带旧版重启恢复子系统的版本升级上来时，启动扫描和 <code>openclaw doctor --fix</code> 会先备份数据库，再安全清理旧 <code>tombstone</code> 和过期声明，已存在的对话记录原样保留（见 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/restart-recovery.md#L106-L125"><code>restart-recovery.md</code></a>）。</li>
+              <li><strong>部署边界令牌（<code>OPENCLAW_GATEWAY_RESTART_RESUME_SCOPE</code>）：</strong>运维或进程管理器可以每次部署设置不同的不透明令牌。停机标记和运行记录都会带上当前令牌；下一次启动若换了令牌，旧标记会被清理并计为 <code>scope-changed</code>，不会跨部署自动续跑旧任务（见 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md#L65-L72"><code>restart-recovery.md</code></a>）。</li>
+              <li><strong>子代理与等待中的父会话。</strong><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md#L28-L41">运行中的子代理</a>可以续跑，完成后向父级汇报一次。优雅重启前还在等空位的子代理拿原任务启动。无法继续时，父级收到中断通知。父会话等待的工作仍有机会完成时继续等待，否则由 Gateway 请求父级接手。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/how-it-works.md#L53-L65">定时任务重启后</a>，已完成的只恢复结果。优雅重启时，脱离调度进程运行的 Agent 可以用剩余时间续跑一次。若定时 Agent 在投递前遇到崩溃，符合条件的任务可以重试一次，第一轮的工具操作有可能重复。已经可能开始投递、手动触发或执行命令、脚本及事件任务时，调度器不自动重试。</li>
+              <li>未连接调试器时，<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md#L119-L145">主线程连续五分钟没有进展</a>，Gateway 会记录诊断并退出。由 systemd 或 launchd 管理时，服务管理器负责拉起新进程。单独在前台运行的 Gateway 会停在这里。</li>
+              <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md#L73-L77">从旧版恢复机制升级</a>时，启动扫描和 <code>openclaw doctor --fix</code> 会先备份数据库。旧版待发回复保留在备份中，不会自动重发。</li>
             </ul>
           </details>
 
           <h2>四、安全阀止损与排障总览</h2>
 
-          <h3>4.1 持续失败怎么止损：最新三道护栏</h3>
+          <h3>4.1 哪些失败会触发退避或停用</h3>
           <figure class="hero-image">
-            <img src="../assets/always-on-safety-valves.png" alt="三道安全阀示意图：重启恢复控制、定时任务失败控制与 Gateway 崩溃循环熔断进入 Safe Mode" />
-            <figcaption>说明：图中第 3 张卡片（5 分钟内 3 次异常启动进入 Safe Mode）与当前源码完全一致；第 1、2 张卡片展示的是早期快照阈值，在 <code>762aa00</code> 中已分别演进为“单次消费标记 + 未知 shell 暂停 + 部署令牌隔离”以及“执行失败退避告警、仅连续 3 次调度计算出错时自动停用”。</figcaption>
+            <img src="../assets/always-on-safety-valves.png" alt="命令结果未知时核对记录，周期任务执行失败时退避，Gateway 五分钟内三次异常启动时延后启动渠道" />
+            <figcaption>调度器能安排下一次执行，命令是否已生效仍要查历史。Gateway 的启动保护另按异常启动次数计算。</figcaption>
           </figure>
-          <p>面对反复出错，当前 <code>762aa00</code> 源码把止损拆成三道独立机制：</p>
+          <p>日报生成失败、任务算不出下一次七点、Gateway 启动后反复退出，值班人员要查的记录各不相同。</p>
           <ul>
-            <li><strong>Gateway 启动熔断（Safe Mode）：</strong><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/infra/gateway-boot-lifecycle.kernel.ts#L18-L54"><code>gateway-boot-lifecycle.kernel.ts</code></a> 统计 5 分钟内的异常启动次数（启动失败或未正常关闭的启动记录），满 3 次立即触发崩溃循环熔断。控制面保持在线方便排查，渠道等附属服务延后自动启动；等进程稳定撑过整个 5 分钟窗口后，自动拉起延后的渠道（保留手动停掉的渠道）。</li>
-            <li><strong>定时任务退避与调度异常停用：</strong>普通执行失败会按 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/jobs-scheduling.ts#L92-L98"><code>DEFAULT_ERROR_BACKOFF_SCHEDULE_MS</code></a>（30 秒 → 1 分钟 → 5 分钟 → 15 分钟 → 60 分钟）逐步拉长重试间隔并发失败告警，周期任务继续保持启用；当下次触发时间本身连续 3 次计算出错时（<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/jobs-scheduling.ts#L435-L469"><code>MAX_SCHEDULE_ERRORS = 3</code></a>），<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/auto-disable.ts#L8-L35"><code>autoDisableCronJob</code></a> 会自动停用该任务并通知所属 Agent。</li>
-            <li><strong>单次恢复与未知命令暂停：</strong>每条停机标记或崩溃运行 ID 在启动时只消费一次，不会陷入无限重启续跑循环；未确认结果的 shell 命令直接暂停并通知用户；设置 <code>OPENCLAW_GATEWAY_RESTART_RESUME_SCOPE</code> 可在部署切换时一刀切停掉旧批次续跑。</li>
+            <li><strong>Gateway 反复异常启动。</strong><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/infra/gateway-boot-lifecycle.kernel.ts#L19-L46">五分钟内三次异常启动</a>会触发保护。控制面留在线上，渠道延后自动启动。这时<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md#L45-L52">崩溃中断的对话</a>会收到提示，正常停机中断的工作仍可续跑。</li>
+            <li><strong>周期任务执行失败。</strong>连续失败的<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/jobs-scheduling.ts#L91-L97">默认退避</a>依次是 30 秒、1 分钟、5 分钟、15 分钟和 60 分钟。七点这次日报遇到<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/timer-trigger.ts#L141-L211">短暂故障</a>，且没有迹象表明已产生副作用，最多提前重试三次，依次等待 30 秒、1 分钟、5 分钟。若<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/timer-outcomes.ts#L652-L712">下次正常执行更早</a>，就按正常计划走。</li>
+            <li><strong>调度计算失败。</strong>计算下一次运行时间<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/jobs-scheduling.ts#L466-L492">连续抛错三次</a>，调度器停用任务。如果待写入的时间戳本身<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/jobs-scheduling.ts#L107-L124">无效或非正</a>，一次就会触发停用。修复后再重新启用任务。</li>
           </ul>
 
           <h3>4.2 按定时、执行、投递三条线查故障</h3>
@@ -157,30 +164,19 @@ openclaw sessions --json
 openclaw channels status --probe
 openclaw gateway status --deep
 openclaw logs</code></pre>
-          <p>排查顺序跟三本账一一对应：定时没响，先看任务是否启用、<code>nextRunAt</code>、时区、<code>activeHours</code> 和 <code>idleOnly</code>；跑着没停，查对应执行器进程和超时设置；任务成功了却没收到消息，查投递目标、失败通知与渠道状态；重启后表现异常，先看 <code>openclaw gateway status --deep</code> 里的最近十次意外退出记录、Safe Mode 状态以及会话历史里的恢复或暂停提示。</p>
+          <p>没触发就查任务开关、<code>nextRunAtMs</code>、时区、<code>activeHours</code> 和 <code>idleOnly</code>。任务一直没结束，查进程和超时设置。执行成功却没收到日报，查投递目标、失败通知和渠道状态。遇到重启，先看 <code>openclaw gateway status --deep</code> 的异常退出记录、Safe Mode 状态和会话里的恢复提示。</p>
 
-          <h3>4.3 用八条脉络串起整套 OpenClaw 运行时</h3>
-          <ol>
-            <li><strong>消息先过 Gateway 与路由：</strong>入口身份、绑定和 <code>sessionKey</code> 决定这句话进哪段会话。</li>
-            <li><strong>会话控制器排好执行次序：</strong>先拿到会话邮箱的回合权，再过全局并发容量控制。</li>
-            <li><strong>上下文每轮现场装配：</strong>工作区文件、对话历史、长期记忆和历史压缩各供各的材料。</li>
-            <li><strong>能力按回合组装：</strong>技能给操作手册，工具、插件和钩子决定真实动作和拦截点。</li>
-            <li><strong>四道安全闸门各守其责：</strong>工具策略、沙箱、命令审批和提权层层把关，宿主系统工具和管理员 <code>full</code> 会话各自走明确授权通道。</li>
-            <li><strong>多 Agent 先定关系再定回传：</strong>分清配置级 Agent、原生子代理和 ACP，明确上下文隔离、权限继承和交付路线。</li>
-            <li><strong>跨时间运行靠持久账本：</strong>调度规则、执行记录、投递回执和恢复标记各记各的，进程消失后只凭数据库证据决策。</li>
-            <li><strong>恢复有边界，失败能止损：</strong>续跑前重验当前权限，未知 shell 副作用先停下来确认，反复崩溃由 Safe Mode 和退避告警兜底。</li>
-          </ol>
-          <p>读完这八篇，再去看 OpenClaw 里的任何新功能，都可以直接顺着同一套问题切入：请求从哪进来、权限谁来认证、状态写在哪张表、副作用由哪道门把关、进程突然没了之后靠什么证据接着往下走。</p>
+          <p>回到早上七点的日报。若执行成功、必需的投递失败，先核对收件群和渠道回执，再决定是否只补发报告。若测试命令结果未知，先查构建系统里对应提交的记录。只有确认哪一步缺失，才能避免把测试和发送都做两次。</p>
 
           <h2 id="sources">参考源码与文档</h2>
           <ul class="source-list">
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/default-proactive-job.ts#L26-L143">default-proactive-job.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/heartbeat.md#L27-L150">heartbeat.md</a>：默认巡检任务创建与 Heartbeat 迁移契约。</li>
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/timer-execution.ts#L45-L230">timer-execution.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/automation/cron-jobs/payloads.md#L67-L85">payloads.md</a>：执行前检查、四种会话形态与工具授权。</li>
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/tools/cron-tool-creator-cap.ts#L332-L401">cron-tool-creator-cap.ts</a>：自动化任务创建时的工具上界规则。</li>
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/run-recovery.ts#L10-L36">run-recovery.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/startup-run-repair.ts#L30-L81">startup-run-repair.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/jobs-scheduling.ts#L31-L98">jobs-scheduling.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/cron/service/auto-disable.ts#L8-L35">auto-disable.ts</a>：Cron 恢复、退避策略与调度异常停用。</li>
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-resume.ts#L66-L173">session-restart-resume.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-resume-prompt.ts#L1-L11">session-restart-resume-prompt.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/active-sessions-shutdown-drain.ts#L13-L78">active-sessions-shutdown-drain.ts</a>：停机标记、启动续跑与停机收尾。</li>
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/gateway/session-restart-shell.ts#L4-L50">session-restart-shell.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/config/sessions/session-restart-recovery.ts#L16-L137">session-restart-recovery.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/agents/restart-recovery-prompt.ts#L1-L5">restart-recovery-prompt.ts</a>：未知 shell 副作用暂停通知与标记确认。</li>
-            <li><a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/src/infra/gateway-boot-lifecycle.kernel.ts#L18-L117">gateway-boot-lifecycle.kernel.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/762aa006f9482f44d7975efe9cef2679d498c885/docs/gateway/restart-recovery.md#L11-L105">restart-recovery.md</a>：崩溃循环熔断与完整恢复契约。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/default-proactive-job.ts#L25-L140">default-proactive-job.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/heartbeat.md#L18-L61">heartbeat.md</a>：默认巡检任务创建与 Heartbeat 迁移契约。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/timer-execution.ts#L52-L251">timer-execution.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/automation/cron-jobs/payloads.md">payloads.md</a>：执行前检查、四种会话形态与工具授权。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/agents/tools/cron-tool-creator-cap.ts#L357-L406">cron-tool-creator-cap.ts</a>：自动化任务创建时的工具上界规则。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/run-recovery.ts#L10-L35">run-recovery.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/startup-run-repair.ts#L34-L106">startup-run-repair.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/jobs-scheduling.ts#L31-L98">jobs-scheduling.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/cron/service/auto-disable.ts#L6-L33">auto-disable.ts</a>：Cron 恢复、退避策略与调度异常停用。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume.ts#L151-L300">session-restart-resume.ts</a>、<a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-resume-prompt.ts#L1-L16">session-restart-resume-prompt.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/active-sessions-shutdown-drain.ts#L13-L76">active-sessions-shutdown-drain.ts</a>：停机标记、启动续跑与停机收尾。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/config/sessions/session-restart-recovery.ts#L58-L230">session-restart-recovery.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/session-restart-shell.ts#L7-L61">session-restart-shell.ts</a> 负责查找已保存的命令结果与记录暂停通知。</li>
+            <li><a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/infra/gateway-boot-lifecycle.kernel.ts#L19-L80">gateway-boot-lifecycle.kernel.ts</a> 与 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/restart-recovery.md">restart-recovery.md</a>：崩溃循环熔断与完整恢复契约。</li>
           </ul>
 
           <nav class="series-strip article-pager" aria-label="上下篇导航">
