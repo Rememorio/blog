@@ -40,15 +40,14 @@
         </figure>
       </section>
       <section class="article-body">
-<p>Long-lived work rarely starts and finishes inside one chat window. A task may wait on CI, code review, or human approval, or split across multiple runs when timeouts and container restarts hit. For a later run to pick up cleanly, the system must pull the task out of the chat transcript and track it on its own.</p>
+<p>The current process may exit while a task waits for CI, review, or approval. A separate work item stores the goal, progress, and pending actions so the next run can resume after a container restart.</p>
 
-<div class="reading-contract"><p><strong>After this article:</strong> you should be able to define the Outer Loop and its minimum parts, and explain how to handle crashes, concurrent claims, classified retries, and timed-out external calls.</p></div>
-<div class="evidence-note"><p><strong>Source note:</strong> this article traces cross-run scheduling through OpenAI Symphony’s <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L36-L65">specification</a> and Elixir implementation (commit <code>be10a1b</code>), alongside OpenAI’s Harness engineering and Anthropic’s long-running harness notes for durable task records, cross-instance leases, and effect logs. Community articles at the end add teaching context.</p></div>
+<div class="evidence-note"><p><strong>Source note:</strong> this article traces cross-run scheduling through OpenAI Symphony’s <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L36-L65">specification</a> and Elixir implementation (commit <code>be10a1b</code>), alongside OpenAI’s Harness engineering and Anthropic’s long-running harness notes for durable task records, cross-instance leases, and effect logs.</p></div>
 
 <h2>1. Understand the Outer Loop through a failure story</h2>
 <h3>1.1 Watch a task break without an Outer Loop</h3>
 <p>In the first run, the Agent tracks down the payment-test bug and edits the code, then times out before running the full test suite. The second run starts with only the original ticket, knows nothing about the prior edit, and investigates from scratch. Moments later, a create-PR request times out; assuming it failed, the second run opens a duplicate PR.</p>
-<p>The model has plenty of reasoning power. What broke was missing cross-run control: how far did the task get, which run owns writes right now, what evidence proves completion, where does recovery resume, and did that timed-out external call actually land?</p>
+<p>Two records help prevent this repeated work. The work item identifies the current owner, changed files, pending tests, and acceptance criteria. Log the PR request before sending it, then check the hosting service for an existing PR after a timeout.</p>
 
 <h3>1.2 Four core concepts</h3>
 <ul>
@@ -57,7 +56,6 @@
   <li><strong>Agent Loop:</strong> the think–act–observe loop running inside one run.</li>
   <li><strong>Outer Loop:</strong> the control layer wrapping multiple runs that triggers, dispatches, persists, verifies, and retries the same work item.</li>
 </ul>
-<p>In one line: <strong>the Agent Loop advances a single run; the Outer Loop keeps a task alive across runs until it passes verification or reaches a person.</strong></p>
 
 <h3>1.3 Six steps from arrival to completion</h3>
 <ol>
@@ -68,7 +66,7 @@
   <li><strong>Verify independently:</strong> CI, review, or a domain check decides acceptance; the Agent’s claim of “done” stays a candidate conclusion.</li>
   <li><strong>Choose the next step:</strong> close on pass, launch another run with fresh evidence on failure, pause when approval is missing, or escalate to a person after unproductive attempts.</li>
 </ol>
-<p>These six steps map the full division of labor; individual schedulers implement the subset their deployment requires. Queues, leases, checkpoints, and idempotency keys layer onto this backbone as volume, crashes, and side effects enter the picture.</p>
+<p>Different components can own these steps. For example, a scheduler selects and dispatches work, while CI and reviewers verify the change.</p>
 
 <h2>2. Turn the work item into a running control flow</h2>
 <h3>2.1 Separate the task from the chat window</h3>
@@ -82,7 +80,7 @@ Next: run the payment tests</code></pre><figcaption><strong>Minimal work item:</
 <p>In this layout, the authoritative work item lives in durable storage managed by the Outer Loop. On every launch, the system feeds current goal, permissions, and prior progress into the Agent’s input. During execution, checkpoints write new facts back. Once the independent verifier passes, the Outer Loop marks the work item done. Both subsequent runs and human reviewers resume from that updated record and its artifacts.</p>
 
 <h3>2.2 Translate the six steps into concrete control duties</h3>
-<p>These six responsibilities cycle throughout a task’s lifetime. Persistence starts before the run launches and stays active through handoff, keeping recovery intact even if a process crashes before verification. Keep the plain control questions and required records in view:</p>
+<p>Record the source and owner before dispatch, save progress during the run, and add verification results at handoff. If the process crashes before verification, the next run can still read the latest saved progress.</p>
 <div class="table-wrap"><table><thead><tr><th>Phase</th><th>Control question</th><th>Fact it must leave</th></tr></thead><tbody><tr><td>Trigger</td><td>Which event or request created the task?</td><td>Source, dedupe key, timestamp</td></tr><tr><td>Select work</td><td>Which task is ready to start now?</td><td>Selection reason and current owner</td></tr><tr><td>Launch run</td><td>What goal, tools, permissions, and progress go into this run?</td><td>Run config, input version, prior progress</td></tr><tr><td>Verify</td><td>Which independent checks approve the result?</td><td>Check evidence and failure reason</td></tr><tr><td>Persist</td><td>Which progress and outside mutations must survive?</td><td>Recovery checkpoint and action log</td></tr><tr><td>Retry / next</td><td>Close, wait, switch strategy, or ask a person?</td><td>Decision reason and remaining budget</td></tr></tbody></table></div>
 
 <h4>2.2.1 How Symphony hands off the payment issue</h4>
@@ -97,13 +95,13 @@ Next: run the payment tests</code></pre><figcaption><strong>Minimal work item:</
 
 <h3>2.3 Keep two workers from overwriting the same task</h3>
 <p>Start with one orchestrator. Symphony serializes scheduling state inside a single Elixir GenServer. Before dispatch, it verifies <code>claimed</code>, <code>running</code>, and <code>blocked</code>, then checks global concurrency, per-state caps, and worker slots. <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L816-L837">Those dispatch guards</a> paired with <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L954-L991">recording the claim at launch</a> block duplicate dispatch inside that process. All sets and maps live in orchestrator memory for single-instance operation.</p>
-<p>Running multiple schedulers against the same work pool calls for cross-instance exclusion and failover. Store a time-bounded claim—a <strong>lease</strong>—in shared storage: the active worker renews it with heartbeats, and another worker can take over once it expires. Pair the lease with a monotonically increasing <strong>fencing token</strong> checked by storage or external write targets so stale workers get rejected on late writes. Asking the model in a prompt to avoid duplicate writes gives zero concurrency protection.</p>
+<p>Running multiple schedulers against the same work pool calls for cross-instance exclusion and failover. Store a time-bounded claim—a <strong>lease</strong>—in shared storage: the active worker renews it with heartbeats, and another worker can take over once it expires. Pair the lease with a monotonically increasing <strong>fencing token</strong> checked by storage or external write targets so stale workers get rejected on late writes.</p>
 <figure class="mechanism-figure"><img src="../assets/symphony-scheduling-state.png" alt="After Symphony restarts, claimed, running, and retry_attempts are empty. The scheduler rechecks issues and new runs can reuse saved files." /><figcaption>Symphony keeps <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L24-L79">claims, active runs, and retry records</a> in the scheduler process. <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L1690-L1704">After a restart</a>, the scheduler polls the tracker again and dispatches only eligible issues. New runs can reuse files left in the workspace.</figcaption></figure>
 <p>In a multi-scheduler setup, five safeguards cover distinct failure modes:</p>
 <ul>
   <li><strong>Deduplication:</strong> identical external events map to one work item.</li>
   <li><strong>Lease:</strong> one run holds write ownership at a time; read-only exploration can follow a separate parallel policy.</li>
-  <li><strong>Heartbeat:</strong> separates a slow healthy run from a dead worker.</li>
+  <li><strong>Heartbeat:</strong> the worker renews its lease periodically. If renewals stop, the scheduler waits for expiry before allowing a takeover.</li>
   <li><strong>Fencing token:</strong> blocks late writes from an expired lease from clobbering the new owner’s state.</li>
   <li><strong>Backpressure:</strong> caps new launches to match compute, risk tolerance, and human review throughput.</li>
 </ul>
@@ -124,7 +122,7 @@ complete(worker-B, fence=2)  # accepted</code></pre><figcaption><strong>Multi-in
 <div class="table-wrap"><table><thead><tr><th>Handoff field</th><th>Question answered</th><th>Recovery check</th></tr></thead><tbody><tr><td>Goal / done</td><td>What needs to be delivered?</td><td>Still valid?</td></tr><tr><td>Confirmed facts</td><td>What is already established?</td><td>Sources reachable and fresh?</td></tr><tr><td>Effects</td><td>Which external systems changed?</td><td>Reconcile against live state</td></tr><tr><td>Attempts</td><td>What failed and why?</td><td>Avoid repeating a broken tactic</td></tr><tr><td>Open / next</td><td>What blocks progress and what comes next?</td><td>Tools and permissions ready?</td></tr><tr><td>Artifacts</td><td>Where are logs, diffs, tests, and screenshots?</td><td>References intact?</td></tr></tbody></table></div>
 
 <h3>3.2 Classify failures before retrying a run</h3>
-<p>Retrying one tool call inside an inner loop is cheap; replaying an entire run costs far more tokens and risks repeating external actions. Before every relaunch, check four things: what failure class occurred, what changes on the next run, whether prior effects were reconciled, and how much budget remains. Without a concrete change in input or strategy, stop and inspect.</p>
+<p>Replaying an entire run can spend tokens on the same work and even create a second PR. Check whether the failed tool can be retried within the current run. Before launching a new run, check the error class, what has changed, the status of previous external actions, and the remaining budget. If conditions are unchanged, pause to investigate.</p>
 <p>When total attempts or spend must stay bounded across process restarts, persist the retry budget with the work item. Symphony currently stores <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L1034-L1072">retry attempts and timers in memory</a> and applies <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L1232-L1243">exponential backoff with a maximum delay cap</a>. A delay cap bounds wait intervals, leaving cross-restart attempt caps to durable storage. Match policy to failure class: back off on transient network faults; pause for approval on permission blocks; escalate repeated invariant breaks to a person; reconcile uncertain external writes before replaying.</p>
 
 <h3>3.3 Reconcile with the external system after a timeout</h3>
@@ -149,7 +147,7 @@ reconcile(effect_key)
 
 <h2>4. Pre-launch Outer Loop checklist</h2>
 <div class="table-wrap"><table><thead><tr><th>Question</th><th>Minimum safeguard</th><th>Without it</th></tr></thead><tbody><tr><td>Can duplicate events spawn duplicate tasks?</td><td>Dedupe key</td><td>Concurrent duplicate effects</td></tr><tr><td>Which worker across schedulers may write?</td><td>Shared lease + recipient fencing check</td><td>Double writes or stuck items</td></tr><tr><td>How is completion accepted?</td><td>Independent verifier</td><td>Model claims pass as truth</td></tr><tr><td>Where does the next run resume?</td><td>Checkpoint + artifacts</td><td>Lost state and repeated investigation</td></tr><tr><td>What changes on retry?</td><td>Error class + durable budget</td><td>Runaway token spend</td></tr><tr><td>What if an external call times out?</td><td>Idempotency + action status log</td><td>Duplicate refunds, PRs, or emails</td></tr><tr><td>When does a person step in?</td><td>Escalation policy</td><td>Stalled tasks or constant interruptions</td></tr></tbody></table></div>
-<p>The Outer Loop turns isolated runs into an operable work system. Next we need an objective way to verify whether our checks—and the whole Agent—actually improve over time. Part 7 covers <strong>evals and feedback</strong>: measuring real outcomes, localizing failures to the right layer, and turning evidence into safe releases.</p>
+<p>Part 7 uses <strong>evals</strong> to check the payment fix and turn failures such as skipped tests and unauthorized writes into repeatable regression cases.</p>
 
 <h2 id="sources">Official sources</h2>
 <ul class="source-list">

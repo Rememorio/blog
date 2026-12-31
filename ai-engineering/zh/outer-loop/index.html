@@ -40,15 +40,14 @@
         </figure>
       </section>
       <section class="article-body">
-<p>跨小时甚至跨天的工作，很难挤进同一个聊天窗口一次做完。任务中途可能要等 CI、等代码评审、等人工审批，也可能因超时或容器重启被迫拆成多轮。想让后一轮稳稳接住前一轮，系统必须把“任务”从“这次对话”里独立出来。</p>
+<p>等 CI、等评审或等审批时，当前进程可能已经退出。把目标、进度和待办单独保存在任务卡上，容器重启后，下一次运行就能找到接手的起点。</p>
 
-<div class="reading-contract"><p><strong>读完这篇，你应该能回答：</strong>Outer Loop 负责什么、最小版本长什么样；任务中断、多执行者并发、以及外部动作超时状态不明时，系统分别怎么处理。</p></div>
-<div class="evidence-note"><p><strong>资料说明：</strong>本文结合 OpenAI Symphony 的<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L36-L65">公开规范</a>与 Elixir 源码（快照 <code>be10a1b</code>）拆解跨运行调度，并结合 OpenAI Harness engineering 与 Anthropic long-running harness 补充持久任务卡、跨实例租约和副作用日志的工程实践。篇末社区文章用于补充视角。</p></div>
+<div class="evidence-note"><p><strong>资料说明：</strong>本文结合 OpenAI Symphony 的<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L36-L65">公开规范</a>与 Elixir 源码（快照 <code>be10a1b</code>）拆解跨运行调度，并结合 OpenAI Harness engineering 与 Anthropic long-running harness 补充持久任务卡、跨实例租约和副作用日志的工程实践。</p></div>
 
 <h2>一、先从一个翻车现场看懂 Outer Loop</h2>
 <h3>1.1 没有 Outer Loop 时，任务怎么一步步翻车</h3>
 <p>第一轮运行里，Agent 查出了支付测试报错的根因，改好了代码，但还没跑完测试就到时间退出了。第二轮启动时只拿到原始需求，对上一轮的改动毫无记录，只好从头再排查一遍；紧接着创建 PR 的接口超时，第二轮以为调用失败，顺手又建了第二个 PR。</p>
-<p>模型推理能力够用，出问题的是跨运行控制缺失：任务做到哪一步？此刻归哪次运行负责？什么外部证据算验收通过？中断后从哪接力？一次超时的外部调用到底成没成？</p>
+<p>防住这两次重复，靠的是两份记录。任务卡写明当前负责人、已改文件、待跑测试和验收条件。创建 PR 前另记一次操作，超时后先到代码托管平台核对结果。</p>
 
 <h3>1.2 先认清四个最小概念</h3>
 <ul>
@@ -57,7 +56,6 @@
   <li><strong>Agent Loop：</strong>单次运行内部“思考—调用工具—观察结果”的循环。</li>
   <li><strong>Outer Loop：</strong>套在多次运行外面的控制层，负责触发任务、派发接手、持续落盘、独立验收和决定下一步。</li>
 </ul>
-<p>一句话记住：<strong>Agent Loop 管单次运行怎么往前走；Outer Loop 管任务怎么跨多次运行活下来，直到验收通过或交给人。</strong></p>
 
 <h3>1.3 一张任务卡从进入到结束的六步</h3>
 <ol>
@@ -68,7 +66,7 @@
   <li><strong>独立验收：</strong>由 CI、代码评审或业务校验拍板；Agent 口头说“修好了”只算候选结论。</li>
   <li><strong>决定下一步：</strong>验收通过就结单；失败就带着新证据开下一轮；缺权限就挂起等待；反复无进展就转交给人。</li>
 </ol>
-<p>这六步勾勒出完整工作系统的职责分工，单个调度器通常按需实现其中一部分。后文要讲的队列、租约、checkpoint 和幂等键，都是在任务增多、进程会崩或存在外部副作用后，逐一加到这条主干上的保护网。</p>
+<p>这些职责可以分给不同组件。例如，调度器挑选和派发任务，CI 和评审人验收改动。</p>
 
 <h2>二、把任务卡做成能跑起来的控制流</h2>
 <h3>2.1 让任务独立于聊天窗口</h3>
@@ -82,7 +80,7 @@
 <p>在这套结构里，任务卡的最新状态始终落在 Outer Loop 管理的持久化存储中。每次拉起 Run，系统把当前目标、权限与上次进度拼进输入；运行期间通过 checkpoint 写回新发现；等独立 verifier 验证通过，Outer Loop 再把任务状态推进到“完成”。后续 Run 和人类评审者都从这份更新后的任务卡和原始 artifact 接手。</p>
 
 <h3>2.2 把六步拆成可落地的控制职责</h3>
-<p>这六项职责在任务生命周期里循环运转。进度落盘从 Run 启动前就开始，贯穿执行与最终交接，避免进程在验证前崩溃导致现场清零。下表先把每项职责对应的核心问题和必留证据列清楚：</p>
+<p>任务派发前先写入来源和负责人，运行时持续保存进度，交接时补上验收结果。这样，即便进程在验证前崩溃，下一轮仍能查到最近一次写入。</p>
 <div class="table-wrap"><table><thead><tr><th>阶段</th><th>控制问题</th><th>必须留下的事实</th></tr></thead><tbody><tr><td>Trigger</td><td>什么事件或人工请求创建任务？</td><td>任务来源、去重标识、时间</td></tr><tr><td>Select work</td><td>现在哪项任务可以开工？</td><td>选择理由、当前执行者</td></tr><tr><td>Launch run</td><td>本次 Agent 拿到什么目标、工具和进度？</td><td>运行配置、输入版本、上次进度</td></tr><tr><td>Verify</td><td>哪些独立检查可以拍板通过？</td><td>检查证据、失败原因</td></tr><tr><td>Persist</td><td>哪些进度和外部变更必须落盘？</td><td>恢复起点、动作记录</td></tr><tr><td>Retry / next</td><td>结单、等待、换策略还是找人？</td><td>决定理由、剩余尝试预算</td></tr></tbody></table></div>
 
 <h4>2.2.1 看 Symphony 源码怎样接力支付任务</h4>
@@ -97,13 +95,13 @@
 
 <h3>2.3 防止两个执行者同时改同一张任务</h3>
 <p>先看单调度器场景。Symphony 用一个 Elixir GenServer 串行修改调度状态，派发前依次核对 <code>claimed</code>、<code>running</code>、<code>blocked</code>，再查总并发、分状态上限与 worker 余量。<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L816-L837">派发前检查</a>与<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L954-L991">启动后写入 <code>claimed</code></a>，保证了这一个调度进程不会重复派发同一张 issue。这些集合和 map 都存在调度器内存中，面向单实例部署。</p>
-<p>当系统扩展到多个调度器同时抢同一张任务卡，就需要跨实例互斥和故障接管。常见做法是在共享存储里签发带过期时间的处理权（<strong>lease</strong>）：执行者靠心跳续租，超时失联后别人才可接手。同时，存储层或外部写入接口要校验单调递增的 <strong>fencing token</strong>，直接拒掉旧执行者迟到的写操作。只在 Prompt 里嘱咐“别重复改”，拦不住并发双写。</p>
+<p>当系统扩展到多个调度器同时抢同一张任务卡，就需要跨实例互斥和故障接管。常见做法是在共享存储里签发带过期时间的处理权（<strong>lease</strong>）：执行者靠心跳续租，超时失联后别人才可接手。同时，存储层或外部写入接口要校验单调递增的 <strong>fencing token</strong>，直接拒掉旧执行者迟到的写操作。</p>
 <figure class="mechanism-figure"><img src="../assets/symphony-scheduling-state.png" alt="Symphony 重启时，调度器内存中的 claimed、running 和 retry_attempts 都为空。调度器重读工单，新运行可复用保留的文件。" /><figcaption>Symphony 的<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L24-L79">认领、运行和重试记录</a>只在当前调度进程内有效。<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md#L1690-L1704">重启后</a>，调度器重新查询工单，只派发符合条件的任务。新运行可以复用工作目录里保留的文件。</figcaption></figure>
 <p>多调度器部署时，五种保护机制各守一道关：</p>
 <ul>
   <li><strong>Deduplication（去重）：</strong>同一外部事件只生成一张 work item。</li>
   <li><strong>Lease（租约）：</strong>同一时刻只允许一个 run 写任务状态；只读调查可另开并行通道。</li>
-  <li><strong>Heartbeat（心跳）：</strong>区分“还在慢跑”和“已经挂掉”的 worker。</li>
+  <li><strong>Heartbeat（心跳）：</strong>执行者定期续租。若续租中断，调度器等租约过期后再允许接管。</li>
   <li><strong>Fencing token（栅栏令牌）：</strong>旧租约即使迟到，也覆盖不了新 worker 写下的状态。</li>
   <li><strong>Backpressure（背压）：</strong>结合算力、风险等级和人工审查吞吐限制并发启动数。</li>
 </ul>
@@ -124,7 +122,7 @@ complete(worker-B, fence=2)  # accepted</code></pre><figcaption><strong>分布�
 <div class="table-wrap"><table><thead><tr><th>Handoff 字段</th><th>回答的问题</th><th>恢复检查</th></tr></thead><tbody><tr><td>Goal / done</td><td>最终要做成什么？</td><td>目标是否仍有效</td></tr><tr><td>Confirmed facts</td><td>已经查实了什么？</td><td>来源是否可访问、是否过期</td></tr><tr><td>Effects</td><td>已经改了哪些外部状态？</td><td>与外部系统逐项对账</td></tr><tr><td>Attempts</td><td>哪些路走不通、卡在哪？</td><td>避免沿同一思路原地打转</td></tr><tr><td>Open / next</td><td>当前阻塞点和最小下一步？</td><td>工具与权限是否齐备</td></tr><tr><td>Artifacts</td><td>日志、diff、测试和截图在哪？</td><td>引用路径是否完整可用</td></tr></tbody></table></div>
 
 <h3>3.2 失败之后，先分清错因再决定怎么重试</h3>
-<p>Inner Loop 里重调一次工具，和 Outer Loop 重跑整次 Run，代价完全不在一个量级。整轮重跑烧更多 token，也更容易把外部动作做重。每次准备重跑前，先核对四个问题：属于哪类错误？新 Run 拿到了什么新条件？上轮外部变更对过账了吗？还剩多少预算？要是连变化点都说不出，就该停下来查原因。</p>
+<p>整轮重跑可能重复消耗 token，甚至再次创建 PR。先判断能否在当前运行里重试失败的工具。确实需要开启新运行时，核对错误类型、变化的条件、上轮外部变更的对账结果和剩余预算。条件没变时，先停下来查原因。</p>
 <p>如果想在进程重启后依然死守总尝试次数或总花费，就把重试预算和 work item 一起落盘。Symphony 当前把 <a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L1034-L1072">retry attempt 与 timer 存在内存里</a>，失败时走<a href="https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L1232-L1243">带最大退避上限的指数等待</a>。退避上限只管单次间隔，不限制跨重启的总次数。工程上更稳的做法是按错因分流：短暂网络抖动自动退避；缺权限直接挂起等批复；同一规则连败立刻转人；高风险外部写入状态不明时先对账，禁止盲目重放。</p>
 
 <h3>3.3 请求超时后，先向外部系统对账</h3>
@@ -149,7 +147,7 @@ reconcile(effect_key)
 
 <h2>四、上线前复盘：按需补齐七道防线</h2>
 <div class="table-wrap"><table><thead><tr><th>关键问题</th><th>最低保护机制</th><th>缺了它会怎样</th></tr></thead><tbody><tr><td>重复事件会建出重复任务吗？</td><td>dedupe key</td><td>并发跑出重复副作用</td></tr><tr><td>多调度器下谁有权写任务？</td><td>共享 lease + 接收方 fencing 检查</td><td>双写覆盖或任务卡死</td></tr><tr><td>Run 结束后怎么判定做成？</td><td>独立 verifier</td><td>拿模型口头汇报当真相</td></tr><tr><td>下一轮从哪接力？</td><td>checkpoint + artifacts</td><td>丢状态、从头再查一遍</td></tr><tr><td>重试带来什么变化？</td><td>error class + 持久化预算</td><td>死循环烧光预算</td></tr><tr><td>外部动作超时不明怎么办？</td><td>idempotency + action status log</td><td>重复退款、双建 PR 或连发通知</td></tr><tr><td>什么时候转交给人？</td><td>escalation policy</td><td>任务烂尾，或人被频繁骚扰</td></tr></tbody></table></div>
-<p>Outer Loop 把零散的单次运行串成了可运维的工作系统。接下来还要解决一个关键问题：我们怎么知道这套“verify”和整个系统真的越来越稳？下一篇进入 <strong>Evals 与反馈</strong>：用可重复考试测结果、把失败定位到具体组件，再把证据转成安全上线的新版本。</p>
+<p>第七篇用 <strong>Evals</strong> 检查支付修复的结果，并把漏跑测试、越权写入等失败变成可重复的回归用例。</p>
 
 <h2 id="sources">官方资料</h2>
 <ul class="source-list">
