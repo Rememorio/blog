@@ -24,6 +24,8 @@ update memory, and recover from failures.
 | [Agent 记忆](https://rememorio.github.io/blog/agent-memory/zh/) · 事实变了，如何更新长期记忆？ | [Agent Memory](https://rememorio.github.io/blog/agent-memory/en/) · How do you update memory when facts change? |
 | [Agent 自进化](https://rememorio.github.io/blog/self-evolution/zh/) · SkillOpt 如何给新版技能打分？ | [Agent Self-Evolution](https://rememorio.github.io/blog/self-evolution/en/) · How does SkillOpt score a revised skill? |
 
+**Botmux** · [为什么 1012 字节的消息会卡在 Codex 输入框？](https://rememorio.github.io/blog/botmux/zh/) · [Why Did a 1,012-Byte Message Get Stuck in Codex?](https://rememorio.github.io/blog/botmux/en/)
+
 **Jev** · [上下文压缩时，哪些内容值得保留？](https://rememorio.github.io/blog/jev-compaction/zh/) · [What should survive context compaction?](https://rememorio.github.io/blog/jev-compaction/en/)
 
 Claude Code 源码快照 · [Rememorio/claude-code, March 31, 2026](https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd).
