@@ -85,73 +85,84 @@
     </header>
     <div class="article-shell"><aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside>
       <main class="article-main"><article class="article-card">
-        <section class="article-hero" id="pi-context"><p class="eyebrow">Pi Agent 源码阅读 · 第二篇</p><h1>Pi 怎样保留历史，又改变下一轮上下文</h1><p class="lead">盯住一条测试长日志，读懂会话分支、追加式内容编辑、每次请求前重建、上下文压缩与扩展续跑：哪些内容留给人回看，哪些内容真正发给模型。</p>
-          <div class="meta-line"><span>Pi 上下文专题</span><span>历史 → 分支 → 请求</span><span>快照：earendil-works/pi · 58ac65d</span></div>
+        <section class="article-hero" id="pi-context"><p class="eyebrow">Pi Agent 源码阅读 · 第二篇</p><h1>Pi 怎样保留历史，又改变下一轮上下文</h1><p class="lead">一条失败断言埋在测试日志末尾。怎样让下一轮模型只读到这几行，又能在切换分支或重启后找到原文？</p>
+          <div class="meta-line"><span>Pi 上下文专题</span><span>历史 → 分支 → 请求</span></div>
           <figure class="hero-image"><img src="../assets/pi-context-projection.png" alt="原始会话保留完整日志，当前分支经过上下文重建后生成包含日志摘要的下一轮模型输入。" fetchpriority="high" /></figure>
         </section>
-        <section class="article-body"><div class="note key-point"><p>沿着<a href="../overview/">第一篇</a>的配置改造继续往前走：测试刚吐出一条长日志 <code>T1</code>。它怎样完整留在会话里，又怎样在下一轮请求时变短？读完可以讲清编辑、切分支和重启恢复各自会让模型看到什么；<a href="../codemode/">第三篇</a>再处理同一次测试生成的三份 JSON 报告。</p></div>
-<div class="note evidence-note"><p><strong>源码依据：</strong>全文核对自 <a href="https://github.com/earendil-works/pi/tree/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4"><code>earendil-works/pi</code>（<code>58ac65d</code>，2026-12-31）</a>本地会话路径。<code>AgentSession</code> 协调模型、工具与恢复，<code>SessionManager</code> 按逐行 JSON（JSONL）读写记录并投影上下文。</p></div>
+        <section class="article-body"><div class="note key-point"><p><a href="../overview/">第一篇</a>里，Pi 通过 <code>bash</code> 跑完测试，把输出记作工具结果 <code>T1</code>。假设你要试两种修法，一条分支只看错误摘要，另一条分支要查原始日志。两边可以共用同一条 <code>T1</code>。</p></div>
+<div class="note evidence-note"><p><a href="https://github.com/earendil-works/pi/tree/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4"><code>earendil-works/pi</code>（<code>58ac65d</code>，2026-12-31）</a> · 本地会话、分支与上下文重建</p></div>
 
 <h2 id="one-log">一、一条长日志，为什么需要三种视图</h2>
-<p>任务跑到这里，模型已经读过配置、改了代码、跑了测试。测试吐出上千行日志，真正有用的失败断言只有最后几行。人日后排查希望保留完整原稿，模型下一轮只需要错误位置、失败断言和当前改动。直接覆写历史文件会弄丢排查依据，每轮全量重传又会迅速吃光上下文窗口。</p>
-<p>Pi 把磁盘上的完整工作账本叫作<strong>会话</strong>，每次调用模型服务商接口前现拼出来的请求消息叫作<strong>上下文</strong>。记录里的 <code>user</code>、<code>assistant</code>、<code>toolResult</code> 分别对应用户提问、助手回复和工具结果。先把测试前后的记录编号；假设一个扩展挑中了长日志 <code>T1</code> 并替它写了短摘要，就会在末尾追加一条编辑记录 <code>E1</code>：</p>
+<p>假设 <code>config.test.ts</code> 检查文件不存在时的行为。调用方一直收到 <code>ConfigError</code>，这次异步改造却把底层的 <code>ENOENT</code> 错误直接传了出去。定位问题只需测试名和这条断言。要追查错误从哪个异步调用抛出，还得回看调用栈。</p>
+<p>Pi 把工作记录称为<strong>会话</strong>，默认用逐行 JSON（JSONL）保存。每次调用模型前，Pi 从会话中选出这一次要发送的消息，组成<strong>上下文</strong>。下面给测试前后的几条记录编号。<code>U</code> 代表用户提问，<code>A</code> 代表助手回复，<code>T</code> 代表工具结果，<code>E</code> 代表扩展追加的编辑。</p>
 <pre><code class="language-text">U1：修复配置读取，保持公共接口不变
 A1：模型请求执行测试，toolCallId = test-1
 T1：test-1 的长日志
-A2：模型分析报错，准备修复
+A2：模型指出文件不存在时应抛出 ConfigError
 E1：扩展追加替换决定，让后续请求里的 T1 改用短摘要</code></pre>
 <p>这里有两个编号。编辑记录 <code>E1</code> 用会话条目编号 <code>T1</code> 定位要改的内容，模型协议用工具调用编号 <code>test-1</code> 配对请求和结果。<code>E1</code> 由扩展主动追加。下文的“原文”指工具交给 Pi 的那份结果。如果 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/tools/bash.ts#L388-L407"><code>bash</code> 已经截断了输出</a>，要查完整日志还得看测试报告或工具给出的文件路径。</p>
-<p>会话里每条记录都用 <code>parentId</code> 指向前一条，当前所在位置叫作当前节点（<code>leaf</code>）。从当前节点顺着父指针回溯到根，就能确定这一刻走的是哪一条分支。</p>
+<p>会话头之后，每条记录都有 <code>parentId</code> 指向父节点。沿着当前节点 <code>leafId</code> 一路回溯到根，就能找到当前分支。两条在文件里相邻的记录可能分属不同分支。</p>
 <div class="table-wrap"><table><thead><tr><th>视图</th><th>包含什么</th><th>由谁消费</th></tr></thead><tbody><tr><td data-label="视图">原始会话记录</td><td data-label="包含什么"><code>U1</code>、<code>A1</code>、<code>T1</code>、<code>A2</code> 与后追加的 <code>E1</code>；<code>T1</code> 原文原封不动。</td><td data-label="由谁消费">磁盘存储、终端展示、导出与排障。</td></tr><tr><td data-label="视图">当前分支</td><td data-label="包含什么">从当前节点沿 <code>parentId</code> 回溯到根的路径。</td><td data-label="由谁消费">分支导航、分叉克隆与投影重建。</td></tr><tr><td data-label="视图">下一轮模型输入</td><td data-label="包含什么">当前分支上套用最新压缩区间、内容编辑与请求级转换的结果。</td><td data-label="由谁消费">实际发往模型服务商的请求。</td></tr></tbody></table></div>
-<figure class="hero-image"><img src="../assets/pi-agent-harness-overview.png?v=20261023" alt="Pi 分层：模型接入与运行循环之上，coding-agent 管理工具、会话与压缩，扩展参与请求处理。" loading="lazy" decoding="async" /><figcaption>先定好位置：本篇聚焦 <code>coding-agent</code> 的会话管理与请求重建，底层循环负责发起每次调用。</figcaption></figure>
+<figure class="hero-image"><img src="../assets/pi-agent-harness-overview.png?v=20261023" alt="Pi 分层：模型接入与运行循环之上，coding-agent 管理工具、会话与压缩，扩展参与请求处理。" loading="lazy" decoding="async" /><figcaption>在 <code>pi-coding-agent</code> 里，<code>SessionManager</code> 从记录重建消息，<code>AgentSession</code> 把它们交给运行循环。</figcaption></figure>
 
-<h2 id="append-edit">二、把编辑本身存成记录，才能原样恢复</h2>
-<h3>2.1 保住工具结果身份，只替换正文内容</h3>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/session-format.md"><code>ContextEditEntry</code></a> 记录目标条目编号和替换内容：设为 <code>null</code> 表示整条省略，设为对象时只替换 <code>content</code>，保留原有角色、时间戳和用量元数据。处理长测试日志时，保留工具结果身份并缩短正文是最稳妥的做法：</p>
-<pre><code class="language-json">{&quot;type&quot;:&quot;context_edit&quot;,&quot;targetId&quot;:&quot;T1&quot;,&quot;replacement&quot;:{&quot;content&quot;:&quot;测试失败：config.test.ts 的异步读取断言未通过；其余测试通过。&quot;}}</code></pre>
-<p>上例省略了编辑条目自身的编号和时间戳。原日志仍完整保存在磁盘里。如果选择直接省略整条 <code>toolResult</code>，调用方必须自己处理对应的 <code>toolCall</code> 配对，防止请求里出现有去无回的孤儿调用。</p>
-<p>在 SDK 中追加编辑后，调用一次上下文刷新即可让后续请求生效：</p>
-<pre><code class="language-typescript">// SDK 示例：targetEntryId 必须属于当前分支。
-session.sessionManager.appendContextEdit(targetEntryId, {
-  content: &quot;测试失败：异步读取断言未通过；其余测试通过。&quot;,
+<h2 id="append-edit">二、把日志缩短，原文留在会话里</h2>
+<h3 id="2-1-保住工具结果身份-只替换正文内容">2.1 只替换正文，保留工具调用编号</h3>
+<p>扩展可以追加一条 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/session-format.md"><code>ContextEditEntry</code></a>，用 <code>targetId</code> 指向 <code>T1</code>。这条记录只替换发给模型的正文，原来的工具名、调用编号和时间戳都保留。下面把记录展开，省略它自己的编号、父节点和时间戳。</p>
+<pre><code class="language-json">{
+  &quot;type&quot;: &quot;context_edit&quot;,
+  &quot;targetId&quot;: &quot;T1&quot;,
+  &quot;replacement&quot;: {
+    &quot;content&quot;: [
+      {
+        &quot;type&quot;: &quot;text&quot;,
+        &quot;text&quot;: &quot;config.test.ts 缺少文件时预期 ConfigError，实际收到 ENOENT。&quot;
+      }
+    ]
+  }
+}</code></pre>
+<p>这样 <code>test-1</code> 仍然有一条对应的结果。如果改用 <code>replacement: null</code> 省略整条 <code>T1</code>，还得一并处理 <code>A1</code> 里的工具调用，否则服务商可能因调用缺少结果而拒绝请求。</p>
+<p>SDK 接受字符串。假设 <code>targetEntryId</code> 是 <code>T1</code> 的实际编号，可以这样写入同一条编辑。</p>
+<pre><code class="language-typescript">session.sessionManager.appendContextEdit(targetEntryId, {
+  content: &quot;config.test.ts 缺少文件时预期 ConfigError，实际收到 ENOENT。&quot;,
 });
 session.refreshContext();</code></pre>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L1410"><code>appendContextEdit()</code></a> 会拦截缺失、不在当前分支、或本身无模型内容的目标条目。用户消息、助手回复、工具结果和自定义消息均允许编辑；给助手或工具结果传入纯字符串时会自动规范成文本块数组。</p>
+<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L1410-L1448"><code>appendContextEdit()</code></a> 会检查目标是否在当前分支上。用户消息、助手回复、工具结果和自定义消息都可以编辑。对于助手回复和工具结果，Pi 会把字符串转成上面的文本块数组再保存。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1559-L1562"><code>refreshContext()</code></a> 让读取会话状态的代码马上看到短版。即使省去这一步，下一次请求也会重新生成消息。</p>
 
 <h3>2.2 编辑跟着分支生效，不串扰其他实验</h3>
-<p>沿着 <code>E1</code> 之后继续提问，<code>T1</code> 显示短摘要；用 <code>/tree</code> 退回 <code>A2</code> 再发 <code>U3</code>，新分支路径里不含 <code>E1</code>，<code>T1</code> 自然恢复原稿。对同一个目标，当前有效区间里最后一条编辑胜出：</p>
+<p>沿着 <code>E1</code> 提问“哪里应该包装错误？”（<code>U2</code>），模型读到的是短版。用 <code>/tree</code> 退回 <code>A2</code>，跳过分支摘要，再问“调用栈里最先报错的是哪一行？”（<code>U3</code>），新分支就能用上原文。</p>
 <pre><code class="language-text">分支一：U1 → A1 → T1 → A2 → E1 → U2   T1 使用短摘要
 分支二：U1 → A1 → T1 → A2 → U3        从 A2 分叉，T1 使用原文
 
 磁盘上的 T1：两条分支里都原封不动</code></pre>
 <p>在第一条分支上，留空输入框，用 <code>/tree</code> 选中提问 <code>U2</code>。Pi 把问题放回输入框，退到它的父节点 <code>E1</code>。此时 <code>T1</code> 仍是短版。如果选择生成分支摘要，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/test/suite/regressions/12576-tree-summary-selected-user-message.test.ts#L109-L124"><code>U2</code> 本身也会进入候选范围</a>。要让模型重新读到原文，就像第二条分支那样，选中编辑之前的助手回复 <code>A2</code>。</p>
-<p>重建严格分两步：<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L476"><code>buildContextEntries()</code></a> 先裁出当前分支和最近一次压缩的保留区间；<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L546"><code>buildSessionProjection()</code></a> 再在这个区间里收集并套用编辑，同时保留每条输出消息对应的源条目编号。普通自定义状态条目和被省略条目产出 0 条模型消息，一条压缩条目则可能产出系统状态加摘要两条消息，所以条目数和消息数各自独立。</p>
+<p>如果只退到 <code>A2</code> 就关掉终端，既没生成摘要，也没追加其他记录，重启后会回到哪里？<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L1623-L1644"><code>branch()</code></a> 只改内存里的指针。重新打开文件时，Pi 会<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L1123-L1136">用最后写入的条目恢复位置</a>。上例中，最后写入的仍是 <code>U2</code>，重开就会看到带 <code>E1</code> 的路径。把 <code>U3</code> 写进会话后再重开，才会沿第二条路径恢复。</p>
+<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L476"><code>buildContextEntries()</code></a> 先选出当前分支和最近一次压缩保留的记录。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L546"><code>buildSessionProjection()</code></a> 再应用其中的编辑，同一目标以最后一条编辑为准。这个过程叫作<strong>投影</strong>。每条消息都能追溯到原始记录。被省略的记录没有对应消息，一条压缩记录却可能生成系统消息和摘要两条消息。</p>
 
 <h2 id="request">三、每次请求先从会话重建，再走扩展钩子</h2>
 <h3 id="3-1-磁盘记录是基础上下文的唯一来源">3.1 每次请求都从当前分支重建消息</h3>
 <p>如果直接从 <code>session.agent.state.messages</code> 删掉 <code>T1</code>，下次请求它就会回来。每次调用模型前，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L904-L917"><code>prepareRequest</code></a> 都会让 <code>SessionManager</code> 从<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts#L1543-L1545">当前分支的条目</a>重新生成消息。模型能看到的工具声明来自消息里的工具变更记录，实际执行用的是当前可用的工具实现。</p>
 <p>这也解释了为什么用 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/cli.md#L102-L103"><code>pi --no-session</code></a> 启动时，<code>E1</code> 仍能在下一轮生效。此时会话条目都在内存里，退出后就丢失了。要在重启后继续使用这份短摘要，得把 <code>E1</code> 保存在会话文件里。</p>
-<pre><code class="language-text">当前分支的原始条目
-  → 最新压缩条目与保留区间
-  → context_edit：替换正文或整条省略
-  → prepareRequest：装入重建后的基础上下文
-  → context / context_with_system：本轮请求级转换
-  → convertToLlm：输出模型服务商协议消息</code></pre>
+<pre><code class="language-text">prepareRequest()
+  → 选出当前分支上压缩后保留的记录
+  → 应用 context_edit，得到基础消息
+  → context / context_with_system 按需改写这次请求
+  → convertToLlm() 生成 pi-ai 的 Message[]</code></pre>
 
 <h3>3.2 两个上下文钩子的权限边界</h3>
-<p>扩展在请求前注册的回调函数叫作钩子（hook），它们的改写默认只影响当前这一次请求。</p>
+<p>如果只想在这一次请求里去掉重复的日志行，扩展可以注册请求前的回调函数（hook）。下次请求会重新从会话记录开始。</p>
 <p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/extensions/runner.ts#L1318"><code>emitContext()</code></a> 先深拷贝消息，再把非系统对话消息交给 <code>context</code> 处理函数；每个处理函数跑完后，Pi 自动还原开头的系统提示词和工具声明。这样一来，简单的对话裁剪逻辑不会顺手误删系统提示。</p>
-<p>紧接着执行的 <code>context_with_system</code> 能看到包含系统消息在内的完整列表，返回值直接生效。需要重组系统提示的扩展用这个入口，同时要自行保证开头系统状态和消息协议合法；即便误删了开头系统消息，Pi 也只记录告警并照返回值发请求。</p>
+<p>随后运行的 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/extensions/runner.ts#L1343-L1367"><code>context_with_system</code></a> 可以改写包括系统消息在内的整个列表。若处理函数删了开头的系统消息，Pi 会报告错误并保留改写结果。这次请求可能丢失系统提示词和初始工具声明。</p>
 <div class="table-wrap"><table><thead><tr><th>需求</th><th>对应机制</th><th>重启恢复后的表现</th></tr></thead><tbody><tr><td data-label="需求">持久缩短 <code>T1</code></td><td data-label="对应机制">追加 <code>context_edit</code></td><td data-label="重启恢复后的表现">沿当前分支重建时自动重放，磁盘原文仍在。</td></tr><tr><td data-label="需求">只为本轮过滤对话</td><td data-label="对应机制"><code>context</code> 钩子</td><td data-label="重启恢复后的表现">不写持久记录，下一轮需重新计算。</td></tr><tr><td data-label="需求">重组系统提示或工具声明</td><td data-label="对应机制"><code>context_with_system</code></td><td data-label="重启恢复后的表现">由调用方自行维持系统状态和协议合法性。</td></tr></tbody></table></div>
 
 <h2 id="compaction">四、上下文压缩同样基于编辑后的投影</h2>
 <p>同一份日志，换一种摘要方式，模型读到的材料就变了。在第一条分支上执行 <code>/compact</code>，如果 <code>T1</code> 落在待摘要区间，模型读到的是 <code>E1</code> 写下的短版。若用 <code>/tree</code> 退到第一次提问 <code>U1</code> 并生成分支摘要，虽然离开的路径包含 <code>T1</code>，默认的<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/branch-summarization.ts#L164-L179">分支摘要逻辑</a>会跳过 <code>toolResult</code>。要把失败原因带到另一条路上，可以先让助手在 <code>A2</code> 里写清哪条断言失败了。</p>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts#L861"><code>prepareCompaction()</code></a> 直接从 <code>buildSessionProjection()</code> 起步，按套用过编辑后的消息体积计算保留区间与待摘要内容。<code>findProjectedCutPoint()</code> 禁止把 <code>toolResult</code> 当作切点，遇到超大单回合时才切分该回合前半段做前缀摘要，并保留源条目编号来回填 <code>firstKeptEntryId</code>。</p>
-<figure class="hero-image"><img src="../assets/pi-session-tree-compaction.png?v=20261023" alt="Pi 保留原始会话树，检查摘要结果后追加 CompactionEntry，下一轮读取摘要与近期记录。" loading="lazy" decoding="async" /><figcaption>图示为默认压缩的写入与安装过程；待摘要材料先经过当前分支的内容编辑。运行时校验只查结构有效性，语义是否完整需由后续任务检验。</figcaption></figure>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/utils.ts#L121-L154"><code>serializeConversation()</code></a> 保留可见文本、工具调用和工具结果，略去历史思考块。执行 <code>/compact 保留失败断言和未完成测试</code> 时，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts#L954-L1092">历史摘要和拆分回合前缀摘要</a>都会收到这段聚焦指令。<code>reserveTokens</code> 决定自动压缩的触发阈值。摘要输出默认取模型上限，输入很长时还会按<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/ai/src/api/simple-options.ts#L25-L36">窗口剩余空间</a>下调。</p>
+<p>手动压缩时，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts#L861-L906"><code>prepareCompaction()</code></a> 根据编辑后的消息估算长度，选出第一条要保留的记录 <code>firstKeptEntryId</code>。一次提问可以引出多个回合。假设 <code>U1 → A1 → T1 → A2</code> 这一段从 <code>A2</code> 开始保留，那么 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/compaction.md#L100-L137"><code>U1</code>、<code>A1</code> 和 <code>T1</code> 会一起进入前缀摘要</a>。这样 <code>A1</code> 的测试调用和 <code>T1</code> 的结果始终在切点的同一边。</p>
+<figure class="hero-image"><img src="../assets/pi-session-tree-compaction.png?v=20261023" alt="Pi 保留原始会话树，检查摘要结果后追加 CompactionEntry，下一轮读取摘要与近期记录。" loading="lazy" decoding="async" /><figcaption>Pi 检查摘要响应，成功后才追加 <code>CompactionEntry</code>。模型随后读到摘要和保留的消息，原始条目仍在会话里。</figcaption></figure>
+<p>这里还有两次方向相反的截断。普通 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/tools/bash.ts#L298-L306"><code>bash</code> 工具</a> 输出太长时保留末尾，失败断言很可能还在 <code>T1</code> 里。压缩时，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/utils.ts#L121-L154"><code>serializeConversation()</code></a> 保留可见文本和工具调用，略去历史思考块，每份工具结果只取<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/utils.ts#L94-L105">开头 2,000 个字符</a>。如果断言出现在第 3,000 个字符之后，摘要模型就没法从这条原始日志里读到它。<code>E1</code> 把错误写进短版，这条断言才会随 <code>T1</code> 一起交给摘要模型。</p>
+<p>执行 <code>/compact 保留失败断言和未完成测试</code>，Pi 会把这条要求交给<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts#L982-L1020">历史摘要和前缀摘要</a>。<code>reserveTokens</code> 决定何时自动压缩。摘要输出默认取模型上限，输入很长时还会按<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/ai/src/api/simple-options.ts#L25-L36">窗口剩余空间</a>下调。</p>
 
-<h3 id="summary-request">4.1 摘要请求先生成文本，验收通过再写盘</h3>
-<p>单独把摘要调用拆开看，它的输入输出边界比普通回合更严：</p>
+<h3 id="summary-request">4.1 哪些摘要能写入会话</h3>
+<p>摘要模型收到一段带角色标记的历史文本。这次请求没有可用工具，Pi 会先检查响应能否用作摘要。</p>
             <pre><code class="language-text">摘要请求（结构示意）
 system = SUMMARIZATION_SYSTEM_PROMPT
 user = &lt;conversation&gt;序列化历史&lt;/conversation&gt;
@@ -171,32 +182,40 @@ reasoning = 仅在模型支持且已开启思考档位时传入
 <h3>4.2 用量重算与截断调用配对恢复</h3>
 <p>上下文经过编辑或压缩后，旧助手消息里记录的令牌用量已经过时。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts#L227"><code>estimateProjectedContextTokens()</code></a> 检查最近一条助手用量是否晚于最近的编辑或压缩；只要更早，就改按当前投影消息重新估算，直到下一轮拿到新账单再恢复使用实测值。</p>
 <p>只想自己看一眼报告时，可以在 Pi 输入框里敲 <code>!!cat reports/unit.json</code>。终端会显示内容，会话也会<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L4162-L4184">记录这次命令</a>。这条 <code>bashExecution</code> 标有 <code>excludeFromContext</code>，在<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts#L338-L343">估算用量</a>时计作 0 个令牌，普通请求和默认压缩摘要都会<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/messages.ts#L157-L172">跳过它</a>。如果希望模型一起读，改用单个 <code>!</code>。</p>
-<details><summary>展开边界：输出截断时的配对省略与缓存前缀变化</summary>
-<p>假设助手回复 <code>A1</code> 在输出工具调用时被截断，后面又生成了配对结果 <code>T1</code>。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1364-L1392"><code>_omitRecoveryAttempt()</code></a> 在当前投影里找出 <code>A1</code> 携带的全部 <code>toolCallId</code> 以及下一条助手消息之前的配对结果，一次性为 <code>A1</code> 和 <code>T1</code> 追加 <code>replacement: null</code> 的持久省略条目。界面仍能翻看原记录，后续请求和压缩则保持完整配对。</p>
+<details><summary>测试命令被截断时，为什么还能看到一条工具结果？</summary>
+<p>假设模型在生成另一次 <code>bash</code> 调用时触及输出上限（<code>stopReason: "length"</code>）。Pi 会<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/agent/src/agent-loop.ts#L269-L285">为这批调用生成错误结果</a>，说明命令没有执行。循环通常会把错误交给模型，让它重新发出完整调用。这条错误记录和前面真正跑过测试的日志 <code>T1</code> 用途不同。</p>
+<p>如果这时退出，重开会话再提问，Pi 可能在发送前<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/test/suite/regressions/11227-recovery-omits-tool-results.test.ts#L15-L78">选中这次截断回复做恢复</a>。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1364-L1392"><code>_omitRecoveryAttempt()</code></a> 按调用编号找到对应结果，给回复和结果分别追加 <code>replacement: null</code>。随后若<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/compaction.md#L85-L98">恢复压缩失败或被取消</a>，这两条省略仍生效，Pi 不追加压缩记录，也不会自动重试这次失败的请求。</p>
 <p>改写早期内容会变动发给模型服务商的请求前缀，实际提示词缓存命中变化应直接查看返回用量数据。</p>
 </details>
 
-<h2 id="continuation">五、扩展补写一条记录，怎样真正续跑下一轮</h2>
-<p>这里分两层来看：底层循环一次可跑多回合构成一段执行（run），外层 <code>AgentSession</code> 统筹多次执行、错误恢复、落盘与最终收尾。</p>
-<h3>5.1 边界钩子可以提草稿，也可以申请续跑</h3>
-<p>假如模型刚给出最终回复，扩展检查后发现还少跑一项验证。光在会话里写一句备注不会自动唤醒模型——写记录和继续跑是两道独立判断。Pi 在 <code>turn_end</code>（单个回合结束）和 <code>agent_before_settle</code>（整个会话准备进入空闲前）提供可返回条目草稿和续跑决定的扩展边界。</p>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/extensions/runner.ts#L1049"><code>emitBoundary()</code></a> 按顺序串联处理函数：每个函数拿到前面累积的 <code>entries</code>、续跑决定与重建预览；返回新数组会覆盖累积列表，因此追加草稿时要保留已有 <code>event.entries</code>。运行时会重新预览并校验草稿，校验失败的草稿即使带着 <code>continue: true</code> 也会被拦下。</p>
-<pre><code class="language-text">扩展策略示意：本分支缺一项验证，且尚未发起过
-  → 保留 event.entries，追加一条 custom_message 验证指令
-  → 返回 continue: true
-  → 运行时预览并校验草稿，通过后按序写盘
-  → 重建后的上下文或队列满足条件时，发起下一轮请求</code></pre>
-<p>这只是扩展策略样例，Pi 默认不在每次回答后强制追问。编写这类扩展时，要把“是否已追问”存进分支状态，避免每轮都返回 <code>continue: true</code> 造成死循环；另外，只写不可见的普通 <code>custom</code> 状态记录无法凭空生成模型输入。</p>
-<figure class="hero-image"><img src="../assets/pi-context-boundary.png" alt="turn_end 或 agent_before_settle 进入扩展草稿预览，有效记录按序写入，检查续跑条件后决定是否重建下一轮输入。" loading="lazy" decoding="async" /><figcaption>两只信封代表两处可选介入时机。草稿先过校验再落盘，写盘和续跑分别判定。</figcaption></figure>
+<h2 id="continuation">五、让模型再检查一次兼容性</h2>
+<p>一次执行（run）可以包含多个回合（turn）。工具循环负责推进这些回合，外层 <code>AgentSession</code> 可以在一次执行结束后再启动下一次。</p>
+<h3 id="5-1-边界钩子可以提草稿-也可以申请续跑">5.1 扩展怎样追加一条验证指令</h3>
+<p>模型刚回复“已修复”，扩展却发现它还没验证缺少配置文件的情况。扩展可以在每个回合结束时（<code>turn_end</code>），也可以在会话即将空闲时（<code>agent_before_settle</code>），提交一组记录草稿并请求继续执行。</p>
+<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/extensions/runner.ts#L1049-L1097"><code>emitBoundary()</code></a> 按注册顺序运行处理函数。每个函数都能看到已有草稿、续跑决定和上下文预览。返回的 <code>entries</code> 会替换之前的数组，因此追加时先保留 <code>event.entries</code>。下面是扩展在当前分支还没要求过这项检查时返回的值。</p>
+<pre><code class="language-typescript">return {
+  entries: [
+    ...event.entries,
+    {
+      type: &quot;custom_message&quot;,
+      customType: &quot;verify-config&quot;,
+      content: &quot;请运行缺少配置文件的测试，检查是否抛出 ConfigError。&quot;,
+      display: true,
+    },
+  ],
+  continue: true,
+};</code></pre>
+<p>扩展下次可以检查当前分支是否已有 <code>verify-config</code>，避免重复追问。Pi 会校验最终草稿，校验失败就丢弃这组草稿和续跑请求。校验通过后，<code>custom_message</code> 会给模型增加一条指令。假设助手刚刚回复，两个队列都空了。此时只写一条私有 <code>custom</code> 记录，模型就收不到新指令。扩展再请求继续执行，Pi 会<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1115-L1153">报告缺少可继续执行的输入</a>。</p>
+<figure class="hero-image"><img src="../assets/pi-context-boundary.png" alt="turn_end 或 agent_before_settle 进入扩展草稿预览，有效记录按序写入，检查续跑条件后决定是否重建下一轮输入。" loading="lazy" decoding="async" /><figcaption>两个时机都能追加草稿。即使草稿已经写入，Pi 还要检查模型有没有新的输入。</figcaption></figure>
 
-<h3>5.2 <code>continue</code> 保证至少多跑一轮，不会多发重复请求</h3>
-<p>底层 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/agent/src/agent-loop.ts#L172"><code>runLoop</code></a> 在助手回复与工具结果齐备后调用 <code>finishTurn</code>，再发 <code>turn_end</code>。返回 <code>end</code> 时立即结束本段循环且保留未读队列；返回 <code>continue</code> 时，若工具结果、中途纠偏或排队后续已经触发了下一轮请求，就直接算满足要求，只有全为空时才补发一轮纯上下文请求。</p>
-<p>报错和用户取消属于硬退出，直接忽略续跑决定。外层 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L2182"><code>agent_before_settle</code></a> 提交草稿后会再次核查有效上下文和队列：低层 <code>agent_end</code> 只代表底层那段循环收尾，整场会话是否彻底空闲看外层收尾，任务是否正确仍看测试与代码验收。</p>
+<h3 id="5-2-continue-保证至少多跑一轮-不会多发重复请求">5.2 什么时候需要再发一次请求</h3>
+<p>在 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/agent/src/agent-loop.ts#L289-L324"><code>runLoop</code></a> 里，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1001-L1010"><code>finishTurn</code></a> 先调用扩展的 <code>turn_end</code> 处理函数，随后循环发出同名事件。返回 <code>end</code> 会结束这段执行，队列里的消息留待处理。如果返回 <code>continue</code>，而工具结果或排队消息已经触发下一次请求，验证指令就随这次请求发出。只有原本要停下时，循环才为它多发一次请求。</p>
+<p>助手回复标记为 <code>error</code> 或 <code>aborted</code> 时，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/agent/src/agent-loop.ts#L254-L265">当前循环会退出</a>。<code>agent_end</code> 标志着这段执行结束。接下来由 <code>AgentSession</code> 处理重试、压缩和排队消息。如果<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L2063-L2073">用户已经取消执行</a>，Pi 会跳过收尾前的扩展钩子。正常收尾时，Pi 在 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L2181-L2204"><code>agent_before_settle</code></a> 提交草稿，再检查上下文和队列，决定是否启动下一次执行。</p>
 
 <h2 id="replay">六、把同一条日志完整复盘一遍</h2>
-<div class="table-wrap"><table><thead><tr><th>发生的事</th><th>写入的记录或动作</th><th>下一轮模型看到的变化</th></tr></thead><tbody><tr><td data-label="发生的事">测试产出 <code>T1</code></td><td data-label="写入的记录或动作">原始工具结果追加进会话。</td><td data-label="下一轮模型看到的变化">模型首次读到完整结果。</td></tr><tr><td data-label="发生的事">扩展追加 <code>E1</code></td><td data-label="写入的记录或动作"><code>E1</code> 指向 <code>T1</code> 并存短摘要。</td><td data-label="下一轮模型看到的变化"><code>T1</code> 身份不变，正文变短。</td></tr><tr><td data-label="发生的事">关闭后重启</td><td data-label="写入的记录或动作">沿当前路径重放 <code>E1</code> 重建投影。</td><td data-label="下一轮模型看到的变化">结果与重启前一致，不靠内存补丁。</td></tr><tr><td data-label="发生的事">退回 <code>E1</code> 前分叉</td><td data-label="写入的记录或动作">新分支路径里不含 <code>E1</code>。</td><td data-label="下一轮模型看到的变化"><code>T1</code> 恢复原文；已改文件留在磁盘。</td></tr><tr><td data-label="发生的事">长会话触发压缩</td><td data-label="写入的记录或动作">基于编辑后投影取材并估算长度。</td><td data-label="下一轮模型看到的变化">改为读取摘要加保留尾部。</td></tr><tr><td data-label="发生的事">扩展补发验证</td><td data-label="写入的记录或动作">草稿过检写盘，合法续跑触发请求。</td><td data-label="下一轮模型看到的变化">获得新指令继续工作，仍以实测为准。</td></tr></tbody></table></div>
-<p>验收这套机制最直接的办法，就是照着上表逐项核对：比对编辑前后的实际请求体、确认磁盘 <code>T1</code> 未被覆写、重启后检查重建一致、切回旧节点验证分支隔离、触发压缩确认旧日志没被带回，最后验证追问只触发一次且报错或取消能干净退出。</p>
-<p>现在 <code>T1</code> 已经能在后续请求里瘦身呈现。接下来还要检查同一次测试留下的 <code>reports/unit.json</code>、<code>reports/api.json</code> 和 <code>reports/ui.json</code>。<a href="../codemode/">第三篇的 Codemode</a> 展示另一种时机：在工具结果还没进对话前，先用脚本把失败用例筛出来再交给模型。一个在入账后投影，一个在入账前筛选，合在一起决定模型下一轮真正读到什么。</p>
+<div class="table-wrap"><table><thead><tr><th>发生的事</th><th>写入的记录或动作</th><th>下一轮模型看到的变化</th></tr></thead><tbody><tr><td data-label="发生的事">测试产出 <code>T1</code></td><td data-label="写入的记录或动作">原始工具结果追加进会话。</td><td data-label="下一轮模型看到的变化">模型首次读到完整结果。</td></tr><tr><td data-label="发生的事">扩展追加 <code>E1</code></td><td data-label="写入的记录或动作"><code>E1</code> 指向 <code>T1</code> 并存短摘要。</td><td data-label="下一轮模型看到的变化"><code>T1</code> 身份不变，正文变短。</td></tr><tr><td data-label="发生的事">关闭后重启</td><td data-label="写入的记录或动作">沿当前路径重放 <code>E1</code> 重建投影。</td><td data-label="下一轮模型看到的变化">在含 <code>E1</code> 的分支上仍读到短版 <code>T1</code>。</td></tr><tr><td data-label="发生的事">退回 <code>E1</code> 前分叉</td><td data-label="写入的记录或动作">新分支路径里不含 <code>E1</code>。</td><td data-label="下一轮模型看到的变化"><code>T1</code> 恢复原文；已改文件留在磁盘。</td></tr><tr><td data-label="发生的事">第一条分支触发压缩</td><td data-label="写入的记录或动作">基于编辑后投影取材并估算长度。</td><td data-label="下一轮模型看到的变化">改为读取摘要加保留尾部。</td></tr><tr><td data-label="发生的事">扩展补发验证</td><td data-label="写入的记录或动作">草稿过检写盘，合法续跑触发请求。</td><td data-label="下一轮模型看到的变化">模型收到兼容性测试指令。</td></tr></tbody></table></div>
+<p>要确认兼容性测试跑过，可以在下一轮找两条记录。第一条是模型发起的 <code>bash</code> 调用，第二条是调用编号匹配、带有实际测试输出的 <code>toolResult</code>。从输出里才能知道缺少文件时有没有抛出 <code>ConfigError</code>。</p>
+<p>这次测试还生成了 <code>reports/unit.json</code>、<code>reports/api.json</code> 和 <code>reports/ui.json</code>。日志 <code>T1</code> 已经进了会话，这三份报告还在文件里。<a href="../codemode/">第三篇</a>让脚本先读文件，挑出失败用例再交给模型。</p>
 
 <h2 id="sources">参考源码与文档</h2>
 <ul><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/session-format.md">Session 格式文档</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/session-manager.ts"><code>SessionManager</code>：分支、压缩区间与内容编辑</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts"><code>AgentSession</code>：请求重建、截断恢复与收尾</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/compaction.ts"><code>Compaction</code>：投影取材与用量重算</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/extensions/runner.ts"><code>ExtensionRunner</code>：边界预览与上下文钩子</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/agent/src/agent-loop.ts"><code>runLoop</code>：<code>finishTurn</code> 与队列调度</a></li></ul></section>

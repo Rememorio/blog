@@ -84,30 +84,67 @@
     </header>
     <div class="article-shell"><aside class="toc-panel" aria-label="文章目录"><div class="toc-title">目录</div><nav id="toc" class="toc-nav"></nav></aside>
       <main class="article-main"><article class="article-card">
-        <section class="article-hero" id="pi-codemode"><p class="eyebrow">Pi Agent 源码阅读 · 第三篇</p><h1>Pi Codemode：工具很多，结果很长，怎样交给模型</h1><p class="lead">跟着三份测试报告的筛选任务，读懂脚本编排工具、MCP 按需发现、嵌套调用与失败后的状态留存：先处理数据，再让模型做决定。</p>
-          <div class="meta-line"><span>Pi 工具专题</span><span>发现 → 执行 → 筛选</span><span>快照：earendil-works/pi · 58ac65d</span></div>
+        <section class="article-hero" id="pi-codemode"><p class="eyebrow">Pi Agent 源码阅读 · 第三篇</p><h1>Pi Codemode：工具很多，结果很长，怎样交给模型</h1><p class="lead">三份测试报告里只有几条失败记录。让脚本先筛一遍，再把失败用例和读不到的报告一起交给模型。</p>
+          <div class="meta-line"><span>Pi 工具专题</span><span>发现 → 执行 → 筛选</span></div>
           <figure class="hero-image"><img src="../assets/pi-codemode-workshop.png" alt="模型提交 JavaScript，由 QuickJS 调用外部文件和 MCP 工具并筛选数据，只有选出的脚本输出返回下一轮模型。" fetchpriority="high" /></figure>
         </section>
-        <section class="article-body"><div class="note key-point"><p>接着<a href="../context/">第二篇</a>的配置改造往下走：测试长日志 <code>T1</code> 已经入账并可在后续请求里缩短，现在还要汇总同一次测试生成的三份报告，只把失败用例交给模型。本篇拆解脚本怎样调工具、筛数据，以及半途报错后哪些状态会留在外面。</p></div>
-<div class="note evidence-note"><p><strong>源码依据：</strong>全文核对自 <a href="https://github.com/earendil-works/pi/tree/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4"><code>earendil-works/pi</code>（<code>58ac65d</code>，2026-12-31）</a>内置 <code>codemode</code> 与 MCP 扩展实现。</p></div>
+        <section class="article-body"><div class="note key-point"><p><a href="../context/">第二篇</a>里，模型已经读过测试日志 <code>T1</code>。这次要查的是同一次运行生成的单元测试、接口测试和界面测试报告。我们想知道，除了 <code>config.test.ts</code> 里的 <code>ConfigError</code> 断言，还有哪些用例受到了影响？</p></div>
+<div class="note evidence-note"><p><a href="https://github.com/earendil-works/pi/tree/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4"><code>earendil-works/pi</code>（<code>58ac65d</code>，2026-12-31）</a> · 内置 <code>codemode</code> 和 MCP 扩展</p></div>
 
 <h2 id="one-task">一、让脚本先筛报告，模型只看需要判断的失败项</h2>
-<p>这次测试输出了三份 JSON 报告，每份几百条通过记录里只夹杂几条失败。模型可以逐个调 <code>read</code> 再在长文里找报错，但解析 JSON、过滤数组和挑字段完全属于确定性数据处理；把全部中间数据塞进对话，既烧令牌，又容易让关键报错淹没在噪音里。</p>
-<p><code>codemode</code> 是 Pi 暴露给模型的一个工具：模型直接提交一段 JavaScript，Pi 在独立沙箱里运行它，只把脚本主动输出的内容作为工具结果交回模型。下面这段脚本并发读完三份报告，解析后只用 <code>text()</code> 吐出失败列表：</p>
-<pre><code class="language-javascript">const paths = [&quot;reports/unit.json&quot;, &quot;reports/api.json&quot;, &quot;reports/ui.json&quot;];
-const reports = await Promise.all(paths.map(async (path) =&gt; {
+<p>每份 JSON 报告里有几百条通过记录。把三份文件逐一读进对话，模型要从这些记录中挑出失败项。换用 Pi 的 <code>codemode</code> 工具，模型可以提交一段 JavaScript，让脚本在沙箱里读文件、筛数组，再用 <code>text()</code> 返回结果。</p>
+<p>假设报告的 <code>tests</code> 数组里，每项都有名称 <code>name</code>，状态 <code>status</code> 只取 <code>passed</code> 或 <code>failed</code>。三份报告可以独立读取。用 <code>Promise.allSettled()</code>，即使界面测试报告丢了，模型也能看到另外两份的结果和缺失的文件名。</p>
+<pre><code class="language-javascript">const paths = [
+  &quot;reports/unit.json&quot;,
+  &quot;reports/api.json&quot;,
+  &quot;reports/ui.json&quot;,
+];
+
+async function failures(path) {
   const raw = await tools.read({ path });
-  const report = JSON.parse(raw);
-  return {
-    path,
-    failed: report.tests
-      .filter((test) =&gt; test.status === &quot;failed&quot;)
-      .map(({ name, error }) =&gt; ({ name, error })),
-  };
-}));
-text(reports);</code></pre>
-<p>这段示例假定报告含 <code>tests</code> 数组且体积小到 <code>read</code> 能一次返回完整 JSON；文件缺失、输出截断或格式不符都会让脚本抛错。三份报告互不依赖，可以并发读取，实际调度顺序仍服从 Pi 的工具并发配置。</p>
-<p>Pi 把脚本当作异步函数体执行，支持顶层 <code>await</code>。<code>text()</code>、<code>image()</code> 和顶层 <code>return</code> 会把结果交给模型。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L18"><code>console.log()</code> 也会进入输出</a>。调试时打印原始报告，刚筛掉的通过记录也会回到对话里。</p>
+  const { tests } = JSON.parse(raw);
+  if (!Array.isArray(tests)) {
+    throw new Error(&quot;Missing tests array&quot;);
+  }
+  const failed = [];
+  for (const test of tests) {
+    if (typeof test?.name !== &quot;string&quot; ||
+        ![&quot;passed&quot;, &quot;failed&quot;].includes(test.status)) {
+      throw new Error(&quot;Invalid test name or status&quot;);
+    }
+    if (test.status === &quot;failed&quot;) {
+      failed.push({ name: test.name, error: test.error });
+    }
+  }
+  return { path, total: tests.length, failed };
+}
+
+const results = await Promise.allSettled(paths.map(failures));
+text(results.map((result, i) =&gt; {
+  if (result.status === &quot;fulfilled&quot;) return result.value;
+  return { path: paths[i], error: String(result.reason) };
+}));</code></pre>
+<p>文件要小到 <code>read</code> 能一次返回完整 JSON。假设单元测试有一项失败，接口测试全过，界面测试报告把 <code>status</code> 改名为 <code>result</code>。第三份的格式已经变了，脚本会把它标成错误。下面是交给模型的结果示例。</p>
+<pre><code class="language-json">[
+  {
+    &quot;path&quot;: &quot;reports/unit.json&quot;,
+    &quot;total&quot;: 216,
+    &quot;failed&quot;: [{
+      &quot;name&quot;: &quot;config.test.ts&quot;,
+      &quot;error&quot;: &quot;Expected ConfigError, got ENOENT&quot;
+    }]
+  },
+  {
+    &quot;path&quot;: &quot;reports/api.json&quot;,
+    &quot;total&quot;: 103,
+    &quot;failed&quot;: []
+  },
+  {
+    &quot;path&quot;: &quot;reports/ui.json&quot;,
+    &quot;error&quot;: &quot;Error: Invalid test name or status&quot;
+  }
+]</code></pre>
+<p>现在可以确认一条失败，界面测试的结果仍然未知。模型下一步可以先查 <code>ui.json</code> 的字段定义。脚本里的局部变量随调用结束而释放。<code>text()</code>、<code>image()</code>、顶层 <code>return</code> 和 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L18"><code>console.log()</code></a> 都会把内容送回模型，调试时打印原始报告就会把通过记录也带回对话。</p>
 
 <h2 id="discovery">二、工具很多时，先按需发现，再选调用入口</h2>
 <p>假设三份报告都在远端测试平台。Pi 通过 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md#L218-L227">MCP（Model Context Protocol）</a> 接入名叫 <code>tests</code> 的服务。要查失败用例，模型得知道工具名、用途和参数格式，这些信息合起来就是<strong>工具声明</strong>。一个服务可能有几百个工具，怎样只取眼下需要的那几个？</p>
@@ -123,8 +160,8 @@ text(reports);</code></pre>
   query: &quot;failed tests&quot;,
 });</code></pre>
 <p><code>tests</code> 是 <code>mcp__tests</code> 的简写。指定命名空间查询，或在脚本里按名字调用它的工具，Pi 都只等这个服务，最长<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L730-L746">等 60 秒</a>。脚本本身的超时或取消可能更早结束等待。想逐项检查参数，也可以先用 <code>searchTools()</code> 得到匹配列表，再把选中的工具名传给 <code>describeTool()</code>。</p>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/tool-search/tool.ts#L52-L82"><code>tool_search</code></a> 会先等<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/mcp/index.ts#L1284-L1307">所有已启用的 MCP 服务完成连接尝试</a>，再搜索尚未启用、可以直接声明的工具。命中的声明跟着会话分支保存，<strong>下一次模型请求</strong>才会带上。同一批工具调用里紧跟在搜索后面的调用还用不了新工具。</p>
-<p>MCP 的 <code>exposure</code> 决定初始访问方式。选 <code>codemode</code> 会启用脚本，选 <code>deferred</code> 会启用 <code>tool_search</code>。两者都启用时，脚本可以调用这两类工具，<code>tool_search</code> 也能加载其中可以直接声明的工具。</p>
+<p>同样搜失败用例，模型也可以把 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/tool-search/tool.ts#L20-L25"><code>{"query":"failed tests"}</code></a> 作为参数传给 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/tool-search/tool.ts#L52-L82"><code>tool_search</code></a>。它会先等<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/mcp/index.ts#L1284-L1307">所有已启用的 MCP 服务完成连接尝试</a>，再搜索尚未启用、可以直接声明的工具。命中的声明跟着会话分支保存，<strong>下一次模型请求</strong>才会带上。同一批工具调用里紧跟在搜索后面的调用还用不了新工具。</p>
+<p>MCP 的 <code>exposure</code> 决定启用哪个入口。选 <code>codemode</code> 会启用脚本，选 <code>deferred</code> 会启用 <code>tool_search</code>。两者都启用时，脚本可以调用这两类工具，<code>tool_search</code> 也能加载其中可以直接声明的工具。</p>
 <div class="table-wrap"><table><thead><tr><th>暴露方式</th><th>初始请求与后续访问</th><th>适用场景</th></tr></thead><tbody><tr><td data-label="暴露方式"><code>codemode</code>（默认）</td><td data-label="初始请求与后续访问">先列服务，脚本按需查找和调用工具。</td><td data-label="适用场景">组合多步调用、过滤长返回结果。</td></tr><tr><td data-label="暴露方式"><code>deferred</code></td><td data-label="初始请求与后续访问">经 <code>tool_search</code> 命中后，在下轮直接声明；脚本同样可调。</td><td data-label="适用场景">先找准工具，再由模型直接调用。</td></tr><tr><td data-label="暴露方式"><code>direct</code></td><td data-label="初始请求与后续访问">默认直接声明，脚本内部也可调用。</td><td data-label="适用场景">数量少、调用频繁的核心工具。</td></tr><tr><td data-label="暴露方式"><code>hidden</code></td><td data-label="初始请求与后续访问">保持注册，对外不可调用。</td><td data-label="适用场景">显式禁用的工具或服务。</td></tr></tbody></table></div>
 <p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md#L235-L248"><code>toolExposure</code></a> 可以单独覆盖某个工具的配置。精确名称优先，通配符按首条匹配生效。如果参数名含有模型服务商可能拒绝的字符，例如 <code>$vectorSearch</code> 中的 <code>$</code>，Pi 会把配置为 <code>direct</code> 的工具<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/mcp/index.ts#L154-L160">改为仅供脚本调用</a>，<code>tool_search</code> 也会跳过它。</p>
 
@@ -133,9 +170,9 @@ text(reports);</code></pre>
 <p>Pi 在每次提问开始时更新服务简介，有变化才把新内容追加到对话中。启用 <code>codemode</code> 后，正在连接或已连接的服务列在它的提示词段落里。连接失败或需要登录的服务仍可在 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md#L231"><code>mcp_servers</code></a> 里查到。</p>
 <p>只读本地报告时，可以在 <code>defaultTools</code> 里加 <code>+codemode</code>。<code>codemode.mode</code> 默认值 <code>"on"</code> 保留直接调用。选 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/tool.ts#L166-L174"><code>"only"</code></a> 时，已列入脚本说明的直接工具改由脚本调用，哪怕 内联声明预算 <code>codemode.inlineBudget</code> 为默认的 0，也会列出它们的签名。用 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/sdk.md#L114-L116">SDK</a> 接入时，宿主要显式装配这些扩展，并调用 <code>session.bindExtensions()</code> 让 MCP 开始连接。</p>
 
-<h2 id="execution">三、脚本经过同一条工具路径触碰外部世界</h2>
-<p>Pi 在独立工作线程里的 <strong>QuickJS</strong> 虚拟机中执行脚本，每次调用都起一个全新实例，跑完释放局部变量。虚拟机里没有 Node 接口，也不能直接碰文件、网络或定时器；所有外部动作必须通过 <code>tools</code> 或 <code>models</code> 请求宿主 Pi 代跑。</p>
-<p>脚本里调用 <code>tools.read()</code> 属于嵌套工具调用，通过 <code>ctx.executeTool()</code> 进入 <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L843"><code>AgentSession</code> 的嵌套工具路径</a>：参数校验、执行前后的扩展拦截和普通工具完全一致，子调用还会挂上 <code>parentToolCallId</code> 关联到外层 <code>codemode</code>。</p>
+<h2 id="execution">三、脚本读一份报告，Pi 记录了什么</h2>
+<p>每次调用 <code>codemode</code>，Pi 都在工作线程里创建一个新的 <strong>QuickJS</strong> 虚拟机。脚本没有 Node.js 的文件、网络和定时器接口。要读取 <code>unit.json</code>，它把路径交给 <code>tools.read()</code>，由宿主进程里的 Pi 执行。</p>
+<p>外层调用是 <code>codemode</code>，里面三次 <code>read</code> 是<strong>嵌套调用</strong>。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L843-L876"><code>AgentSession</code></a> 通过 <code>ctx.executeTool()</code> 接收这些请求，沿用直接调用的参数校验和扩展钩子。每次读取都有自己的调用编号，事件中的 <code>parentToolCallId</code> 把它和外层脚本关联起来。</p>
 <pre><code class="language-text">模型发出 codemode 调用
   → QuickJS 执行 JavaScript
     → tools.&lt;name&gt;(args) 请求宿主
@@ -143,37 +180,40 @@ text(reports);</code></pre>
     ← 返回脚本可用值
   → text() / image() / return 选出输出
 ← codemode 结果进入后续上下文</code></pre>
-<p>需要分清虚拟机隔离和工具权限：脚本自己读不了文件，但调 <code>write</code> 一样改磁盘；调 MCP 一样发远端请求。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/security.md">安全文档</a>写明 Pi 默认不带逐次审批或内置沙箱，真实隔离靠权限扩展与部署环境；MCP 提供的 <code>readOnlyHint</code>、<code>destructiveHint</code> 只是服务端自报提示，需要结合实际工具审查。</p>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts"><code>execute.ts</code></a> 会把嵌套调用的精简摘要附在外层结果里供界面查看，它有长度上限，用来做原始审计档案要靠工具把数据落到明确文件。</p>
+<p>同一条路径也能执行 <code>write</code> 或远端 MCP 工具。脚本写下的文件和发出的远端请求都会真的生效。Pi 默认以<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/security.md#L1-L7">启动用户的权限</a>运行，逐次审批需要额外配置。MCP 的 <code>readOnlyHint</code>、<code>destructiveHint</code> 是服务端提供的提示，限制写入还要靠工具实现和部署环境。</p>
+<p>模型读到的是脚本筛出的结果，Pi 还会在外层工具结果上<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1222-L1232">记录嵌套调用</a>。因此即使没有输出整份 <code>unit.json</code>，只要 <code>read</code> 的路径参数还在记录里，后续压缩仍能把它列入<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/utils.ts#L28-L54">读过的文件</a>。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/nested-tool-calls.ts#L54-L83">记录有大小限制</a>，超限的参数可能只留下字节数。</p>
 <details><summary>展开细节：进程级工作线程配额与排队计时</summary>
 <p>多个会话共享进程级 worker 上限，默认最多存活 2 个 <code>codemode</code> worker（可通过 <code>PI_CODEMODE_MAX_WORKERS</code> 调整）。满额后新脚本按顺序排队，排队时间直接计入脚本总时限 <code>timeout_ms</code>；等满 60 秒或先撞到 <code>timeout_ms</code>，脚本还没跑就会直接超时失败。被取消的 worker 必须彻底退出才释放名额。见<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L66-L120">排队与释放逻辑</a>和<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L604-L668">截止时间处理</a>。</p>
 </details>
 
 <h2 id="results">四、筛选输出前，先分清三类失败</h2>
-<p>“脚本没抛异常”只说明 JavaScript 正常跑完。不同工具有各自的返回约定，必须先确认工具执行本身成功，再去过滤业务字段。</p>
+<p>假设现在要重跑测试。脚本能否取到结果、命令以什么退出码结束、哪些断言没通过，分别要看三个地方。</p>
 <div class="table-wrap"><table><thead><tr><th>工具类别</th><th>脚本拿到的返回值</th><th>必须先检查什么</th></tr></thead><tbody><tr><td data-label="工具类别"><code>read</code> / <code>edit</code> / <code>write</code></td><td data-label="脚本拿到的返回值">文本文件返回字符串；读图片返回带 <code>type</code>、<code>data</code>、<code>mimeType</code>、<code>note</code> 的图像块。</td><td data-label="必须先检查什么">调用报错、截断提示和内容格式。</td></tr><tr><td data-label="工具类别"><code>bash</code></td><td data-label="脚本拿到的返回值">含 <code>output</code>、<code>exit_code</code>、<code>truncated</code> 的对象。</td><td data-label="必须先检查什么">非零退出码一样正常返回，先看 <code>exit_code</code>。</td></tr><tr><td data-label="工具类别">MCP 工具</td><td data-label="脚本拿到的返回值">完整 <code>CallToolResult</code>（含 <code>content</code>、<code>structuredContent</code>、<code>isError</code>）。</td><td data-label="必须先检查什么"><code>isError</code> 为真时 Promise 照常成功，必须显式检查。</td></tr></tbody></table></div>
-<p>JavaScript 抛错是脚本失败，非零退出码或 <code>isError</code> 是操作失败，报告里的 <code>failed</code> 才是业务数据。把前两类吞成“零失败条目”，模型就会把查不到报告误判成全部测试通过。</p>
-<pre><code class="language-javascript">const results = await Promise.allSettled([
-  tools.bash({ command: &quot;npm test -- --runInBand&quot; }),
-  tools.read({ path: &quot;reports/previous.json&quot; }),
-]);
-text(results.map((result, index) =&gt; {
-  if (result.status === &quot;rejected&quot;) {
-    return { index, error: String(result.reason) };
-  }
-  return { index, value: result.value };
-}));</code></pre>
-<p><code>allSettled</code> 能把独立调用的成败原样留下来，但有前后依赖或写同一文件的操作仍须顺序执行，并发只省等待时间，不替业务管顺序。</p>
+<p>例如 <code>npm test</code> 返回非零退出码，可能是缺少依赖，也可能是 <code>ConfigError</code> 断言失败。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/tools/bash.ts#L444-L471"><code>bash</code> 会把退出码和输出一起返回</a>。只要结果里有结构化数据，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L517-L528"><code>tools.bash()</code> 就能正常返回</a>。下面的脚本保留退出码和截断标记，命令失败时再带上最后几行输出。</p>
+<pre><code class="language-javascript">const run = await tools.bash({ command: &quot;npm test&quot; });
+const summary = {
+  exitCode: run.exit_code,
+  truncated: run.truncated,
+};
+if (run.exit_code !== 0) {
+  summary.tail = run.output.trimEnd().split(&quot;\n&quot;).slice(-5);
+}
+if (run.truncated) {
+  summary.fullOutput = run.full_output_path;
+  summary.saveError = run.full_output_error;
+}
+text(summary);</code></pre>
+<p>如果命令在启动测试前就失败，目录里可能还留着上次的报告。先核对报告确实来自这次运行，再并发读取。三份报告互相独立，可以用第一节的 <code>Promise.allSettled()</code> 分别保留结果。生成报告的命令要先 <code>await</code>，否则脚本可能读到旧文件或只写了一半的 JSON。</p>
 <details><summary>展开细节：输出预算、硬上限与 <code>// @options:</code> 格式</summary>
 <p>直接回显的 MCP 文本超过 20 KB 会截去中间并存临时文件，走 <code>codemode</code> 则先拿全文再筛。脚本最终输出默认限 10,000 估算令牌，超长留头尾并附完整临时文件路径；脚本内 <code>bash</code> 单次输出上限 1 MiB，虚拟机内存上限 256 MB。运行中还有两道硬上限：累计文本加 base64 图像超过 16,777,216 字符，或 <code>text()</code>／<code>image()</code>／<code>console</code> 累计超过 100,000 次，脚本立即报错。见<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L9-L19">输出上限说明</a>。</p>
 <p>多条文本输出带 <code>==&gt; text N/M &lt;==</code> 分隔符，<code>console</code> 集中放在末尾 <code>&lt;console_output&gt;</code>；<code>image()</code> 会落临时文件并在图片前列出路径；如果写 <code>// @options:</code> 配置行，必须放在源码第一行，否则运行前直接报错。见<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L9-L29">脚本输入输出约定</a>。</p>
 </details>
 
 <h2 id="state">五、脚本半途报错后，哪些状态会留下来</h2>
-<p>假设脚本先把修复建议写进了磁盘，又调用 <code>store</code> 暂存报告游标，解析下一份文件时突然抛错。已经完成的磁盘写入留在原地，本轮 <code>store</code> 改动则等整段脚本成功跑完才写进会话，于是失败后会出现“外部副作用已生效、会话小状态未提交”的混合现场。</p>
-<figure class="hero-image"><img src="../assets/pi-codemode-effects.png" alt="工具已完成的文件写入在脚本失败后仍保留；store 暂存的修改只有脚本成功才写入 codemode-store，会在失败时不提交。" loading="lazy" decoding="async" /><figcaption>两处目的地的提交时机不同：工具写入实时落盘，会话小状态要等脚本成功才提交；取消进行中的调用也撤销不了已完成写入。</figcaption></figure>
-<p><code>store(key, value)</code> 和 <code>load(key)</code> 用于跨脚本传游标、编号或摘要（单值上限 262,144 字符，总量上限 1,048,576 字符，不放图像）。<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts"><code>executeCodemode</code></a> 只在脚本成功后追加 <code>codemode-store</code> 条目，恢复会话时沿当前分支从根重放；脚本失败时丢弃本轮 <code>store</code> 修改，保留此前已输出的部分内容并附错误信息。切换会话分支只切回分支上的小状态，外部文件与远端服务仍需业务自己做幂等或补偿。</p>
-<p>脚本返回瞬间，未 <code>await</code> 的 Promise 直接丢弃，还在跑的工具收到取消信号。凡是必须确认落地的写操作都要显式 <code>await</code>。</p>
+<p>假设脚本处理完 <code>unit.json</code>，把修复建议追加到文件，又用 <code>store</code> 记下处理到哪一份。接着解析 <code>ui.json</code> 时抛出了未捕获的异常。重跑脚本前先看看建议文件，第一份的建议已经写进去了，游标却还停在上次成功的位置。</p>
+<figure class="hero-image"><img src="../assets/pi-codemode-effects.png" alt="工具已完成的文件写入在脚本失败后仍保留；store 暂存的修改只有脚本成功才写入 codemode-store，会在失败时不提交。" loading="lazy" decoding="async" /><figcaption>文件写入完成后，即使脚本被取消，文件也会保留。<code>store</code> 里的游标要等脚本成功才写入会话。</figcaption></figure>
+<p><code>store(key, value)</code> 和 <code>load(key)</code> 适合保存游标、编号或摘要。单个值的 JSON 最多 262,144 个字符，合计最多 1,048,576 个字符。脚本成功且有改动时，<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L675-L695"><code>executeCodemode</code></a> 才追加 <code>codemode-store</code> 记录。恢复会话时，Pi <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L334-L345">沿当前分支重放</a>这些改动。脚本失败时，已经输出的内容会和错误信息一起返回。</p>
+<p>第一节的脚本把单份报告的错误作为数据返回，整段脚本仍可能成功。如果还要保存进度，就只标记已经处理成功的报告。给每条建议加上运行编号和用例名，重试时按这两个字段去重。所有需要确认完成的写入都要 <code>await</code>，脚本结束时 Pi 会取消仍在进行的调用。</p>
 
 <h2 id="models">六、脚本里也能调分类器和图像模型</h2>
 <p>同一条脚本通道可以通过 <code>models</code> 列出目录，并用会话凭据调用分类器（classifier）与生图模型（聊天模型仅可列出，当前不支持脚本内运行）。</p>
@@ -182,8 +222,8 @@ text(results.map((result, index) =&gt; {
 
 <h2 id="decision">七、什么时候把调用收进脚本</h2>
 <div class="table-wrap"><table><thead><tr><th>任务形态</th><th>优先做法</th><th>必须守住的性质</th></tr></thead><tbody><tr><td data-label="任务形态">单次调用，结果很短</td><td data-label="优先做法">直接调工具。</td><td data-label="必须守住的性质">报错与输出直接可见。</td></tr><tr><td data-label="任务形态">多份独立报告需过滤汇总</td><td data-label="优先做法">用 <code>codemode</code> 做读取和确定性处理。</td><td data-label="必须守住的性质">每份输入的成败状态与来源清晰可查。</td></tr><tr><td data-label="任务形态">工具众多，接口未知</td><td data-label="优先做法">先按需发现，再选直接调用或脚本。</td><td data-label="必须守住的性质">使用真实声明与当前可用状态。</td></tr><tr><td data-label="任务形态">历史已很长，后续免读原文</td><td data-label="优先做法">用会话 <code>ContextEdit</code> 或压缩。</td><td data-label="必须守住的性质">保留原账本、分支隔离与重启一致性。</td></tr><tr><td data-label="任务形态">多次外部写入</td><td data-label="优先做法">顺序执行，配幂等键和检查点。</td><td data-label="必须守住的性质">单独核对外部副作用，脚本成功仅说明跑完。</td></tr></tbody></table></div>
-<p>衡量这套改造值不值，直接拿同一批报告对比两条路线：最终答案是否一致、有没有漏掉失败、总输入输出令牌与端到端耗时、工具报错有没有被正确转达、重启后游标是否还对得上已完成的工作。缩短输出只是起点，缩短后依然做对才是收效。</p>
-<p>把三篇串回开头那次配置改造：第一篇的运行循环完成读代码、改文件和跑测试；第二篇的会话树保留原日志 <code>T1</code> 并替后续请求投影出短摘要；第三篇的 <code>codemode</code> 先把三份测试报告筛成失败列表交回模型。模型修完后再重跑测试并核对公共接口，整条闭环才算真正落定。想延伸比较权限弹窗、暂停恢复与多用户服务，可继续阅读<a href="../../../agent-framework/zh/agentscope-runtime/">AgentScope 篇</a>。</p>
+<p>可以拿同一批报告比较直接读取和脚本筛选。先核对失败用例的名称和来源，再故意拿掉 <code>ui.json</code>，看模型能否指出还缺哪份结果。两种方式都能答对时，再比较令牌用量和总耗时。</p>
+<p>回到 <code>loadConfig()</code>。单元测试已经指出缺少文件时漏掉了 <code>ConfigError</code> 包装。修复后要重新跑测试，查清界面报告的字段，再确认三个测试集的结果。到这里，Pi 的运行循环负责执行，会话保留排查依据，脚本决定哪些报告内容值得交给模型。关于审批、暂停恢复和多用户服务，还可以读 <a href="../../../agent-framework/zh/agentscope-runtime/">AgentScope 篇</a>。</p>
 
 <h2 id="sources">参考源码与文档</h2>
 <ul><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md">Codemode：脚本、输出、状态与模型调用</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md">MCP：发现、暴露方式、连接与资源</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts"><code>execute.ts</code>：脚本执行、配额与返回值转换</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/tool.ts"><code>tool.ts</code>：工具声明与内联预算</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts"><code>AgentSession</code>：嵌套工具执行</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/codemode/README.md">独立 QuickJS 沙箱包说明</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/sdk.md">SDK 显式装配</a> · <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/security.md">安全与项目信任</a></li></ul></section>

@@ -84,30 +84,67 @@
     </header>
     <div class="article-shell"><aside class="toc-panel" aria-label="Table of contents"><div class="toc-title">Contents</div><nav id="toc" class="toc-nav"></nav></aside>
       <main class="article-main"><article class="article-card">
-        <section class="article-hero" id="pi-codemode"><p class="eyebrow">Pi Agent Source Notes · Part 3</p><h1>Pi Codemode: many tools, large results, smaller model input</h1><p class="lead">Follow a test-report query through JavaScript orchestration, MCP discovery, nested tool calls, and failure state: process data before asking the model to judge it.</p>
-          <div class="meta-line"><span>Pi tools</span><span>Discover → execute → filter</span><span>Snapshot: earendil-works/pi · 58ac65d</span></div>
+        <section class="article-hero" id="pi-codemode"><p class="eyebrow">Pi Agent Source Notes · Part 3</p><h1>Pi Codemode: many tools, large results, smaller model input</h1><p class="lead">Three test reports contain only a handful of failures. A script can extract them and tell the model which reports it couldn’t read.</p>
+          <div class="meta-line"><span>Pi tools</span><span>Discover → execute → filter</span></div>
           <figure class="hero-image"><img src="../assets/pi-codemode-workshop.png" alt="The model submits JavaScript; QuickJS calls external file and MCP tools, filters data, and returns selected script output to the next model request." fetchpriority="high" /></figure>
         </section>
-        <section class="article-body"><div class="note key-point"><p>Continuing from <a href="../context/">Part 2</a>, test log <code>T1</code> is saved in the session and can appear shortened on future turns. Next we inspect three reports from the same run and hand only failing cases to the model—tracing script orchestration, MCP discovery, nested tool hooks, and failure state.</p></div>
-<div class="note evidence-note"><p><strong>Source baseline:</strong> verified against <a href="https://github.com/earendil-works/pi/tree/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4"><code>earendil-works/pi</code> (<code>58ac65d</code>, 2026-12-31)</a> built-in <code>codemode</code> and MCP extensions.</p></div>
+        <section class="article-body"><div class="note key-point"><p>In <a href="../context/">Part 2</a>, the model had already seen the test log <code>T1</code>. Now we have unit, API and UI reports from the same run. Which tests failed besides the <code>ConfigError</code> assertion in <code>config.test.ts</code>?</p></div>
+<div class="note evidence-note"><p><a href="https://github.com/earendil-works/pi/tree/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4"><code>earendil-works/pi</code> (<code>58ac65d</code>, 2026-12-31)</a> · Built-in <code>codemode</code> and MCP extensions</p></div>
 
 <h2 id="one-task">1. Filter reports in a script before the model judges failures</h2>
-<p>The test run wrote three JSON reports containing hundreds of passing cases and a handful of failures. Parsing JSON, filtering arrays, and collecting fields are deterministic steps; stuffing every raw record into conversation history burns input budget and obscures the real errors.</p>
-<p><code>codemode</code> exposes a JavaScript tool to the model: Pi runs the submitted code inside a sandbox and returns only the script's chosen outputs. Below, <code>tools.read()</code> fetches all three reports in parallel, parses JSON, filters failures, and emits a compact array via <code>text()</code>:</p>
-<pre><code class="language-javascript">const paths = [&quot;reports/unit.json&quot;, &quot;reports/api.json&quot;, &quot;reports/ui.json&quot;];
-const reports = await Promise.all(paths.map(async (path) =&gt; {
+<p>Each JSON report contains hundreds of passing tests. Reading all three files into the conversation leaves the model to find the failures. With Pi’s <code>codemode</code> tool, the model can submit JavaScript that reads the files and filters the arrays inside a sandbox, then sends back the results with <code>text()</code>.</p>
+<p>Assume each item in the report’s <code>tests</code> array has a <code>name</code> and a <code>status</code> of either <code>passed</code> or <code>failed</code>. The reads are independent. With <code>Promise.allSettled()</code>, a missing UI report still leaves the model with results from the other two files and the name of the missing one.</p>
+<pre><code class="language-javascript">const paths = [
+  &quot;reports/unit.json&quot;,
+  &quot;reports/api.json&quot;,
+  &quot;reports/ui.json&quot;,
+];
+
+async function failures(path) {
   const raw = await tools.read({ path });
-  const report = JSON.parse(raw);
-  return {
-    path,
-    failed: report.tests
-      .filter((test) =&gt; test.status === &quot;failed&quot;)
-      .map(({ name, error }) =&gt; ({ name, error })),
-  };
-}));
-text(reports);</code></pre>
-<p>The snippet expects a <code>tests</code> array and files small enough for <code>read</code> to return complete JSON; truncation, missing files, or malformed input will throw. Independent reads run concurrently subject to Pi's tool-scheduling configuration.</p>
-<p>Pi runs the script as an async function body with top-level <code>await</code>. Use <code>text()</code>, <code>image()</code> or a top-level <code>return</code> to send results to the model. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L18">Console logs also reach the model</a>, so logging raw reports for debugging can put passing tests back into the conversation.</p>
+  const { tests } = JSON.parse(raw);
+  if (!Array.isArray(tests)) {
+    throw new Error(&quot;Missing tests array&quot;);
+  }
+  const failed = [];
+  for (const test of tests) {
+    if (typeof test?.name !== &quot;string&quot; ||
+        ![&quot;passed&quot;, &quot;failed&quot;].includes(test.status)) {
+      throw new Error(&quot;Invalid test name or status&quot;);
+    }
+    if (test.status === &quot;failed&quot;) {
+      failed.push({ name: test.name, error: test.error });
+    }
+  }
+  return { path, total: tests.length, failed };
+}
+
+const results = await Promise.allSettled(paths.map(failures));
+text(results.map((result, i) =&gt; {
+  if (result.status === &quot;fulfilled&quot;) return result.value;
+  return { path: paths[i], error: String(result.reason) };
+}));</code></pre>
+<p>Each file needs to fit in one <code>read</code> result. Suppose one unit test fails, the API tests pass, and the UI report has renamed <code>status</code> to <code>result</code>. The script flags a format error for that file. Here is a sample of what the model receives.</p>
+<pre><code class="language-json">[
+  {
+    &quot;path&quot;: &quot;reports/unit.json&quot;,
+    &quot;total&quot;: 216,
+    &quot;failed&quot;: [{
+      &quot;name&quot;: &quot;config.test.ts&quot;,
+      &quot;error&quot;: &quot;Expected ConfigError, got ENOENT&quot;
+    }]
+  },
+  {
+    &quot;path&quot;: &quot;reports/api.json&quot;,
+    &quot;total&quot;: 103,
+    &quot;failed&quot;: []
+  },
+  {
+    &quot;path&quot;: &quot;reports/ui.json&quot;,
+    &quot;error&quot;: &quot;Error: Invalid test name or status&quot;
+  }
+]</code></pre>
+<p>We have one confirmed failure. The UI results are still unknown, so the model can check the schema of <code>ui.json</code> next. Local variables disappear when the script ends. Output from <code>text()</code>, <code>image()</code>, top-level <code>return</code> and <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L18"><code>console.log()</code></a> reaches the model. Logging the raw reports for debugging would bring the passing cases back into the conversation.</p>
 
 <h2 id="discovery">2. Discover tools on demand when catalogs grow large</h2>
 <p>Suppose all three reports live on a remote test platform. Pi connects to a server named <code>tests</code> over <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md#L218-L227">MCP (Model Context Protocol)</a>. The model needs a <strong>tool declaration</strong> giving the name, purpose and parameters of the tool that retrieves failures. How can it get just the declarations it needs when the server offers hundreds?</p>
@@ -123,8 +160,8 @@ text(reports);</code></pre>
   query: &quot;failed tests&quot;,
 });</code></pre>
 <p><code>tests</code> is shorthand for <code>mcp__tests</code>. A lookup that names the namespace or a script call to one of its tools waits for that server alone, for <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L730-L746">up to 60 seconds</a>. Cancellation or a shorter script deadline can end the wait sooner. For a list you can process in code, use <code>searchTools()</code> and pass a selected name to <code>describeTool()</code> for its parameters.</p>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/tool-search/tool.ts#L52-L82"><code>tool_search</code></a> first waits for <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/mcp/index.ts#L1284-L1307">all enabled MCP servers to finish their connection attempts</a>. It then searches inactive tools eligible for direct declaration. Matching declarations persist on the session branch and take effect on the <strong>next model request</strong>. A second call in the same batch cannot use a newly loaded tool.</p>
-<p>The MCP <code>exposure</code> setting determines initial access. Choose <code>codemode</code> to activate scripts or <code>deferred</code> to activate <code>tool_search</code>. When both are active, scripts can call tools from either group and <code>tool_search</code> can load any that qualify for direct declaration.</p>
+<p>For the same search, the model can pass <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/tool-search/tool.ts#L20-L25"><code>{"query":"failed tests"}</code></a> to <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/tool-search/tool.ts#L52-L82"><code>tool_search</code></a>. It first waits for <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/mcp/index.ts#L1284-L1307">all enabled MCP servers to finish their connection attempts</a>. It then searches inactive tools eligible for direct declaration. Matching declarations persist on the session branch and take effect on the <strong>next model request</strong>. A second call in the same batch cannot use a newly loaded tool.</p>
+<p>The MCP <code>exposure</code> setting determines which discovery tool starts up. Choose <code>codemode</code> for scripts or <code>deferred</code> for <code>tool_search</code>. When both are active, scripts can call tools from either group and <code>tool_search</code> can load those eligible for direct declaration.</p>
 <div class="table-wrap"><table><thead><tr><th>Exposure</th><th>Initial request and later access</th><th>Best fit</th></tr></thead><tbody><tr><td data-label="Exposure"><code>codemode</code> (default)</td><td data-label="Initial request and later access">Lists the server first. Scripts discover and call tools on demand.</td><td data-label="Best fit">Multi-step orchestration and filtering large outputs.</td></tr><tr><td data-label="Exposure"><code>deferred</code></td><td data-label="Initial request and later access"><code>tool_search</code> adds a direct declaration for the next turn; scripts can also call it.</td><td data-label="Best fit">Finding a tool before calling it directly.</td></tr><tr><td data-label="Exposure"><code>direct</code></td><td data-label="Initial request and later access">Declared directly by default and callable from scripts.</td><td data-label="Best fit">Small, high-frequency tool sets.</td></tr><tr><td data-label="Exposure"><code>hidden</code></td><td data-label="Initial request and later access">Registered but unreachable.</td><td data-label="Best fit">Explicitly disabled tools or servers.</td></tr></tbody></table></div>
 <p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md#L235-L248"><code>toolExposure</code></a> overrides the setting per tool. Exact names win, then the first matching wildcard. A parameter name such as <code>$vectorSearch</code> contains a character some providers reject. Pi <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/mcp/index.ts#L154-L160">routes such a <code>direct</code> tool through scripts only</a>, and <code>tool_search</code> skips it too.</p>
 
@@ -133,9 +170,9 @@ text(reports);</code></pre>
 <p>At the start of each prompt, Pi refreshes server summaries and appends changes to the conversation. With <code>codemode</code> active, its prompt section lists connecting and connected servers. Check <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md#L231"><code>mcp_servers</code></a> for failures and sign-in prompts.</p>
 <p>For local reports, add <code>+codemode</code> to <code>defaultTools</code>. The default <code>codemode.mode</code> value, <code>"on"</code>, keeps direct tools available. In <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/tool.ts#L166-L174"><code>"only"</code> mode</a>, direct tools listed in the script instructions move behind scripts. Their signatures appear even with the default <code>codemode.inlineBudget</code> of zero. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/sdk.md#L114-L116">SDK hosts</a> must supply these extensions explicitly and call <code>session.bindExtensions()</code> to start MCP connections.</p>
 
-<h2 id="execution">3. Scripts reach the outside world through the standard tool pipeline</h2>
-<p>Pi runs submitted scripts in a fresh <strong>QuickJS</strong> VM inside a dedicated worker, releasing local variables when the call ends. The VM exposes no Node APIs, filesystem, network, or timers; all external interactions route to the Pi host via <code>tools</code> or <code>models</code>.</p>
-<p>Nested calls such as <code>tools.read()</code> go through <code>ctx.executeTool()</code> into <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L843"><code>AgentSession</code>'s nested tool pipeline</a>—running the same argument validation and extension hooks as direct calls, tagged with <code>parentToolCallId</code> linking back to the outer <code>codemode</code> invocation.</p>
+<h2 id="execution">3. What Pi records when a script reads a report</h2>
+<p>Each <code>codemode</code> call starts a fresh <strong>QuickJS</strong> virtual machine in a worker. The script has no Node.js file, network or timer APIs. To read <code>unit.json</code>, the script passes its path to <code>tools.read()</code> and Pi runs the read in the host process.</p>
+<p>The three <code>read</code> calls are <strong>nested calls</strong> inside the outer <code>codemode</code> call. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L843-L876"><code>AgentSession</code></a> receives them through <code>ctx.executeTool()</code> and applies the same argument checks and extension hooks as for direct calls. Each read has its own call ID. The event’s <code>parentToolCallId</code> links it to the script.</p>
 <pre><code class="language-text">Model issues a codemode call
   → QuickJS runs JavaScript
     → tools.&lt;name&gt;(args) invokes host
@@ -143,37 +180,40 @@ text(reports);</code></pre>
     ← Convert tool output into a script value
   → text() / image() / return choose returned items
 ← Codemode result enters subsequent context</code></pre>
-<p>Separate VM boundaries from tool authority: the VM lacks filesystem APIs, yet calling <code>write</code> still writes files and calling MCP still hits remote servers. The <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/security.md">security docs</a> note that Pi ships without interactive approvals or a built-in sandbox; real isolation belongs to permission extensions and deployment environments, and MCP hints such as <code>readOnlyHint</code> remain server-declared metadata.</p>
-<p><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts"><code>execute.ts</code></a> attaches bounded summaries of nested calls for UI inspection; preserve required audit files explicitly through tool outputs.</p>
+<p>The same path lets scripts call <code>write</code> or a remote MCP tool. Those writes and remote requests take effect. Pi runs with the <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/security.md#L1-L7">launching user’s permissions</a> by default. Per-call approval needs separate configuration. The server supplies MCP hints such as <code>readOnlyHint</code> and <code>destructiveHint</code>. The tool and its environment must enforce any write restrictions.</p>
+<p>The model reads the filtered output. Pi also <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts#L1222-L1232">records nested calls</a> on the outer tool result. Even when the script omits the contents of <code>unit.json</code>, compaction can include the path in its <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/compaction/utils.ts#L28-L54">list of files read</a> if the record still contains the <code>read</code> arguments. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/nested-tool-calls.ts#L54-L83">Recording limits</a> can reduce oversized arguments to a byte count.</p>
 <details><summary>Runtime detail: worker pool quota and wait deadlines</summary>
 <p>Sessions share a process-wide cap of two live codemode workers by default (configurable via <code>PI_CODEMODE_MAX_WORKERS</code>). Extra scripts queue in arrival order, and wait time counts against <code>timeout_ms</code>: waiting past 60 seconds or hitting <code>timeout_ms</code> fails the call before execution begins. Cancelled workers free their slot only once fully exited. See <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L66-L120">worker admission</a> and <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L604-L668">deadline enforcement</a>.</p>
 </details>
 
 <h2 id="results">4. Separate three failure layers before filtering output</h2>
-<p>A script finishing without exceptions proves only that JavaScript ran to completion. Check tool-level status before summarizing business records.</p>
+<p>Suppose we rerun the tests. We need to know whether the script got a result, how the command exited and which assertions failed. Each answer comes from a different place.</p>
 <div class="table-wrap"><table><thead><tr><th>Tool class</th><th>Returned shape</th><th>What to check first</th></tr></thead><tbody><tr><td data-label="Tool class"><code>read</code> / <code>edit</code> / <code>write</code></td><td data-label="Returned shape">Strings for text files and edits; image blocks (<code>type</code>, <code>data</code>, <code>mimeType</code>, <code>note</code>) for images.</td><td data-label="What to check first">Rejected calls, truncation notices, and expected schema.</td></tr><tr><td data-label="Tool class"><code>bash</code></td><td data-label="Returned shape">Structured object with <code>output</code>, <code>exit_code</code>, and <code>truncated</code>.</td><td data-label="What to check first">Nonzero exits resolve normally; check <code>exit_code</code>.</td></tr><tr><td data-label="Tool class">MCP tool</td><td data-label="Returned shape">Full <code>CallToolResult</code> with <code>content</code>, <code>structuredContent</code>, and <code>isError</code>.</td><td data-label="What to check first"><code>isError: true</code> resolves normally; check it explicitly.</td></tr></tbody></table></div>
-<p>JavaScript exceptions are script failures, nonzero exits or <code>isError</code> are operational failures, and failed tests inside valid reports are business data. Flattening all three into “zero failures” masks broken queries as green test runs.</p>
-<pre><code class="language-javascript">const results = await Promise.allSettled([
-  tools.bash({ command: &quot;npm test -- --runInBand&quot; }),
-  tools.read({ path: &quot;reports/previous.json&quot; }),
-]);
-text(results.map((result, index) =&gt; {
-  if (result.status === &quot;rejected&quot;) {
-    return { index, error: String(result.reason) };
-  }
-  return { index, value: result.value };
-}));</code></pre>
-<p><code>allSettled</code> preserves independent outcomes, while dependent operations or writes touching the same file still require sequential ordering.</p>
+<p>A nonzero exit from <code>npm test</code> might mean a missing dependency or a failed <code>ConfigError</code> assertion. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/tools/bash.ts#L444-L471"><code>bash</code> returns the exit code with its output</a>. With structured data available, <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L517-L528"><code>tools.bash()</code> can resolve normally</a> even on a nonzero exit. This script keeps the exit code and truncation flag, adding the last few lines on failure.</p>
+<pre><code class="language-javascript">const run = await tools.bash({ command: &quot;npm test&quot; });
+const summary = {
+  exitCode: run.exit_code,
+  truncated: run.truncated,
+};
+if (run.exit_code !== 0) {
+  summary.tail = run.output.trimEnd().split(&quot;\n&quot;).slice(-5);
+}
+if (run.truncated) {
+  summary.fullOutput = run.full_output_path;
+  summary.saveError = run.full_output_error;
+}
+text(summary);</code></pre>
+<p>If the command failed before starting the tests, old reports may still be on disk. Check that each report belongs to this run before reading them in parallel. The three reads are independent, so the <code>Promise.allSettled()</code> example in section 1 can keep their outcomes separate. Always <code>await</code> the command that produces the files first, or you may read stale or half-written JSON.</p>
 <details><summary>Runtime detail: output limits, hard caps, and <code>// @options:</code></summary>
 <p>Direct MCP text over 20 KB drops its middle and links a temp file, whereas <code>codemode</code> receives full MCP payloads for local filtering. Final script output defaults to 10,000 estimated tokens (keeping head and tail plus a full temp file on overflow), script <code>bash</code> output caps at 1 MiB, and VM memory caps at 256 MB. Hard accumulation limits abort execution past 16,777,216 characters of text/base64 output or 100,000 calls to <code>text()</code>, <code>image()</code>, and <code>console</code> (<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L9-L19">output rules</a>).</p>
 <p>Multiple text items receive <code>==&gt; text N/M &lt;==</code> headers, console lines collect into <code>&lt;console_output&gt;</code>, <code>image()</code> saves temp files and prints their paths before each image, and any <code>// @options:</code> directive must appear on line 1 (<a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md#L9-L29">script I/O contract</a>).</p>
 </details>
 
 <h2 id="state">5. What persists after a script fails</h2>
-<p>Suppose a script writes suggestions to disk, stages a cursor via <code>store</code>, and then throws while parsing the next file. The completed file write stays on disk, while staged <code>store</code> values commit to the session only when the entire script succeeds.</p>
-<figure class="hero-image"><img src="../assets/pi-codemode-effects.png" alt="A file write already performed by a tool remains after script failure; staged store updates become a codemode-store entry only when the script succeeds." loading="lazy" decoding="async" /><figcaption>Commit rules diverge: external tool effects apply immediately while session store updates await script completion, and cancelling active calls leaves completed writes intact.</figcaption></figure>
-<p><code>store(key, value)</code> and <code>load(key)</code> manage small JSON values—cursors, IDs, or summaries—up to 262,144 characters per value and 1,048,576 characters total. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts"><code>executeCodemode</code></a> appends a <code>codemode-store</code> entry solely on success and replays entries along the active branch on resume. On failure, new store updates drop while already emitted partial output and the error text return. Switching branches switches stored values while external files and remote systems still require idempotency or compensation.</p>
-<p>Once a script returns, unawaited promises drop and running tool calls receive cancellation; await every required write before returning.</p>
+<p>Suppose a script finishes <code>unit.json</code>, appends a suggested fix to a file and uses <code>store</code> to save its place. Parsing <code>ui.json</code> then throws an uncaught exception. Check the file before retrying. The fix is already there, but the cursor still points to the last successful run.</p>
+<figure class="hero-image"><img src="../assets/pi-codemode-effects.png" alt="A file write already performed by a tool remains after script failure; staged store updates become a codemode-store entry only when the script succeeds." loading="lazy" decoding="async" /><figcaption>The file survives even if the script is cancelled. The cursor in <code>store</code> reaches the session only after the script succeeds.</figcaption></figure>
+<p>Use <code>store(key, value)</code> and <code>load(key)</code> for cursors, IDs or short summaries. Serialized JSON is limited to 262,144 characters per value and 1,048,576 in total. <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L675-L695"><code>executeCodemode</code></a> appends a <code>codemode-store</code> entry when a successful script has changes. On resume, Pi <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts#L334-L345">replays those changes along the active branch</a>. A failed script returns its partial output and the error.</p>
+<p>The script in section 1 turns per-file errors into data, so the script itself can still succeed. If you save progress, mark only reports you processed successfully. Key each suggestion by run ID and test name to avoid duplicates on retry. Use <code>await</code> for every write you need to confirm. Pi cancels calls still in progress when the script ends.</p>
 
 <h2 id="models">6. Classifiers and image models inside scripts</h2>
 <p>Scripts can query <code>models</code> and invoke classifier and image models using session credentials (chat models can be listed while remaining outside script execution).</p>
@@ -182,8 +222,8 @@ text(results.map((result, index) =&gt; {
 
 <h2 id="decision">7. When to bundle calls into a script</h2>
 <div class="table-wrap"><table><thead><tr><th>Task shape</th><th>Best fit</th><th>Property to preserve</th></tr></thead><tbody><tr><td data-label="Task shape">Single call, short result</td><td data-label="Best fit">Direct tool call.</td><td data-label="Property to preserve">Immediate visibility of errors and output.</td></tr><tr><td data-label="Task shape">Multiple independent reports to filter or merge</td><td data-label="Best fit"><code>codemode</code> for reads and deterministic transforms.</td><td data-label="Property to preserve">Source and success/failure status per input.</td></tr><tr><td data-label="Task shape">Large catalog with unknown schemas</td><td data-label="Best fit">Discover first, then call directly or via script.</td><td data-label="Property to preserve">Verified declarations and live availability.</td></tr><tr><td data-label="Task shape">Long history where old verbatim text is stale</td><td data-label="Best fit"><code>ContextEdit</code> or compaction.</td><td data-label="Property to preserve">Raw ledger, branch isolation, and consistent resume.</td></tr><tr><td data-label="Task shape">Multiple external writes</td><td data-label="Best fit">Sequential ordering, idempotency, and checkpoints.</td><td data-label="Property to preserve">Verify external side effects separately from script exit.</td></tr></tbody></table></div>
-<p>Measure the payoff on identical reports: answer parity, missed failures, total input/output tokens, wall-clock latency, accurate tool-error propagation, and cursor integrity across resume. Shrinking payloads pays off when downstream accuracy holds.</p>
-<p>Tying all three parts back to our configuration refactor: the loop reads, edits, and tests; the session retains raw log <code>T1</code> while projecting a shorter summary; and <code>codemode</code> isolates failing cases across three JSON reports. After patching, rerun tests and verify public API compatibility to confirm completion. For permission dialogs, pause/resume, and multi-user services, continue with <a href="../../../agent-framework/en/agentscope-runtime/">AgentScope</a> in the Agent Framework series.</p>
+<p>Compare direct reads and scripted filtering on the same reports. Check the names and sources of failed tests, then remove <code>ui.json</code> from the example and see whether the model identifies the missing evidence. Once both approaches answer correctly, compare token use and elapsed time.</p>
+<p>Back to <code>loadConfig()</code>. The unit report tells us the missing-file error escaped without its <code>ConfigError</code> wrapper. After fixing it, rerun the tests, check the UI report’s schema and verify all three suites. Pi’s loop runs the tools, the session keeps the evidence and the script selects what reaches the model. For approvals, pause and resume, and multi-user services, see <a href="../../../agent-framework/en/agentscope-runtime/">AgentScope</a>.</p>
 
 <h2 id="sources">Sources and documentation</h2>
 <ul><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/codemode.md">Codemode: scripts, output, state, and models</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/mcp.md">MCP: discovery, exposure, connections, and resources</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/execute.ts"><code>execute.ts</code>: execution, worker pool, and result mapping</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/extensions/codemode/tool.ts"><code>tool.ts</code>: tool declarations and inline budget</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/src/core/agent-session.ts"><code>AgentSession</code>: nested tool execution</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/codemode/README.md">Standalone QuickJS sandbox package</a></li><li><a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/sdk.md">Explicit SDK setup</a> · <a href="https://github.com/earendil-works/pi/blob/58ac65df2476a35430267a9d0c77fb9f9cb9a5a4/packages/coding-agent/docs/security.md">Security and project trust</a></li></ul></section>
