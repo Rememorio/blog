@@ -1,44 +1,58 @@
 # fetchd
 
-`fetchd` is the continuous example used by the Go runtime source-notes series.
-It accepts one to eight `url` query parameters, fetches them
-concurrently under the incoming request deadline, and returns a compact JSON
-summary.
+[`fetchd`](./main.go) fetches one to eight HTTP(S) URLs concurrently. The
+batch has a 1.5-second deadline. After sending each request, the client waits
+up to one second for response headers.
 
-Run the service:
+## Run the service
 
-```bash
+Use Go 1.26 or later and start in the repository root. Keep port 8080 private.
+The server listens on all interfaces and accepts caller-supplied URLs.
+
+```sh
+cd go-runtime/examples/fetchd
 go run .
 ```
 
-Then issue a request from another terminal:
+In another terminal, send one `url` parameter per target.
 
-```bash
-curl --get 'http://127.0.0.1:8080/fetch' \
+```sh
+curl -i --get 'http://127.0.0.1:8080/fetch' \
   --data-urlencode 'url=https://go.dev/' \
   --data-urlencode 'url=https://pkg.go.dev/net/http'
 ```
 
-Run the tests with `go test ./...`; the module retains Go 1.26 compatibility.
-The small-body drain lab requires Go 1.27 or later and is selected by its build
-constraint. These transport labs test implementation behavior: reading to EOF
-and closing remains the portable application discipline. `Body.Close` returning
-does not itself prove the connection has reached the idle pool.
+For a valid batch, expect HTTP 200 and a JSON array with one result per URL,
+in either order. An upstream 404 appears in `status` and a timeout appears in
+`error`. The `bytes` count stops at 1 MiB per response.
 
-The focused labs are grouped by article:
+Change the second parameter to `--data-urlencode 'url=https:/missing-host'`
+and try again. The handler returns HTTP 400. The first URL is valid, but
+the server checks the entire batch before sending any requests.
+[`TestFetchHandlerRejectsPartialBatch`](./main_test.go) verifies that the
+upstream server receives zero requests.
 
-- `value_semantics_test.go` explores copying and aliasing.
-- `scheduler_lab_test.go` creates runnable bursts and reads scheduler metrics.
-- `concurrency_lab_test.go` makes channel backpressure, cancellation, and
-  mutex-protected state observable.
-- `interface_lab_test.go` compares interface values, typed nil, generic type
-  preservation, and reflection's addressability boundary.
-- `context_lab_test.go` traces cancellation causes, worker joining, timeout and
-  detached lifetimes, `AfterFunc`, and graceful HTTP server shutdown.
-- `memory_lab_test.go` compares stack-shaped values, escaping pointers, slice
-  growth and preallocation, then verifies the runtime metrics used for GC evidence.
-- `transport_lab_test.go` makes HTTP/1 response-body reuse, large-body early-close disposal, per-host connection
-  limits, cancellation, `httptrace`, and HTTP/2 stream multiplexing observable.
+## Run the labs
 
-- `transport_drain_go127_test.go` observes `PutIdleConn` after an early close
-  of a small HTTP/1 response before checking connection reuse.
+From `go-runtime/examples/fetchd`, run the batch check or the full suite.
+The tests start their own local servers.
+
+```sh
+go test -run '^TestFetchHandlerRejectsPartialBatch$' -v
+go test ./...
+```
+
+| Lab | What to look for |
+| --- | --- |
+| [Values](./value_semantics_test.go) | When copied slices share an array |
+| [Scheduler](./scheduler_lab_test.go) | A burst of 64 goroutines and scheduler metrics |
+| [Concurrency](./concurrency_lab_test.go) | Channel backpressure, cancellation and mutexes |
+| [Interfaces](./interface_lab_test.go) | Typed nil, generic slice types and settable fields |
+| [Context](./context_lab_test.go) | Cancellation causes, worker cleanup and server shutdown |
+| [Memory](./memory_lab_test.go) | Escaping pointers, slice growth and GC metrics |
+| [Transport](./transport_lab_test.go) | HTTP/1 reuse, connection limits and HTTP/2 multiplexing |
+
+For HTTP/1 reuse, read the body to EOF and close it. On Go 1.27 and later,
+the [small-body test](./transport_drain_go127_test.go) closes early and waits
+for `PutIdleConn` before checking reuse. `Close` can return while the transport
+is still draining the body.
