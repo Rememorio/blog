@@ -37,12 +37,32 @@ Claude Code 源码快照 · [Rememorio/claude-code, March 31, 2026](https://gith
 
 ## Preview locally
 
-GitHub Pages serves the HTML and CSS directly. Run this command from the
-repository root and open [the local site](http://127.0.0.1:4173/).
+For a quick preview of the source HTML and original PNGs, run this command
+from the repository root and open [the local site](http://127.0.0.1:4173/).
 
 ```sh
 python3 -m http.server 4173 --bind 127.0.0.1
 ```
+
+To preview the published site, use Node.js 24 and stage new source files
+so Git lists them. The build reads working copies of tracked files.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+npm test
+python3 -m http.server 4174 --directory dist --bind 127.0.0.1
+```
+
+Open [the Pages preview](http://127.0.0.1:4174/blog/). Keep PNG originals
+and their HTML references in Git. The build writes full-size WebP images,
+720px card thumbnails and a small favicon to `dist/blog/`. Existing PNG
+links serve previews up to 1200px wide. The original character reference
+remains available at `Eyjafjalla.png`.
+
+The [Pages workflow](.github/workflows/pages.yml) builds and tests each
+push to `main` before deploying. It reuses encoded images by source content
+and encoding settings. The build warns at 750 MB and stops at 900 MB.
 
 ## Edit an article
 
