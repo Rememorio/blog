@@ -54,16 +54,13 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第三篇</p>
           <h1 class="long-title"><code>goroutine</code> 从就绪到运行的调度过程</h1>
           <p class="lead">
-            写下 <code>go h.fetch(...)</code> 时，Go 把一份新任务插进队列，不会马上新建操作系统线程，也不保证函数当场开跑。
-            先把 goroutine 想成待办任务卡、把线程想成干活的工人，分清“正在等网络”和“已经能跑但还没排上号”，再走进 G、M、P 和调度器源码。
+            <code>go h.fetch(...)</code> 把新 goroutine 放进就绪队列。持有 P 的线程选中它，<code>h.fetch</code> 才开始执行。如果它后来阻塞在网络读取上，被唤醒后还要再等一次调度。
           </p>
           <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：newproc → runq → schedule → execute</span><span>实验：scheduler_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/goroutine-scheduler-overview.png" alt="Go goroutine 调度总览：go h.fetch 经 newproc 生成 G 并进入 runq；调度器将 G、OS 线程 M 和执行资源 P 匹配后进入 running" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>弄明白 G、M、P 各自扮演什么角色，为什么起一千个 goroutine 只用寥寥几条线程，以及线上的“排队等 CPU”和“等网络资源”该怎样用数据区分开。</p></div>
-
           <div class="evidence-note">
             <p>
               <strong>源码基线：</strong>调度主线核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 快照 <code>f043823a</code></a> 的 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go">runtime/proc.go</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go">runtime/runtime2.go</a>；执行前安全点与抢占重试核对自 <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b"><code>553df30b</code></a>（2026-10-22）。概念与指标参考 <a href="https://go.dev/src/runtime/HACKING">runtime HACKING</a> 与 <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a>。
@@ -73,7 +70,7 @@
           <h2>一、八个 goroutine 和八条线程是两回事</h2>
           <p>
             <code>fetchd</code> 最多为八个网址起八个 worker。把它们想成八张待办任务卡：有的在算字符串，有的在等网页回包，有的刚拿到数据正等空闲工人接手。
-            调度器的工作就是把“此刻能跑”的任务卡分配给有限数量的线程，因此八张卡对应的是八个并发任务，实际同时干活的线程数由机器资源决定。
+            调度器把就绪的任务分给线程。八个请求可以同时等网络，能并行执行的 Go 代码则受可用的 P 和 CPU 资源限制。
           </p>
           <pre><code class="language-text">“抓取 go.dev”任务卡的一生：
 新建 → 已就绪(runnable) → 运行中(running) → 等网络(waiting)
@@ -94,19 +91,18 @@
           </table></div>
 
           <p>
-            这套设计最大的好处在于三者可以随时解绑重配：一条线程 M 跑完或挂起一个 G，马上就能接手下一个 G；
-            当 M 卡在耗时系统调用里时，它可以把工位牌 P 让出来，让另一条线程接过 P 继续跑 Go 代码。
+            一个 G 结束或挂起后，M 可以继续执行下一个 G。若 M 阻塞在耗时的系统调用里，runtime 可以把它的 P 交给另一条线程。原来的 G 恢复时也可能换到另一条线程。
           </p>
 
           <h3><code>GOMAXPROCS</code> 决定同时跑 Go 代码的工位上限</h3>
           <p>
             P 的总数就是当前的 <code>GOMAXPROCS</code>。哪怕队列里躺着 1000 个就绪的 G，只要 <code>GOMAXPROCS=8</code>，同一瞬间最多有 8 条线程在跑用户 Go 代码，其余 G 在队列里等空位。
-            进程总线程数仍会因阻塞 syscall、cgo 和 runtime 后台工作而超过 8。从 Go 1.25 起，Linux 上默认值会自动感知容器的 CPU limit；如果业务手工设置了环境变量或调用了 <code>runtime.GOMAXPROCS</code>，自动更新会停用，排查时以实际运行指标为准。
+            阻塞系统调用、cgo 和 runtime 后台工作仍可能使进程线程数超过 8。从 Go 1.25 起，Linux 上的默认值会考虑容器 CPU 限额。主模块声明 <code>go 1.24</code> 或更早版本时保留旧默认。用环境变量或 <code>runtime.GOMAXPROCS</code> 手动设置并行度会关闭自动更新，排查时以实际运行指标为准。
           </p>
 
           <h2>二、看协程状态比盯着总数更有用</h2>
           <p>
-            <code>runtime2.go</code> 给 G 定义了清晰的状态位。线上同样挂着一万个 goroutine，处在等待态还是就绪态，结论天差地别。
+            <code>runtime2.go</code> 用以下状态记录 G 正在执行、排队还是等待资源。
           </p>
 
           <div class="table-wrap"><table>
@@ -125,7 +121,7 @@
 
           <h2 id="newproc">三、<code>go h.fetch</code> 怎样变成一张就绪任务卡</h2>
           <p>
-            编译器把 <code>go</code> 语句翻译成对 <code>runtime.newproc</code> 的调用。把它拆成五步直白动作：找一张空闲任务卡、记下开跑函数、把状态切到就绪、塞进队列、顺手叫醒一个闲着的工位。
+            编译器把 <code>go</code> 语句转成对 <code>runtime.newproc</code> 的调用。运行时复用或分配一个 G，设置函数入口，标记就绪并入队，再按需唤醒工作线程。
           </p>
 
           <pre><code class="language-go">// 编译器把 go 语句编译成这里
@@ -152,7 +148,6 @@ func newproc(fn *funcval) {
           <p>
             <code>newproc1</code> 切到系统栈干活：先从当前 P 的空闲池 <code>gfget</code> 里捞一张用完回收的旧 G；池子空了才调用 <code>malg(stackMin)</code> 分配一块初始小栈。
             随后它把返回地址填成 <code>goexit</code>、装入目标函数入口、记下父协程编号，分配 <code>goid</code> 并把状态从 <code>_Gdead</code> 切到 <code>_Grunnable</code>。
-            此时函数体还没跑第一行指令，只是拿到了上场资格。
           </p>
 
           <pre><code class="language-go">newg := gfget(pp)
@@ -192,7 +187,7 @@ runqputslow(pp, gp, h, t) // 尝试把一半本地任务和待入队的 gp 转�
 
           <h3 id="find-runnable">3.3 <code>schedule</code> 与 <code>findRunnable</code> 怎样找下一份活</h3>
           <p>
-            调度器主循环外壳很短：<code>schedule</code> 调 <code>findRunnable</code> 找一个能跑的 G，处理好绑定线程等特殊情况后交给 <code>execute</code>。真正精细的策略全在 <code>findRunnable</code> 的找活顺序里。
+            <code>schedule</code> 调用 <code>findRunnable</code> 选择一个就绪的 G，处理好线程绑定等特殊情况后交给 <code>execute</code>。
           </p>
 
           <pre><code class="language-go">func schedule() {
@@ -302,7 +297,7 @@ histogram := samples[2].Value.Float64Histogram()</code></pre>
           <h3>亲手跑一次爆发调度实验</h3>
           <p>
             <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/scheduler_lab_test.go">scheduler_lab_test.go</a>
-            先启动 64 个协程、收齐就绪回执，再关掉 <code>release</code> channel 一次性放闸。具体哪几个协程真进了等待态、何时转成可运行，打开生成的 <code>scheduler.trace</code> 一目了然。
+            启动 64 个 goroutine，收齐 <code>ready</code> 后关闭 <code>release</code>。每个 worker 先发 <code>ready</code> 再读 <code>release</code>，最后几个可能读到已经关闭的通道。在 <code>scheduler.trace</code> 里检查哪些 G 真正阻塞过，再对照它们被唤醒和开始运行的时间。
           </p>
 
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
@@ -314,13 +309,13 @@ go test -bench BenchmarkGoroutineHandoff -benchmem
 GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pre>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>工具</th><th>擅长回答</th><th>需要配合其他证据的地方</th></tr></thead>
+            <thead><tr><th>工具</th><th>观察内容</th><th>配合使用</th></tr></thead>
             <tbody>
-              <tr><td>scheduler metrics</td><td>就绪数与排队延迟趋势是否持续走高</td><td>查不到具体哪条协程在排队</td></tr>
-              <tr><td>execution trace</td><td>几秒窗口内 G/P/M、唤醒、syscall 与 GC 的精确因果</td><td>开销偏高，适合按需短窗抓取</td></tr>
-              <tr><td><code>schedtrace</code></td><td>每秒打印一次 P、线程与队列长度的粗快照</td><td>看不到细粒度切换顺序</td></tr>
-              <tr><td>goroutine profile</td><td>抓取瞬间所有协程的调用栈与等待原因</td><td>看不到过去一秒的短暂排队</td></tr>
-              <tr><td>CPU profile</td><td>拿到 CPU 后算力消耗在哪些函数</td><td>看不见没排上 CPU 的干等时长</td></tr>
+              <tr><td>scheduler metrics</td><td>就绪数与排队延迟趋势是否持续走高</td><td>用 trace 定位排队的 G</td></tr>
+              <tr><td>execution trace</td><td>短时间内 G/P/M、唤醒、syscall 与 GC 的时间线</td><td>用常驻指标告警，按需抓取短 trace</td></tr>
+              <tr><td><code>schedtrace</code></td><td>上述配置每秒打印一次 P、线程与队列长度的快照</td><td>用 trace 还原切换顺序</td></tr>
+              <tr><td>goroutine profile</td><td>抓取瞬间所有协程的调用栈与等待原因</td><td>用指标或 trace 查采样前的排队情况</td></tr>
+              <tr><td>CPU profile</td><td>拿到 CPU 后算力消耗在哪些函数</td><td>用调度延迟衡量就绪后等 CPU 的时间</td></tr>
             </tbody>
           </table></div>
 
@@ -328,14 +323,13 @@ GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pr
           <ol>
             <li><strong>分清并发等待与并行计算。</strong>八个 worker 可以同时等上游回包，真正做 JSON 编解码时受 P 数量和容器 CPU 限额约束。</li>
             <li><strong>先给扇出加硬上限，再动调度参数。</strong>无界起协程会把内存、队列、连接池和唤醒一起打爆；用 worker 池或信号量控流量，别拿 <code>GOMAXPROCS</code> 当限流器。</li>
-            <li><strong>把 waiting 和 runnable 分开配告警。</strong>前者多指向下游慢或资源泄漏，后者多指向 CPU 吃紧或唤醒风暴。</li>
+            <li><strong>分开监控等待和就绪的 G。</strong>等待数上升时查调用栈，分清空闲长连接和卡住的请求。就绪数与排队延迟一起上升时，再查 CPU 限额和集中唤醒。</li>
             <li><strong>业务同步靠 channel 和锁，别靠 <code>runtime.Gosched</code>。</strong>让出时间片只适合特定实验，程序正确性要靠明确的等待与唤醒协议。</li>
-            <li><strong>先看指标找异常时段，再抓短窗 trace 对源码。</strong>按“趋势 → 时间线 → 代码路径”三步走，效率最高。</li>
+            <li>用指标选定异常时段，抓一段短 trace，对照源码定位排队发生的位置。</li>
           </ol>
 
           <p>
-            记住三个分界点：<strong>创建 goroutine 是建任务卡，就绪进入队列还要排号，被唤醒后配齐 M 和 P 才真正往前跑。</strong>
-            <a href="../channels-and-locks/">第四篇</a>放大 <code>fetchd</code> 里的结果 channel，顺着 <code>chansend/chanrecv</code>、<code>sudog</code>、<code>selectgo</code>、<code>Mutex</code> 与 runtime 信号量，讲清什么时候用 channel、什么时候用锁，以及背压究竟卡在什么地方。
+            <a href="../channels-and-locks/">第四篇</a>用容量为 1 的 channel 观察第二次发送在哪里停下来。
           </p>
 
           <h2 id="sources">参考源码与文档</h2>

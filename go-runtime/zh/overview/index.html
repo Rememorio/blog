@@ -85,9 +85,7 @@
             <p class="eyebrow">Go 从请求到生产现场 · 第一篇</p>
             <h1 class="long-title">一条请求在 <code>net/http</code> 和 Go 运行时中的执行路径</h1>
             <p class="lead">
-              写一个 Go HTTP 服务只需几行代码：挂上 <code>Handler</code>，调起 <code>ListenAndServe</code>，端口就开始响应。
-              真正到了线上排查，难题立刻浮现：谁在监听连接，goroutine 按连接建还是按请求建，客户端断线后谁发出取消信号，
-              出站请求等网络时为什么没有白白占着操作系统线程？我们跟着一条真实请求，把这些交接点一次走通。
+              向 <code>fetchd</code> 发一条带两个网址的请求。一个上游很快回了包，另一个迟迟没有发来响应头。此时 handler 在等第二份结果，抓取较慢网址的 worker 还停在 <code>client.Do</code>。
             </p>
             <div class="meta-line">
               <span>源码：Go 开发分支快照</span>
@@ -102,39 +100,25 @@
 
           <section class="article-body">
             <p>
-              整个系列只围绕一个具体的小服务 <code>fetchd</code>：调用方在查询参数里传进几个网址，handler 在 1.5 秒截止时间内并发抓取它们，
-              统计状态码和字节数，最后汇总成一份 JSON 返回。代码短到可以一口气读完，又覆盖了线上服务最核心的交接点：
-              入站连接、请求取消、子 goroutine、出站连接池、网络等待和响应写回。
+              两个 worker 共用 1.5 秒的超时。即使第二次抓取超时，worker 也会把错误发回 <code>results</code>。handler 收齐两份结果后，把状态码、读取的字节数和错误信息编码成 JSON。
             </p>
 
             <div class="reading-contract">
               <p>
-                <strong>这篇帮你搞清什么：</strong>前半篇用大白话跑通整条接力——服务接住连接 → handler 处理请求 → worker 发出去抓网页 → 网卡没数据时 worker 先歇着 → 数据到了接着干。
-                后半篇再把每一次交接落到 <code>net/http</code>、<code>internal/poll</code> 和 runtime 的源码入口。
+                在普通 HTTP/1 连接上，handler 跑在入站连接的 goroutine 里。如果出站也用 HTTP/1，worker 等待响应头时，由 <code>net/http</code> 的 <code>readLoop</code> 读 socket。如果它在 <code>internal/poll</code> 里挂起，runtime 可以让这条线程去跑别的 goroutine。
               </p>
             </div>
 
             <div class="evidence-note">
               <p>
                 沿 HTTP/1 和 Linux epoll 读请求主线。监听、缓冲与网络轮询沿用 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e"><code>f043823a</code></a>，<code>CONNECT</code> 示例对应 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1525-L1528"><code>553df30b</code></a>。请求分派和出站连接池采用 Go 1.28rc1 的路径，链接指向开发快照 <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a>。
-                API 约定参照 <a href="https://pkg.go.dev/net/http">net/http</a>、<a href="https://pkg.go.dev/context">context</a> 与 <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> 文档。源码主线以普通 HTTP/1.x 和 Linux epoll 为例展开。
+                API 约定参照 <a href="https://pkg.go.dev/net/http">net/http</a>、<a href="https://pkg.go.dev/context">context</a> 与 <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> 文档。
               </p>
             </div>
 
-            <p>带着五个直接问题往下读：</p>
-            <ol>
-              <li><code>Server.Serve</code> 为每条连接建一个 goroutine，还是为每个请求建一个？</li>
-              <li><code>Request.Context()</code> 由谁创建，handler 返回后又由谁取消？</li>
-              <li>handler 调 <code>client.Do</code> 时，连接池怎样复用旧连接或发起新拨号？</li>
-              <li>网络 <code>Read</code> 暂时没数据时，goroutine、操作系统线程和 socket 分别在干什么？</li>
-              <li>线上请求变慢时，怎样按现象挑第一份诊断证据？</li>
-            </ol>
-
             <h2>一、先用大白话走完一次请求</h2>
             <p>
-              当调用方访问 <code>/fetch</code> 时，服务像接力赛一样把任务往前递：先接住一条 TCP 连接，从里面读出 HTTP 请求，
-              交给 handler 拆出两个网址，再派两个 worker 各自访问上游网页；等网络回包期间 worker 暂停让出线程，数据回来后继续收尾，
-              最后 handler 把两份结果拼成 JSON 发回去。
+              <code>Server.Serve</code> 接受一条 TCP 连接，为它启动 <code>c.serve</code>。这次读到的是 <code>/fetch</code> 请求。handler 校验两个网址，分别启动 worker，等两份结果都回来后把 JSON 写到这条连接上。
             </p>
             <pre><code class="language-text">① 监听端口接到一条连接
 ② 从连接里读出一次 /fetch 请求
@@ -143,9 +127,7 @@
 ⑤ handler 收齐两份结果
 ⑥ 连接把 JSON 写回调用方</code></pre>
             <p>
-              整个过程由五层组件分工接棒：有的负责建状态，有的决定何时截止，有的负责收尾清理。
-              先记清楚<strong>一条连接上可以按顺序跑很多次请求</strong>——同一个客户端复用长连接连发请求 A 和请求 B，
-              普通 HTTP/1 会沿同一条连接协程顺序处理；另一位客户端同时连进来，才会多出另一条连接协程。
+              如果客户端复用这条 HTTP/1 连接，下一次请求仍由同一个 <code>c.serve</code> 顺序处理。即使是同一个客户端，再开一条连接也会多一个连接 goroutine。
             </p>
 
             <div class="table-wrap">
@@ -194,8 +176,7 @@
             </div>
 
             <p>
-              这张表最关键的信息在于各层寿命各不相同：一次请求结束了，底层连接还可以留下接下一单；一个 worker 在等网卡回包，
-              操作系统线程马上能转去跑别的 goroutine；请求 context 发出取消通知后，worker 仍要自己察觉信号并退出。后面所有源码都在说明这三件事怎样实现。
+              客户端在第二次抓取结束前断开，服务端检测到断连后就会取消请求 context。这个信号会传到出站请求。worker 仍要处理返回的错误并交回结果，handler 才能结束等待。
             </p>
 
             <figure class="shape-example">
@@ -207,7 +188,7 @@ incoming request
   ├─ child goroutine: fetch go.dev
   ├─ child goroutine: fetch pkg.go.dev
   └─ JSON aggregation</code></pre>
-              <figcaption>同一条请求会依次穿过后续八篇：值复制、调度、并发、类型、取消、内存、连接诊断与版本升级。</figcaption>
+              <figcaption>超时从 handler 校验完两个网址后开始计算。两个 worker 共用同一个截止时间。</figcaption>
             </figure>
 
             <h2>二、先让 <code>fetchd</code> 真正跑起来</h2>
@@ -309,7 +290,7 @@ for {
 
             <p>
               <code>go</code> 写在 <code>c.serve</code> 前面，说明 <strong>HTTP/1 的基础服务协程按 TCP 连接创建</strong>。
-              同一个客户端在一条长连接上先后发十次请求，十次都复用这条 <code>c.serve</code> 协程；十个客户端同时连上来，才会起十条连接协程。
+              在同一条长连接上先后发十次请求，十次都复用这条 <code>c.serve</code> 协程。同时打开十条连接，就有十个连接 goroutine。
             </p>
 
             <figure class="figure">
@@ -321,7 +302,7 @@ for {
 
             <h3>HTTP/1 handler 直接跑在连接协程里</h3>
             <p>
-              走进 <code>conn.serve</code> 后，标准库先完成 TLS 协商和读写缓冲准备，接着进入 HTTP/1 主循环。注意它在循环里直接同步调用 <code>ServeHTTP</code>，没有再额外套一层 <code>go</code>：
+              <code>conn.serve</code> 按需完成 TLS 协商并准备好读写缓冲，随后在 HTTP/1 循环里同步调用 <code>ServeHTTP</code>。
             </p>
 
             <pre><code class="language-go">for {
@@ -347,8 +328,7 @@ for {
             </span>
 
             <p>
-              源码注释把原因讲得很直白：普通 HTTP/1 在回完当前请求前，同一条连接上不能并发读下一条请求，多开一层 handler 协程只会平白增加调度与同步开销。
-              业务代码当然可以像 <code>fetchd</code> 这样在 handler 里面自己开子 goroutine，但数量控制、取消传播和结果回收就都归业务代码自己管。HTTP/2 允许单连接多路复用，会切到另一套协议循环。
+              Go 的 HTTP/1 服务端回完当前响应后才处理这条连接上的下一个请求。为 handler 单独启动 goroutine 还要等它结束，增加了调度和同步开销。<code>fetchd</code> 在 handler 内启动 worker，自己限制数量、传递取消信号并收集结果。HTTP/2 用另一套协议循环在同一条连接上并发处理多个流。
             </p>
 
             <h3>空闲连接怎样把 8 KiB 缓冲暂时还回池里</h3>
@@ -386,8 +366,7 @@ for {
             <h2>四、<code>Request.Context</code> 怎样装进来、又在何时取消</h2>
             <p>
               <code>r.Context()</code> 处在一棵取消树的中间：往上挂着连接 context，往下连着我们派出去的出站请求。
-              以抓取 <code>go.dev</code> 的 worker 为例：客户端提前断开时，服务端取消请求 context；worker 用它创建了出站请求，所以 <code>client.Do</code> 立刻收到停止通知。
-              收到通知之后，调用返回、关闭响应体、worker 退出，仍要靠写代码的人把收尾链条接完整。
+              抓取 <code>go.dev</code> 的 worker 把派生的 <code>ctx</code> 传给 <code>NewRequestWithContext</code>。服务端检测到客户端断连时，取消信号沿这条路径传到 <code>Transport</code>。如果 <code>client.Do</code> 返回错误，worker 记录错误并交回结果。如果已经拿到响应，读响应体也可能因取消而失败，worker 会先关闭响应体，再发送结果。
             </p>
 
             <figure class="figure">
@@ -533,7 +512,6 @@ if pc, ok := pconn.cc.(*persistConn); ok {
             <p>
               拿到 HTTP/1 的 <code>persistConn</code> 后，<code>roundTrip</code> 把写请求递给 <code>writech</code>，把等响应的回执递给 <code>reqch</code>。
               每条持久连接背后都有专属的一读一写两条后台协程守着 socket，调用方协程只等响应回来或 <code>ctx</code> 结束。
-              表面上一行同步的 <code>client.Do</code>，底下其实是连接池、拨号协程、读循环和写循环四方配合。
             </p>
 
             <details>
@@ -552,9 +530,7 @@ if pc, ok := pconn.cc.(*persistConn); ok {
               到了底层，Go 对网络 socket 用了一套“先试着非阻塞读一次，没数据就把 goroutine 挂起、把线程让出去”的机制。
             </p>
             <p>
-              这里分清两个协程：worker 在 <code>client.Do</code> 里等响应结果，真正去读 socket 的是 HTTP/1 连接的 <code>readLoop</code> 协程。
-              内核回复 <code>EAGAIN</code>（“现在网卡还没数据”）后，runtime 把 <code>readLoop</code> 协程登记到对应 socket 的等待槽里，立刻释放操作系统线程去跑别的 goroutine；
-              等数据到了，网络轮询器（netpoll）再把 <code>readLoop</code> 标回“可以运行”，等调度器选中后再重新执行一次读取。
+              等待 HTTP/1 响应头时，worker 停在 <code>client.Do</code>，连接的 <code>readLoop</code> 负责读 socket。内核返回 <code>EAGAIN</code> 时，<code>readLoop</code> 可以挂起等待可读通知。它被唤醒并再次得到调度后，会重试读取。
             </p>
 
             <figure class="figure">
@@ -585,14 +561,13 @@ if pc, ok := pconn.cc.(*persistConn); ok {
             </span>
 
             <p>
-              第一轮 <code>syscall.Read</code> 要是直接读到数据，立刻返回，根本不惊动调度器和 netpoll。
-              只有内核明确返回 <code>EAGAIN</code> 时，<code>waitRead</code> 才进入 <code>pollDesc.wait('r')</code>。这条快路径省掉了大量无谓的挂起与唤醒。
+              第一次 <code>syscall.Read</code> 读到数据就直接返回。对可轮询的 socket，读到 <code>EAGAIN</code> 才会通过 <code>waitRead</code> 进入 <code>pollDesc.wait('r')</code>。
             </p>
 
             <h3><code>runtime_pollWait</code> 把标准库接进 runtime</h3>
             <p>
               <code>internal/poll</code> 声明了 <code>runtime_pollWait</code>，由 runtime 通过 <code>go:linkname</code> 提供实现。
-              它先检查描述符是否已关闭或已超时，正常就调用 <code>netpollblock</code> 把当前 goroutine 放进 <code>pollDesc</code> 的读等待槽并休眠（park）。
+              它先检查描述符是否已关闭或超时，再调用 <code>netpollblock</code>。如果 <code>pollDesc</code> 已记录可读事件，当前 goroutine 可以直接重试。否则它会尝试登记到读等待槽并挂起。
             </p>
 
             <pre><code class="language-go">// internal/poll
@@ -614,8 +589,7 @@ func poll_runtime_pollWait(pd *pollDesc, mode int) int {
             </span>
 
             <p>
-              挂起 goroutine 只把当前任务记成等待态，操作系统线程 M 立马回到调度循环去执行别的就绪 goroutine。
-              高并发网络服务的开销由此从“一连接一线程”降成了轻得多的 goroutine 栈、<code>pollDesc</code>、连接状态、定时器和唤醒调度。
+              goroutine 进入 <code>_Gwaiting</code> 后，线程 M 可以在 P 上运行其他就绪的 goroutine。即使有一万条连接在等数据，等待期间也无需为每条连接占用一条线程，主要开销是 goroutine 栈、<code>pollDesc</code>、连接状态、定时器和唤醒调度。
             </p>
 
             <h3>数据就绪后怎样回到调度器</h3>
@@ -651,21 +625,16 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
               <code>schedule → findRunnable</code> 是第三篇展开调度队列和工作窃取的入口。
             </p>
             <p>
-              垃圾回收（GC）则贯穿整条链路上的每次堆分配：解析请求头和 URL、组装 JSON 的切片和字符串、连接池里常驻的请求与连接对象都会产生内存占用。
-              要确认一次慢请求是否由 GC 拖累，需要把 pprof、execution trace 和 <code>runtime/metrics</code> 放在同一时间窗口里对照看。
+              解析请求头和 URL、组装 JSON 时分配的临时对象可能很快就能回收。连接池里的连接和缓冲则可能跨过多次 GC。要查 GC 是否拖慢了请求，把 <code>pprof</code>、execution trace 和 <code>runtime/metrics</code> 对齐到同一时间窗口。
             </p>
 
             <div class="note">
               <p>
-                <strong>快速分诊口诀：</strong>CPU 不高、goroutine profile 大片停在 <code>IO wait</code>，先查网络与下游；CPU 打满、就绪 goroutine 堆积，先查计算与调度竞争；分配速率、存活堆和 GC CPU 同步飙高，再深挖逃逸与内存回收。
+                CPU 不高、goroutine profile 中大量栈停在 <code>IO wait</code>，先查网络和下游。CPU 打满、就绪 goroutine 堆积，先查计算热点与调度竞争。分配速率、存活堆和 GC CPU 一起升高，再查逃逸与回收。
               </p>
             </div>
 
             <h2>八、线上出问题，先按症状挑第一份证据</h2>
-            <p>
-              线上排查时，先拿对应工具把慢点锁定在具体层级，再回到对应源码验证机制。
-            </p>
-
             <div class="table-wrap">
               <table>
                 <thead>
@@ -673,7 +642,7 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
                     <th>线上症状</th>
                     <th>优先查看</th>
                     <th>重点排查方向</th>
-                    <th>容易误判的猜测</th>
+                    <th>下一步核对</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -681,51 +650,47 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
                     <td>尾延迟升高、CPU 不高</td>
                     <td>trace、goroutine profile、<code>httptrace</code></td>
                     <td>连接池排队、DNS/建连、响应头与响应体等待、netpoll</td>
-                    <td>直接怪调度器太慢</td>
+                    <td>对比获取连接和等待首字节的耗时</td>
                   </tr>
                   <tr>
                     <td>CPU 持续打满</td>
                     <td>CPU profile、trace 调度排队时长</td>
                     <td>业务计算热点、序列化、锁竞争、GC 辅助标记</td>
-                    <td>默认归咎于网络 I/O</td>
+                    <td>对照最耗 CPU 的调用栈和就绪队列等待时间</td>
                   </tr>
                   <tr>
                     <td>goroutine 数量只涨不跌</td>
                     <td>两次 goroutine profile 差值、创建栈、阻塞位置</td>
                     <td>子任务未退出、channel 无人接收、连接或响应体忘关</td>
-                    <td>指望 runtime 自动回收卡住的协程</td>
+                    <td>沿重复的阻塞栈找出谁负责唤醒或取消</td>
                   </tr>
                   <tr>
                     <td>连接数或 FD 逼近上限</td>
                     <td>连接状态、Transport 限额、响应体关闭、系统 FD 指标</td>
                     <td>监听堆积、空闲池配额、上游慢连接、资源泄漏</td>
-                    <td>只调大 ulimit 掩盖泄漏</td>
+                    <td>流量回落后，按目标核对仍然打开的连接与空闲池配额</td>
                   </tr>
                   <tr>
                     <td>内存与 GC CPU 同涨</td>
                     <td>heap/allocs profile、runtime metrics、trace GC 区间</td>
                     <td>请求解析、切片扩容、大缓冲、长期驻留缓存</td>
-                    <td>盲目调低 <code>GOGC</code> 期望提速</td>
+                    <td>对比累计分配量的增量和 GC 后的存活堆</td>
                   </tr>
                   <tr>
                     <td>共享数据偶发错乱</td>
                     <td><kbd>go test -race</kbd>、最小并发复现</td>
                     <td>子协程共享切片或 map、缺少同步边界</td>
-                    <td>加 <code>time.Sleep</code> 碰运气</td>
+                    <td>用 channel 协调并发启动，核对报告中的两处访问栈</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
             <p>
-              三种常用工具分工明确：<code>pprof</code> 做聚合采样，回答“CPU、内存或阻塞主要花在哪段代码”；<code>trace</code> 记录时间线，回答“这一毫秒为什么没跑起来”；<code>-race</code> 通过插桩抓并发读写冲突。源码给出机制假设，线上数据验证事实，两边对上号才算破案。
+              <code>pprof</code> 按调用栈汇总 CPU、内存或阻塞样本。<code>trace</code> 把等待、唤醒和实际运行放在同一条时间线上。<code>-race</code> 检测测试实际执行到的路径上缺少同步的冲突访问。
             </p>
 
             <h2>九、后面八篇怎么沿着同一条请求展开</h2>
-            <p>
-              全系列始终围绕 <code>fetchd</code> 和同一条抓取请求，每篇只把其中一层放到显微镜下，配上可跑的实验测试与固定版本源码链接。
-            </p>
-
             <div class="table-wrap">
               <table>
                 <thead>
@@ -796,8 +761,7 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
             </div>
 
             <p>
-              带走三条通用判断进入下一篇：<strong>按寿命分清谁建、谁停、谁清理；把同步写法和底层非阻塞等待分开看；用运行证据检验源码推论。</strong>
-              <a href="../value-semantics/">第二篇</a>紧接着切入 <code>fetchd</code> 里的 URL 切片、结果 channel 和 JSON 聚合，拆清 Go 的值复制到底复制了哪些字节，又把哪些底层存储留作了共享。
+              <code>fetchd</code> 从 <code>targets</code> 切片取出网址，把 <code>fetchResult</code> 发进 channel，再追加到 <code>batch</code>。<a href="../value-semantics/">第二篇</a>沿这三步看哪些值被复制，哪些底层存储仍由多处共享。
             </p>
 
             <h2 id="sources">参考源码与文档</h2>

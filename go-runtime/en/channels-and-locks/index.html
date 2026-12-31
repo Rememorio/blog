@@ -61,8 +61,6 @@
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a direct rule for picking channels vs. locks based on ownership and backpressure, followed by the real runtime paths behind <code>hchan</code>, <code>sudog</code>, <code>selectgo</code>, and <code>sync.Mutex</code>.</p></div>
-
           <div class="evidence-note">
             <p>
               <strong>Source baseline:</strong> memory-ordering guarantees come from the <a href="https://go.dev/ref/mem">Go Memory Model</a>; implementation details are verified against <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go snapshot <code>f043823a</code></a> in <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go">runtime/chan.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go">runtime/select.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/sync/mutex.go">internal/sync/mutex.go</a>, and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go">runtime/sema.go</a>.
@@ -72,9 +70,6 @@
           <h2>1. Two Different Concurrency Shapes</h2>
           <p>
             Each <code>fetchd</code> worker sends one <code>fetchResult</code>. To include a success count in the response, have the collector increment it for each 2xx result with no error. One goroutine owns the count and knows the total at the last receive. If several handlers update a shared per-host cache, protect the map lookup and update together with a <code>sync.Mutex</code>.
-          </p>
-          <p>
-            Ask four protocol questions before picking syntax: who may write the data after handoff, who waits under backpressure, who signals completion, and how receivers know production ended?
           </p>
 
           <div class="table-wrap"><table>
@@ -189,7 +184,7 @@ gopark(chanparkcommit, unsafe.Pointer(&amp;c.lock),
           <span class="source-caption">Blocked send: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L249-L302">sudog, sendq, and gopark</a>; wait queue: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L850-L897">waitq</a>.</span>
 
           <p>
-            <code>sudog</code> exists because one goroutine entering a multi-case <code>select</code> must wait on several channels simultaneously: it still has one <code>runtime.g</code>, paired with one <code>sudog</code> ticket per wait queue.
+            A <code>select</code> can wait on several cases, even two that use the same channel. Each queued case has its own <code>sudog</code> pointing to the same <code>runtime.g</code>.
           </p>
 
           <h3>2.3 Full-buffer exchange in <code>chanrecv</code> and closure broadcasts</h3>
@@ -211,7 +206,7 @@ goready(sg.g, skip+1)</code></pre>
           </p>
           <p>
             <strong><code>close</code> broadcasts completion:</strong> <code>closechan</code> flips <code>closed</code>, wakes every waiting receiver with a zero value and <code>ok=false</code>, wakes every waiting sender to panic, and calls <code>goready</code> after releasing <code>c.lock</code>. Buffered items drain normally before zero values appear.
-            Always close from the side that knows every producer has exited—with multiple senders, join on a <code>WaitGroup</code> first, then close once.
+            If the receiver needs a close signal, close the channel once all sends are complete. For example, a coordinator can wait on a <code>WaitGroup</code> for multiple producers before calling <code>close</code>. The <code>fetchd</code> handler already knows how many results to receive.
           </p>
 
           <h2 id="selectgo">3. <code>selectgo</code> Runs a Three-Pass Protocol</h2>
@@ -221,14 +216,14 @@ case &lt;-ctx.Done():
     return
 }</code></pre>
           <p>
-            A multi-case <code>select</code> runs inside the current goroutine. It builds a randomized <code>pollorder</code> to avoid source-order bias and a deterministic <code>lockorder</code> sorted by <code>hchan</code> address to prevent lock-order deadlocks, then executes three passes:
+            A multi-case <code>select</code> runs inside the current goroutine. It builds a randomized <code>pollorder</code> to avoid source-order bias and a deterministic <code>lockorder</code> sorted by <code>hchan</code> address to prevent lock-order deadlocks.
           </p>
 
           <figure class="figure"><img src="../assets/selectgo-three-pass.png" alt="The selectgo workshop checks readiness in randomized order and returns directly for a ready case or an available default; only when neither exists does it register multiple sudog tickets and park. After waking and being scheduled again, it removes the other wait tickets" /></figure>
 
           <ol>
             <li><strong>Pass 1 (poll ready cases):</strong> inspect channels in randomized <code>pollorder</code> and run the first ready branch immediately. If nothing is ready and a <code>default</code> exists, unlock and take <code>default</code>. Note that listing <code>&lt;-ctx.Done()</code> first grants zero priority when both branches are already ready.</li>
-            <li><strong>Pass 2 (enqueue wait tickets and park):</strong> acquire one <code>sudog</code> per non-nil channel, link them onto <code>gp.waiting</code> in <code>lockorder</code>, enqueue each on <code>sendq</code> or <code>recvq</code>, and call <code>gopark</code>.</li>
+            <li><strong>Pass 2 (enqueue and park).</strong> If no case is ready and there is no <code>default</code>, allocate a <code>sudog</code> for each communication case whose channel is non-nil. Link the records into <code>gp.waiting</code> in <code>lockorder</code>, enqueue each on <code>sendq</code> or <code>recvq</code>, and call <code>gopark</code>.</li>
             <li><strong>Pass 3 (clean up losers):</strong> once one channel wins the wake race via <code>selectDone</code>, the resumed goroutine relocks, removes every losing <code>sudog</code> from the other queues, frees the tickets, and returns the winning case index.</li>
           </ol>
 
@@ -280,9 +275,7 @@ func (m *Mutex) Unlock() {
             When the fast CAS fails, <code>lockSlow</code> may briefly active-spin, then records a waiter in <code>state</code> and sleeps via <code>runtime_SemacquireMutex(&amp;m.sema, ...)</code>.
           </p>
           <p>
-            <strong>Normal mode maximizes throughput; starvation mode protects tail latency.</strong>
-            In normal mode, a woken waiter competes with newly arriving goroutines already hot on CPU.
-            Once any waiter waits longer than 1 ms (<code>starvationThresholdNs = 1e6</code>), the Mutex switches to starvation mode: <code>Unlock</code> hands ownership directly to the front waiter via <code>Semrelease(handoff=true)</code> while newcomers queue behind. When the queue empties or wait time drops back below 1 ms, it returns to normal mode.
+            In normal mode a woken waiter competes with new arrivals. If it has waited longer than 1 ms (<code>starvationThresholdNs = 1e6</code>) and finds the mutex still locked, it tries to switch the mutex to starvation mode. <code>Unlock</code> then uses <code>Semrelease(handoff=true)</code> to attempt a direct handoff to the front waiter. New arrivals queue behind it. The recipient restores normal mode if it is the last waiter or its wait did not exceed the threshold.
           </p>
 
           <details>
@@ -304,12 +297,12 @@ goparkunlock(&amp;root.lock, reason, traceBlockSync, 4+skipframes)</code></pre>
 
           <h2>5. Happens-Before Edges in the Go Memory Model</h2>
           <p>
-            Correctness relies on explicit synchronization edges defined by the memory model:
+            In the counter example, <code>Add</code> runs before the send and the collector reads the counter after the receive. The Go memory model describes this ordering through happens-before relationships.
           </p>
           <div class="table-wrap"><table>
             <thead><tr><th>Synchronization</th><th>Memory-model guarantee</th><th>Boundary to remember</th></tr></thead>
             <tbody>
-              <tr><td>Channel send → matching receive completes</td><td>Writes before send are visible after receive</td><td>Applies to the transferred item; sender must stop writing</td></tr>
+              <tr><td>Channel send → matching receive completes</td><td>Writes before send are visible after receive</td><td>Further writes to data the receiver accesses need their own synchronization</td></tr>
               <tr><td><code>close(c)</code> → receive returning zero on close</td><td>Writes before close are visible after that receive</td><td>Confirm every sender exited before closing</td></tr>
               <tr><td>kth receive on capacity C → (k+C)th send completes</td><td>Buffer capacity acts as a counting semaphore edge</td><td>Buffered send finishing leaves consumer work ahead</td></tr>
               <tr><td>nth <code>Unlock</code> → later mth <code>Lock</code> returns</td><td>Critical-section writes are visible to the next holder</td><td>Failed <code>TryLock</code> creates no synchronization edge</td></tr>
@@ -351,7 +344,7 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
           <div class="table-wrap"><table>
             <thead><tr><th>Tool</th><th>Best for</th><th>Pair with</th></tr></thead>
             <tbody>
-              <tr><td><code>synctest</code></td><td>Deterministic proof of blocking and wake order</td><td>Real-hardware contention benchmarks</td></tr>
+              <tr><td><code>synctest</code></td><td>Checking which goroutines have blocked or resumed at a synchronization point</td><td>Real-hardware contention benchmarks</td></tr>
               <tr><td>Block profile</td><td>Where channel and select waits accumulate</td><td>Mutex profile for lock holders</td></tr>
               <tr><td>Mutex profile</td><td>Which <code>Unlock</code> paths delayed waiters most</td><td>Benchmarks for uncontended overhead</td></tr>
               <tr><td>Execution trace</td><td>Exact park, unblock, runnable, and run timelines</td><td>Metrics for long-term monitoring</td></tr>
@@ -362,18 +355,17 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
 
           <h2>7. Seven Rules Back in <code>fetchd</code></h2>
           <ol>
-            <li><strong>Pass results over channels.</strong> Once a worker sends <code>fetchResult</code>, it stops mutating it; if downstream persistence needs confirmation, signal back explicitly.</li>
+            <li><strong>Pass results over channels.</strong> The worker returns after sending its <code>fetchResult</code>. If the caller needs to wait for persistence, have the downstream writer acknowledge the result after storing it.</li>
             <li><strong>Choose by what the reader needs.</strong> Count batch successes at the receiver. Approximate service totals can use shards. Update related shared fields under one lock.</li>
             <li><strong>Budget channel capacity explicitly.</strong> Decide how many items and bytes may queue before producers slow down.</li>
-            <li><strong>Give every blocking send an exit path.</strong> Either the receiver outlives the sender, <code>select</code> watches <code>ctx.Done()</code>, or the buffer covers every bounded item.</li>
+            <li><strong>Check how senders can exit.</strong> The <code>fetchd</code> channel holds the entire batch. With a smaller buffer, keep the receiver draining the channel or let senders watch <code>ctx.Done()</code> in a <code>select</code> and give the receiver an early exit too.</li>
             <li><strong>Close from the side that knows all senders finished.</strong> With multiple senders, wait on a <code>WaitGroup</code> first, then close once.</li>
             <li><strong>Keep critical sections free of network I/O, channel waits, and unknown callbacks.</strong> Do slow work outside the lock.</li>
             <li><strong>Profile waits before swapping primitives.</strong> Shorten lock hold times, eliminate wake storms, and tune backpressure first.</li>
           </ol>
 
           <p>
-            Take away one practical rule: <strong>channels bundle value transfer, queueing, and wake-ups into a handoff protocol; Mutexes keep in-place state mutations inside a critical section.</strong>
-            <a href="../abstraction-boundaries/">Chapter V</a> follows <code>fetchResult</code>'s error field into interfaces, typed nil, generic dictionaries, and reflection boundaries.
+            <a href="../abstraction-boundaries/">Chapter V</a> assigns a nil <code>*fetchProblem</code> to an <code>error</code> and checks how the dynamic type affects <code>err == nil</code>.
           </p>
 
           <h2 id="sources">Sources and Documentation</h2>

@@ -61,8 +61,6 @@
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>按业务协作形状选对同步原语——要转交成果或排背压用 channel，要守住同一份共享状态用锁；接着拆开 <code>hchan</code>、<code>sudog</code>、<code>selectgo</code> 与 <code>sync.Mutex</code> 的真实运行路径。</p></div>
-
           <div class="evidence-note">
             <p>
               <strong>源码基线：</strong>同步契约参照 <a href="https://go.dev/ref/mem">Go Memory Model</a>；实现核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 快照 <code>f043823a</code></a> 的 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go">runtime/chan.go</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/select.go">runtime/select.go</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/sync/mutex.go">internal/sync/mutex.go</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/sema.go">runtime/sema.go</a>。
@@ -72,9 +70,6 @@
           <h2>一、先分清两种截然不同的并发场景</h2>
           <p>
             每个 <code>fetchd</code> worker 只发一份 <code>fetchResult</code>。如果要在响应里加一个成功数，收集方每收到一份结果就检查一次，错误为空且状态码为 2xx 才加一。只有这个 goroutine 写计数，收到最后一份就知道总数。换成多个 handler 同时更新按域名分组的缓存，查找和修改同一份 map 才需要一起放进 <code>sync.Mutex</code> 的临界区。
-          </p>
-          <p>
-            选工具前先回答四个实际问题：数据发出去后谁还允许修改？下游忙不过来时谁该停下来等？由谁发出结束信号？消费方怎样知道所有任务已送完？答案出来，工具自然定了。
           </p>
 
           <div class="table-wrap"><table>
@@ -114,8 +109,8 @@ handler 建一个容量为 N 的结果 channel
   → 若缩小缓冲且已满：发送方进入等待队列休眠
   → handler 收齐 N 份后负责编码输出</code></pre>
           <p>
-            <code>make(chan fetchResult, n)</code> 在堆上造出一个 <code>runtime.hchan</code>。把它的字段按功能拆成四组很好记：
-            环形缓冲容量与计数（<code>buf</code>、<code>dataqsiz</code>、<code>qcount</code>）、读写游标（<code>sendx</code>、<code>recvx</code>）、等待中的发送者与接收者（<code>sendq</code>、<code>recvq</code>），以及关闭标记与互斥锁（<code>closed</code>、<code>lock</code>）。
+            <code>make(chan fetchResult, n)</code> 创建一个 <code>runtime.hchan</code>。其中与收发直接相关的字段包括
+            环形缓冲地址、容量与计数（<code>buf</code>、<code>dataqsiz</code>、<code>qcount</code>）、读写游标（<code>sendx</code>、<code>recvx</code>）、等待中的发送者与接收者（<code>sendq</code>、<code>recvq</code>），以及关闭标记与互斥锁（<code>closed</code>、<code>lock</code>）。
           </p>
 
           <pre><code class="language-go">type hchan struct {
@@ -189,12 +184,12 @@ gopark(chanparkcommit, unsafe.Pointer(&amp;c.lock),
           <span class="source-caption">阻塞发送：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L249-L302">sudog、sendq 与 gopark</a>；等待队列：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/chan.go#L850-L897">waitq</a>。</span>
 
           <p>
-            为什么要多出一个 <code>sudog</code>？因为一个 goroutine 走进 <code>select</code> 时，可能同时在三四个 channel 上排队——它自己只有一个 <code>runtime.g</code>，每个等待位置发一张 <code>sudog</code> 票才能同时挂进多个等待队列。
+            一个 <code>select</code> 可以在多个分支上等待，甚至两个分支可以使用同一个 channel。每个需要排队的分支都有一条 <code>sudog</code> 记录，指向同一个 <code>runtime.g</code>。
           </p>
 
           <h3>2.3 <code>chanrecv</code> 的满缓冲交换与 <code>close</code> 广播</h3>
           <p>
-            接收路径 <code>chanrecv</code> 和发送对称，多了一条巧妙的“满缓冲交换”：当缓冲区已满且 <code>sendq</code> 里还排着发送者时，接收方拿走队头最老的元素，顺手把排在队头的发送者的值填进同一个空出来的格子，推进环形游标再唤醒发送者。队列继续保持满载，老数据交了货，卡住的生产者也解了套。
+            缓冲区已满且 <code>sendq</code> 中有发送者等待时，<code>chanrecv</code> 取出 <code>recvx</code> 处最早入队的元素，把队首发送者的值填进同一格，再推进游标并唤醒发送者。交换后缓冲区仍然是满的。
           </p>
 
           <pre><code class="language-go">// 缓冲已满时，qp 同时是队头和下一个队尾
@@ -211,7 +206,7 @@ goready(sg.g, skip+1)</code></pre>
           </p>
           <p>
             <strong><code>close</code> 负责广播“不再有新数据”：</strong><code>closechan</code> 把 <code>closed</code> 置 1，放掉所有等待接收者（返回零值与 <code>ok=false</code>），也放掉所有等待发送者（醒来后直接 panic），并在释放 channel 锁之后逐个 <code>goready</code>。缓冲里已经放进去的值仍会先被消费完。
-            所以通常由确认“所有生产者都已结束”的一侧负责关闭——多生产者场景下，用一个协调协程等完 <code>WaitGroup</code> 再统一 <code>close</code>。
+            需要关闭 channel 时，先确认不会再有发送。例如，协调协程可以等多个生产者的 <code>WaitGroup</code> 归零后再调用 <code>close</code>。<code>fetchd</code> 事先知道结果数，按数量接收即可。
           </p>
 
           <h2 id="selectgo">三、<code>selectgo</code> 的三遍协议</h2>
@@ -222,14 +217,13 @@ case &lt;-ctx.Done():
 }</code></pre>
           <p>
             多分支 <code>select</code> 在当前协程里跑完，先用随机数打乱检查顺序（<code>pollorder</code>），再按 <code>hchan</code> 内存地址从小到大排好加锁顺序（<code>lockorder</code>）以防死锁。
-            接着按三遍流程解决三个问题：有没有现成就绪的分支？都没有时怎样同时挂多张等待票？醒来后怎样撤掉没中标的等待票？
           </p>
 
           <figure class="figure"><img src="../assets/selectgo-three-pass.png" alt="selectgo 工作台：第一遍按随机顺序检查就绪，有就绪项或无就绪项但有 default 时直接返回；只有无就绪且无 default 才登记多个 sudog 并 gopark；被唤醒且重新调度后撤销其余等待票" /></figure>
 
           <ol>
             <li><strong>第一遍（随机巡检）：</strong>按 <code>pollorder</code> 逐个检查分支有没有现成可走的路径，命中第一个就直接执行；全都没就绪且带 <code>default</code> 时，立刻走 <code>default</code> 返回。打乱顺序用来消除源码先后偏置——把 <code>&lt;-ctx.Done()</code> 写在第一行也无法赋予它优先权，两者同时就绪时仍会随机二选一。</li>
-            <li><strong>第二遍（同时挂票并休眠）：</strong>没有就绪分支也无 <code>default</code> 时，为每个非 nil channel 领一张 <code>sudog</code>，按 <code>lockorder</code> 挂到 <code>gp.waiting</code> 并分别入队，随后调用 <code>gopark</code> 休眠。</li>
+            <li><strong>第二遍（登记等待并休眠）</strong>：没有就绪分支也没有 <code>default</code> 时，为每个 channel 非 nil 的通信分支分配一条 <code>sudog</code>，按 <code>lockorder</code> 挂到 <code>gp.waiting</code> 并分别入队，随后调用 <code>gopark</code>。</li>
             <li><strong>第三遍（清理落选票）：</strong>某个 channel 抢先通过 <code>selectDone</code> 赢得唤醒权后，协程恢复运行，重新按序加锁，把其余落选 channel 队列里的 <code>sudog</code> 逐一摘掉归还，最后返回中标分支编号。</li>
           </ol>
 
@@ -281,8 +275,7 @@ func (m *Mutex) Unlock() {
             抢锁失败后，<code>lockSlow</code> 在条件允许时先短暂自旋几轮；还是拿不到，就往 <code>state</code> 里登记等待者，调用 <code>runtime_SemacquireMutex(&amp;m.sema, ...)</code> 进入 runtime 信号量休眠。
           </p>
           <p>
-            <strong>普通模式拼吞吐，饥饿模式保尾延迟：</strong>普通模式下，刚被唤醒的等待者要和已经在 CPU 上热身完毕的新来协程一起抢锁，通常新来者更容易抢赢，整体吞吐高。
-            但如果某个等待者干等超过 1 毫秒（<code>starvationThresholdNs = 1e6</code>），锁会切入饥饿模式：解锁方用 <code>Semrelease(handoff=true)</code> 把锁的接力棒直接交给队头等待者，新来协程一律去队尾排队。等队伍清空或队头等待缩短到 1 毫秒以内，再切回普通模式恢复吞吐。
+            普通模式下，刚被唤醒的等待者要和新来的 goroutine 竞争。等待者醒来发现自己已经等了超过 1 毫秒（<code>starvationThresholdNs = 1e6</code>），且锁仍被占用时，会尝试把锁切到饥饿模式。此时解锁方用 <code>Semrelease(handoff=true)</code> 尝试把锁直接交给队首等待者，新来者排到队尾。接手者是最后一个等待者，或它的等待时间未超过阈值时，锁恢复普通模式。
           </p>
 
           <details>
@@ -304,12 +297,12 @@ goparkunlock(&amp;root.lock, reason, traceBlockSync, 4+skipframes)</code></pre>
 
           <h2>五、内存模型给的“先后可见”保证</h2>
           <p>
-            并发代码正确与否，要看内存模型定义的先行发生（happens-before）关系：只要两段读写之间连上了下面四条边之一，写入结果就一定对另一侧完整可见。
+            在上面的计数器例子里，<code>Add</code> 在发送前完成，读数在接收后取得。Go 内存模型用先行发生（happens-before）关系描述这些操作的顺序。
           </p>
           <div class="table-wrap"><table>
             <thead><tr><th>同步动作</th><th>Go 内存模型保证</th><th>使用边界</th></tr></thead>
             <tbody>
-              <tr><td>channel 发送 → 对应接收完成</td><td>发送前的写入对接收完成后的代码可见</td><td>只保护配对传递的数据，发后原侧停写</td></tr>
+              <tr><td>channel 发送 → 对应接收完成</td><td>发送前的写入对接收完成后的代码可见</td><td>发送后若继续改写接收方也在访问的数据，需要另行同步</td></tr>
               <tr><td><code>close(c)</code> → 读到关闭零值的接收</td><td>关闭前的写入对该接收之后可见</td><td>关闭只代表声明结束，还要确认所有发送方已停</td></tr>
               <tr><td>容量 C 的第 k 次接收 → 第 k+C 次发送完成</td><td>缓冲空位构成计数信号量的先后边</td><td>发进缓冲后，消费者可能还没处理完</td></tr>
               <tr><td>第 n 次 <code>Unlock</code> → 后续第 m 次 <code>Lock</code> 返回</td><td>临界区内的修改对下一位持锁者可见</td><td>失败的 <code>TryLock</code> 没有同步效果</td></tr>
@@ -353,7 +346,7 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
             <tbody>
               <tr><td><code>synctest</code></td><td>确定性事件顺序下谁真的阻塞、谁被唤醒</td><td>真实并发机器上的锁争抢耗时</td></tr>
               <tr><td>block profile</td><td>channel 与 select 累计卡在哪行代码</td><td>谁长期占着临界区</td></tr>
-              <tr><td>mutex profile</td><td>哪次 <code>Unlock</code> 让别的协程等了最久</td><td>无竞争快路径的纯开销</td></tr>
+              <tr><td>mutex profile</td><td>哪些 <code>Unlock</code> 调用栈对应的累计等待时间最长</td><td>无竞争快路径的纯开销</td></tr>
               <tr><td>execution trace</td><td>挂起、唤醒、排队到运行的时间轴</td><td>长周期趋势统计</td></tr>
               <tr><td><code>-race</code></td><td>本次运行实际撞到的并发读写冲突</td><td>未跑到分支的协议设计审查</td></tr>
               <tr><td>benchmark</td><td>固定负载下当前环境的吞吐与分配</td><td>结合线上真实争抢比例再决策</td></tr>
@@ -362,18 +355,17 @@ go test -run '^$' -bench BenchmarkCoordinationContracts -benchmem</code></pre>
 
           <h2>七、回到 <code>fetchd</code> 的七条并发法则</h2>
           <ol>
-            <li><strong>交接结果用 channel。</strong>worker 把 <code>fetchResult</code> 单向交出后停写；如果要等下游处理落盘，另发确认信号。</li>
+            <li><strong>通过 channel 交接结果。</strong>worker 发出 <code>fetchResult</code> 后就返回。如果业务还要等下游把结果写入磁盘，就让下游写完后发回确认。</li>
             <li><strong>按读数用途选同步方式。</strong>本批成功数由接收端统计，跨批近似统计可以分片。一起变化的共享字段放进同一个临界区。</li>
             <li><strong>把缓冲容量当成背压预算。</strong>定清楚允许积压多少条和多少内存，防止慢消费者把内存撑爆。</li>
-            <li><strong>每条可能阻塞的发送都要留逃生门。</strong>接收方活得更久、用 <code>select</code> 监听 <code>ctx.Done()</code>，或容量覆盖有界任务数。</li>
+            <li><strong>检查发送方能否退出。</strong><code>fetchd</code> 的缓冲区能装下整批结果。缓冲区较小时，要保证接收方持续读取，或让发送方用 <code>select</code> 监听 <code>ctx.Done()</code>，并让接收方也能提前结束。</li>
             <li><strong>由确知所有发送方已结束的一侧调用 <code>close</code>。</strong>多生产者先 <code>wg.Wait()</code> 再统一关闭。</li>
             <li><strong>持锁期间只做纯内存快操作。</strong>把网络 I/O、channel 阻塞和未知回调统统移到锁外面。</li>
             <li><strong>先抓 block/mutex profile，再做改动。</strong>优先缩短持锁时间、削减无效唤醒、理顺背压，再考虑换原语。</li>
           </ol>
 
           <p>
-            带走一句话：<strong>channel 把值传递、排队和唤醒打包成通信协议，Mutex 把原地共享读写收进临界区；按数据流向和所有权选工具，用 profile 验效果。</strong>
-            <a href="../abstraction-boundaries/">第五篇</a>继续顺着 <code>fetchResult</code> 的错误字段往下挖，看清 interface 两个 word 怎样造出 typed nil，以及接口、泛型和反射各自的最佳边界。
+            <a href="../abstraction-boundaries/">第五篇</a>把值为 <code>nil</code> 的 <code>*fetchProblem</code> 赋给 <code>error</code>，观察动态类型对 <code>err == nil</code> 的影响。
           </p>
 
           <h2 id="sources">参考源码与文档</h2>

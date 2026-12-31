@@ -54,14 +54,13 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第九篇</p>
           <h1 class="long-title">升级 Go 时分开验证工具链和语言版本</h1>
           <p class="lead">
-            把 CI 镜像换成新版 Go、调高 <code>go.mod</code> 里的版本号、顺手用上几个新标准库 API——表面看像一次动作，背后其实拨动了三个互相独立的开关。
-            从循环里保存的三个闭包起步，我们把工具链、语言版本和兼容窗口彻底拆开，再把 Go 1.18–1.27 的关键变化放回 <code>fetchd</code> 的请求路径里做验收。
+            同一个 Go 1.27.3 编译器，同一段循环，只把 <code>go.mod</code> 中的 <code>go 1.21</code> 改成 <code>go 1.22</code>，三个闭包的返回值就从 <code>[3 3 3]</code> 变成了 <code>[1 2 3]</code>。
           </p>
           <div class="meta-line"><span>Go 1.18–1.27</span><span>稳定版 · Go 1.27.5</span><span>候选版 · Go 1.28rc1</span><span>versionlab</span></div>
           <figure class="hero-image"><img src="../assets/version-evolution-cover.png" alt="Go 升级路线：从工具链与 go.mod 走向程序行为验证" /></figure>
         </section>
         <section class="article-body">
-          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>拆清工具链、模块 <code>go</code> 行与 <code>GODEBUG</code> 各自控制什么；避开循环变量和 Timer 兼容窗口的升级坑；把一次大版本升级拆成三步可独立验收的变更。</p></div>
+          <div class="reading-contract"><p>升级 <code>fetchd</code> 时，先固定 <code>go.mod</code>，换工具链观察两个 HTTP/2 流都被占用时第三条 GET 在哪里等待。再调高语言版本，检查哪些写法能通过编译。最后换用新的请求解析 API，验证坏参数能否让整批请求返回 400。</p></div>
 
           <div class="evidence-note">
             <p>
@@ -71,7 +70,7 @@
 
           <h2>一、同一个编译器，三个闭包为什么吐出不同结果</h2>
           <p>
-            写一段不含 goroutine 的小代码，把循环变量语义和调度顺序彻底隔开：循环里存三个闭包，循环结束后再依次调用。
+            在循环里保存三个闭包，等循环结束再依次调用。整个过程都在同一个 goroutine 里，调用次序固定。
           </p>
           <pre><code class="language-go">var reads []func() int
 for _, v := range []int{1, 2, 3} {
@@ -81,12 +80,10 @@ for _, read := range reads {
     fmt.Println(read())
 }</code></pre>
           <p>
-            旧规则下整个循环共用同一个变量 <code>v</code>，循环结束时它的值是 3，三个闭包全吐出 3；
-            Go 1.22 起，每轮迭代各自新建一个 <code>v</code>，三个闭包依次吐出 1、2、3。
+            按 Go 1.21 的语言规则，三次迭代给同一个 <code>v</code> 赋值，调用闭包时它的值已经是 3。按 Go 1.22 的规则，<code>:=</code> 每轮声明一个新的 <code>v</code>，三个闭包依次读到 1、2、3。
           </p>
           <p>
-            关键在于：用同一个 Go 1.27.3 编译器分别编译声明 <code>go 1.21</code> 和 <code>go 1.22</code> 的两个模块，
-            <a href="https://github.com/Rememorio/blog/tree/main/go-runtime/examples/versionlab">versionlab</a> 会当场跑出两种结果：
+            <a href="https://github.com/Rememorio/blog/tree/main/go-runtime/examples/versionlab">versionlab</a> 把这段循环写入临时模块，依次把 <code>go</code> 行设为 <code>1.21</code> 和 <code>1.22</code>，两次都调用构建实验程序的那套工具链。
           </p>
           <pre><code class="language-text">循环内用 := 声明 v 的闭包：
 go 1.21 → [3 3 3]
@@ -97,7 +94,7 @@ go 1.22 → [1 2 3]
 
           <h2 id="versions">二、一次构建由三个独立开关控制</h2>
           <p>
-            升级 Go 时，先分清手头到底动了哪一个开关：<strong>实际工具链</strong>提供编译器、链接器、runtime 和标准库代码；<strong>模块/文件语言版本</strong>决定编译器按哪一代语法和语义解释源码；<strong>兼容默认（<code>GODEBUG</code>）</strong>在过渡窗口内决定部分标准库与运行时行为是否保留旧表现。
+            <strong>工具链</strong>提供编译器、链接器、runtime 和标准库。编译器按<strong>模块或文件的语言版本</strong>解释源码。部分标准库和 runtime 行为在过渡期内还可以用 <code>GODEBUG</code> 切换。
           </p>
           <figure class="figure"><img src="../assets/version-controls.png" alt="同一次 Go 构建的三个控制位置：实际工具链提供实现，模块及文件版本决定语言语义，主模块或工作区版本和显式 GODEBUG 决定部分兼容行为" /></figure>
           <pre><code class="language-go">module example.com/version-demo
@@ -111,13 +108,13 @@ toolchain go1.27.3</code></pre>
           <div class="table-wrap"><table><thead><tr><th>改动的开关</th><th>直接影响</th><th>需要记住的边界</th></tr></thead><tbody>
             <tr><td>实际构建工具链</td><td>编译器、runtime、标准库实现与可用能力</td><td>旧模块源码仍按各自的 <code>go</code> 行解释</td></tr>
             <tr><td>模块 <code>go</code> 行</td><td>最低版本门槛、本模块语言版本；主模块参与兼容默认</td><td>第三方依赖保持各自的语言版本</td></tr>
-            <tr><td><code>GODEBUG</code> / <code>godebug</code></td><td>文档列出的过渡期兼容行为</td><td>兼容开关有退场版本，到期即移除</td></tr>
+            <tr><td><code>GODEBUG</code> / <code>godebug</code></td><td>文档列出的过渡期兼容行为</td><td>核对目标工具链是否仍支持该设置</td></tr>
             <tr><td><code>GOEXPERIMENT</code></td><td>开启或回退构建期实验特性</td><td>实验接口随版本演进，无长期兼容承诺</td></tr>
           </tbody></table></div>
 
           <h2 id="loops">三、Go 1.22 循环变量的真实边界</h2>
           <p>
-            <a href="https://go.dev/ref/spec#For_statements">规范</a>划得很清楚：只有循环头里用 <code>:=</code> 新声明的变量才逐轮独立（三段式 <code>for i := 0; i &lt; 3; i++</code> 同样如此，每轮执行 <code>post</code> 前建新变量并继承上一轮当前值）。
+            按 Go 1.22 的<a href="https://go.dev/ref/spec#For_statements">规范</a>，循环头里用 <code>:=</code> 声明的变量逐轮独立。三段式 <code>for i := 0; i &lt; 3; i++</code> 每次进入下一轮前，先用当前 <code>i</code> 的值初始化新变量，再对它执行 <code>i++</code>。
             如果变量在外部提前声明、循环里用 <code>=</code> 赋值，各轮照样共享外部变量——编译器源码 <a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/cmd/compile/internal/noder/writer.go#L1650-L1667">writer.go</a> 会同时检查文件语言版本与变量声明方式。
           </p>
           <pre><code class="language-go">var v int
@@ -128,7 +125,10 @@ for _, v = range []int{1, 2, 3} {
 // 循环结束后调用 reads：依然输出 3、3、3</code></pre>
           <figure class="figure"><img src="../assets/loopvar-ownership.png" alt="同一工具链下，go 1.21 模块的三个闭包读取同一个 v=3；go 1.22 模块中 := 使各闭包分别读取 v1=1、v2=2、v3=3；变量独立后底层数据仍可能共享" /></figure>
           <p>
-            还要记得第二篇的值语义：<code>for _, v := range jobs</code> 里，<code>v</code> 每轮拿到的是元素的值拷贝，改 <code>&amp;v</code> 动不到原切片，原地修改元素仍要写 <code>jobs[i].Attempts++</code>；而当元素里自带切片、map 或指针时，每轮新建的变量依然指向同一块底层数据，并发读写照旧要加锁。
+            <code>for _, v := range jobs</code> 把 <code>Job</code> 的值复制给 <code>v</code>。通过 <code>&amp;v</code> 改的是副本的 <code>Attempts</code>，要改原元素就写 <code>jobs[i].Attempts++</code>。
+          </p>
+          <p>
+            复制切片、map 或指针会保留原来的共享关系。<code>versionlab</code> 里三个切片都来自 <code>shared</code>，所以写入 <code>rows[0][0] = 99</code> 后，三行的首元素都是 99。多个 goroutine 并发读写同一元素时仍需同步。
           </p>
           <pre><code class="language-go">type Job struct{ Attempts int }
 jobs := []Job{{Attempts: 1}, {Attempts: 2}}
@@ -158,24 +158,24 @@ for i := range jobs {
             <tr><td><a href="https://go.dev/doc/go1.27">1.27</a></td><td>泛型方法；移除旧 Timer 模式；HTTP/1 提前关有界排空；尺寸专用分配默认启用</td><td>清理废弃 <code>asynctimerchan</code> 配置，重测复用率与分配</td></tr>
           </tbody></table></div>
           <p>
-            留神几处容易记混的上线版本：函数迭代器在 1.23 正式可用、泛型类型别名在 1.24 完整支持、<code>synctest</code> 与 <a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/api/go1.25.txt#L85"><code>reflect.TypeAssert</code></a> 在 1.25 正式落地、Green Tea GC 在 1.26 默认开启。
-            Go 1.27 的泛型方法允许普通类型的方法自带类型参数，同时明确约束：<strong>接口方法不能声明类型参数，泛型方法也不能用来满足接口方法</strong>。
+            第五篇用到的 <a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/api/go1.25.txt#L85"><code>reflect.TypeAssert</code></a> 是 Go 1.25 加入的泛型函数。
+            从 Go 1.27 起，具体类型的<strong>方法</strong>也能声明自己的类型参数。接口方法不能声明类型参数，泛型方法也不能用来实现接口方法。
           </p>
 
           <h2 id="timers">五、从 Timer 看懂兼容窗口怎么开、怎么关</h2>
           <p>
             Go 1.22 及以前，<code>time.Timer</code> 的通道有 1 格缓冲，<code>Stop</code> 或 <code>Reset</code> 之后仍可能读到调用前塞进去的旧信号。
-            <a href="https://go.dev/doc/go1.23#timer-changes">Go 1.23</a> 把基于通道的 Timer 和 Ticker 改成同步行为：<code>Stop</code> 或 <code>Reset</code> 返回后再也不会收到过期旧值，失去引用的计时器也能直接被 GC 回收。
+            <a href="https://go.dev/doc/go1.23#timer-changes">Go 1.23</a> 引入了基于通道的 Timer 和 Ticker 的同步模式。在这个模式下，<code>Stop</code> 或 <code>Reset</code> 返回后，后续接收不会读到调用前的旧值。GC 也能回收已经失去引用的计时器。
           </p>
           <figure class="figure"><img src="../assets/timer-version-boundary.png" alt="Timer 兼容窗口：Go 1.23 至 1.26 按主模块 go 版本与 GODEBUG 选择旧异步或新同步语义；1.27 移除旧路径，只保留同步 timer channel" /></figure>
           <div class="table-wrap"><table><thead><tr><th>构建工具链</th><th>Timer 通道行为由谁决定</th><th>升级动作</th></tr></thead><tbody>
             <tr><td>1.22 及更早</td><td>旧 1 格缓冲实现</td><td>审计 Stop/Reset 与排空逻辑</td></tr>
-            <tr><td>1.23–1.26</td><td>默认随主模块 <code>go</code> 行切换；<code>GODEBUG=asynctimerchan=0/1</code> 可显式指定</td><td>双模式跑测试，清掉依赖旧缓冲与延迟的脆弱断言</td></tr>
+            <tr><td>1.23–1.26</td><td>主模块声明 <code>go 1.23</code> 或更高版本时默认同步。<code>GODEBUG=asynctimerchan=0</code> 选同步模式，<code>1</code> 选旧模式</td><td>两种模式都跑一遍，检查依赖旧缓冲和时序的断言</td></tr>
             <tr><td>1.27 起</td><td>旧模式已永久移除，始终同步</td><td>删除 <code>go.mod</code> / <code>//go:debug</code> 中废弃的 <code>asynctimerchan</code></td></tr>
           </tbody></table></div>
           <p>
-            到了 <a href="https://go.dev/doc/go1.27#runtime">Go 1.27</a>，<code>asynctimerchan</code> 彻底退出历史（见 <a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/internal/godebugs/table.go#L85-L111">godebugs/table.go</a>）：在 <code>go.mod</code> 或 <code>//go:debug</code> 里继续写它直接构建报错，环境变量保留也毫无作用。每个兼容开关都要配好退出计划。
-            写超时测试时，按 <a href="https://go.dev/wiki/Go123Timer">官方迁移指南</a> 扔掉 <code>len(t.C)</code> 和“极短 timer 晚于就绪 channel”的赌运写法，改用 <a href="https://pkg.go.dev/testing/synctest"><code>testing/synctest</code></a> 的虚拟时钟和持久阻塞等待（<code>synctest.Wait</code> 负责把其他协程等到持久阻塞，虚时钟在全气泡阻塞后推进）。
+            <a href="https://go.dev/doc/go1.27#runtime">Go 1.27</a> 从 <a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/internal/godebugs/table.go#L85-L111">godebugs/table.go</a> 移除了 <code>asynctimerchan</code>。在 <code>go.mod</code> 或 <code>//go:debug</code> 里声明它会导致构建失败，在 <code>GODEBUG</code> 环境变量里设置它则没有效果。
+            按<a href="https://go.dev/wiki/Go123Timer">迁移指南</a>，用非阻塞接收检查计时器是否已触发。<code>len(t.C)</code> 在新模式下总是 0。极短的定时器和另一个就绪的 channel 都可能被 <code>select</code> 选中。用 <a href="https://pkg.go.dev/testing/synctest"><code>testing/synctest</code></a> 测超时时，<code>synctest.Wait</code> 等其他 goroutine 都进入持久阻塞。测试气泡里所有 goroutine 都持久阻塞后，虚拟时钟才会推进。
           </p>
 
           <h2>六、底层变快后，哪些基本盘保持不变</h2>
@@ -184,10 +184,10 @@ for i := range jobs {
               从 <a href="https://go.dev/doc/go1.25#runtime">Go 1.25</a> 起，Linux 上默认的 <code>GOMAXPROCS</code> 会考虑 cgroup CPU 限额。主模块 <code>go ≤ 1.24</code> 保留旧默认，手动设置会关闭自动更新。<a href="../escape-allocation-gc/"><code>GOMEMLIMIT</code></a> 给 Go 管理的堆、栈和运行时元数据等设软上限，容器还要给 C 库和显式映射留出空间。
             </li>
             <li>
-              <strong>Swiss map、Green Tea GC 与专用分配提速不改规则：</strong>1.24 的 Swiss map、1.26 默认的 Green Tea GC 和 1.27 的尺寸专用分配都能改善吞吐或局部性，但 map 依然无序、并发写依然要同步、<code>new(expr)</code> 上不上堆依然由逃逸分析决定。用自己服务的真实负载重测才算数。
+              用同一份负载比较 Swiss map、Green Tea GC 和尺寸专用分配对吞吐和延迟的影响。map 的遍历顺序没有保证，并发写入需要同步。判断 <code>new(expr)</code> 是否在堆上分配，可以对照逃逸分析和每次操作的分配次数。
             </li>
             <li>
-              <strong>Go 1.27.3 的 HTTP/1 排空仍要靠事件证明回池：</strong><a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/net/http/transport.go#L2417-L2447">稳定版排空实现</a>设了 256 KiB 和 50ms 预算，且<a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/net/http/transport.go#L2616-L2643">入口分支</a>核对声明的 <code>ContentLength</code>，先把 <code>Close</code> 放行返回再在后台排空。线上看复用率变化继续以 <code>httptrace</code> 为准。
+              Go 1.27.3 的 HTTP/1 <a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/net/http/transport.go#L2417-L2447">后台排空</a>限时 50 ms，读取上限为 256 KiB 加 1 字节。多出的 1 字节用来判断响应是否超出排空预算。<a href="https://github.com/golang/go/blob/2aae1000ea1d4b28923b96db28acf4e3b99d6aff/src/net/http/transport.go#L2616-L2643">入口分支</a>先检查声明的 <code>ContentLength</code>。<code>Close</code> 可以先于排空返回，线上统计复用率要看 <code>httptrace</code> 的 <code>GotConnInfo.Reused</code>。
             </li>
           </ul>
 

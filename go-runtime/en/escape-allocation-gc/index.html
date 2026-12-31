@@ -55,8 +55,7 @@
           <p class="eyebrow">Go from Request to Production · Chapter VII</p>
           <h1 class="long-title">Measuring Heap Allocation Rate and Live Heap Size</h1>
           <p class="lead">
-            A scratch value discarded at function return needs a very different lifetime from a result returned, sent over a channel, or stored for later.
-            The compiler chooses stack or heap from that lifetime proof. Focus on three numbers that actually move production latency: allocation rate, live heap size, and GC work charged to request goroutines.
+            In the lab, computing a checksum from a local <code>fetchResult</code> costs zero heap allocations per call. Returning its address and storing it in a global variable costs one. How many of the newly allocated bytes survive the next GC?
           </p>
           <div class="meta-line"><span>Source: Go development snapshot</span><span>Route: escape graph → mallocgc / mcache → pacer / assist</span><span>Lab: memory_lab_test.go</span></div>
           <figure class="hero-image figure">
@@ -66,8 +65,6 @@
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a clean separation between escape reasons, allocation rate, and live heap—followed by the exact source behind escape graphs, per-P <code>mcache</code>, hybrid write barriers, and GC mark assists.</p></div>
-
           <div class="evidence-note">
             <p>
               <strong>Source baseline:</strong> verified against <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go snapshot <code>f043823a</code></a> in <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go">escape.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go">malloc.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go">mgc.go</a>, and <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go">mgcpacer.go</a>; slice field-address handling uses <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b"><code>553df30b</code></a> (2026-10-22). Metrics and tuning docs: <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a> and the <a href="https://go.dev/doc/gc-guide">GC Guide</a>.
@@ -76,8 +73,7 @@
 
           <h2>1. Separate Three Memory Signals</h2>
           <p>
-            In <code>fetchd</code>, a local struct discarded when the function returns stays cheaply on the goroutine's stack.
-            Once a value's address is returned, sent across a channel, or kept in a longer-lived slice, heap placement keeps its memory valid past the stack frame.
+            Suppose the request rate doubles. At the same number of bytes allocated per request, the allocation rate doubles too. If the extra objects are short-lived, the live heap after GC may barely change.
           </p>
           <p>
             Watch three separate metrics in production: <strong>allocation rate</strong> (new bytes per second), <strong>live heap</strong> (bytes surviving each GC cycle), and <strong>latency cost</strong> (GC work charged directly to serving goroutines).
@@ -89,16 +85,16 @@
               <tr><td>Why did it escape?</td><td><code>-gcflags='-m=2'</code> and retaining references</td><td>Whether the function is on a hot path</td></tr>
               <tr><td>How much does one path allocate?</td><td><code>Benchmark</code> + <code>-benchmem</code></td><td>Production retention distribution</td></tr>
               <tr><td>Who keeps the heap large?</td><td>Heap profile (in-use view)</td><td>Transient allocation traffic</td></tr>
-              <tr><td>Who generates the most garbage?</td><td>Allocs profile (cumulative view)</td><td>Whether live heap grows over time</td></tr>
+              <tr><td>Which sites have allocated the most bytes?</td><td>Allocs profile (cumulative view)</td><td>Take window deltas and compare them with live heap size</td></tr>
               <tr><td>Is GC hurting P99?</td><td>Metrics, <code>gctrace</code>, execution trace</td><td>Which goroutines hit mark assist</td></tr>
             </tbody>
           </table></div>
 
           <h2 id="escape">2. Escape Analysis Enforces Two Invariants</h2>
           <p>
-            The compiler's escape pass enforces two rules written straight into its source comment:
-            <strong>pointers to stack objects can never be stored on the heap, and pointers can never outlive the stack object they point to.</strong>
-            When the compiler proves an address stays within its frame, even <code>new(T)</code> stays on the stack; when a plain local's address escapes, it allocates on the heap.
+            The compiler chooses where to store an object. Its escape analysis enforces two invariants.
+            <strong>Pointers to stack objects cannot be stored on the heap, and pointers cannot outlive the stack objects they refer to.</strong>
+            Even <code>new(T)</code> can allocate on the stack. Both functions below disable inlining. The test saves the pointer returned by <code>escapingResult</code> in a global variable, so its target must outlive the function call.
           </p>
 
           <pre><code class="language-go">//go:noinline
@@ -132,7 +128,7 @@ func escapingResult() *fetchResult {
 
           <h3>2.2 Preallocating slices cuts repeated backing-array copies</h3>
           <p>
-            Appending 64 results to a nil slice in <code>fetchd</code> triggers multiple <code>growslice</code> allocations and element copies. Sizing the slice up front from a trusted bound allocates once:
+            <code>fetchd</code> accepts up to eight URLs per batch and preallocates the result slice using the validated <code>len(targets)</code>. The benchmark uses 64 items to compare repeated <code>append</code> calls on a nil slice with preallocation. The two sketches use <code>N</code> for the item number. The test stores that number in <code>Bytes</code> and sets <code>Status</code> to 200.
           </p>
 
           <pre><code class="language-go">// Incremental growth: repeated array migrations
@@ -170,7 +166,7 @@ unpreallocated append triggers 7 backing-array allocations
   → routed by size: zero / tiny noscan / small per-P mcache / large mheap
   → cumulative bytes push closer to the next GC heap goal</code></pre>
           <p>
-            <code>growslice</code> decides why the application asks for more memory; <code>mallocgc</code> decides where the runtime finds it. Raising <code>GOGC</code> spaces out collections while leaving those seven array copies intact.
+            Preallocation saved six allocations in this run, bringing the total from seven to one. When capacity runs out, <code>growslice</code> requests a new array from <code>mallocgc</code> and copies existing elements. Raising <code>GOGC</code> can delay a collection, but the slice still grows at the same capacity boundaries.
           </p>
           <p>
             <code>mallocgc</code> splits requests by size and pointer shape: zero-size requests return shared <code>zerobase</code>; pointer-free objects under 16 B pack into 16 B <code>tiny</code> blocks; small objects up to ~32 KiB draw from the current P's lock-free <code>mcache</code> partitioned by size class and scan/noscan; large objects allocate whole pages directly from <code>mheap</code>.
@@ -188,7 +184,7 @@ if gcBlackenEnabled != 0 {
 
           <h3>3.1 Why small allocations stay fast: lock-free <code>mcache</code> slots</h3>
           <p>
-            Each P holds a private <code>mcache</code> of pre-carved <code>mspan</code>s. <code>nextFreeFast</code> finds the next free slot with one <code>TrailingZeros64</code> instruction on <code>allocCache</code> and returns the address with zero locks.
+            Each P has a private <code>mcache</code> of spans. <code>nextFreeFast</code> uses <code>TrailingZeros64</code> on the <code>allocCache</code> bitmap to find a free slot and compute its address without locking.
             Only when a span fills up does <code>mcache.nextFree</code> call <code>refill</code> to swap spans with <code>mcentral</code> (running non-preemptibly so the goroutine stays on the same P's cache).
           </p>
 
@@ -237,9 +233,7 @@ if gcBlackenEnabled != 0 {
 
           <h3>4.2 Fast allocation triggers mutator mark assists</h3>
           <p>
-            Background mark workers target roughly 25% CPU. When request goroutines allocate faster than background marking keeps up, <code>mallocgc</code> deducts assist credit via <code>deductAssistCredit</code>.
-            Once a goroutine's balance goes negative, <code>gcAssistAlloc</code> borrows global background credit if available; otherwise the <strong>serving goroutine pauses application work to scan heap objects itself</strong> until its debt clears.
-            That explains why P99 can spike even when STW pauses stay sub-millisecond: check execution traces for <code>GC Assist</code> bands.
+            Background marking targets roughly 25% of CPU capacity by default. During concurrent marking, <code>mallocgc</code> calls <code>deductAssistCredit</code> to charge the allocating goroutine by byte. If its balance turns negative, <code>gcAssistAlloc</code> first draws on surplus background credit. If that falls short, the request goroutine may pause its work to help mark objects. Even with sub-millisecond STW pauses, compare <code>GC Assist</code> intervals on that goroutine with the slow request in an execution trace.
           </p>
 
           <pre><code class="language-text">request goroutine allocates
@@ -256,12 +250,12 @@ if gcBlackenEnabled != 0 {
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Control</th><th>Tradeoff</th><th>Pitfall to avoid</th></tr></thead>
+            <thead><tr><th>Control</th><th>Tradeoff</th><th>What to check</th></tr></thead>
             <tbody>
-              <tr><td>Lower <code>GOGC</code></td><td>Smaller heap, higher GC CPU</td><td>Expecting it to shrink application allocation rate</td></tr>
-              <tr><td>Higher <code>GOGC</code></td><td>Larger heap, fewer GC cycles</td><td>Ignoring burst OOM headroom</td></tr>
-              <tr><td><code>GOMEMLIMIT</code></td><td>Defends a soft memory ceiling</td><td>Setting it equal to the container cap with zero headroom for C/mmap/OS</td></tr>
-              <tr><td>Both combined</td><td>The tighter goal governs</td><td>Assuming <code>GOGC</code> stops acting once a limit exists</td></tr>
+              <tr><td>Lower <code>GOGC</code></td><td>Smaller heap target, typically more GC cycles</td><td>Compare GC CPU with bytes allocated per request, which depend on the application code</td></tr>
+              <tr><td>Raise <code>GOGC</code></td><td>Larger heap target, typically fewer GC cycles</td><td>Measure headroom under the container limit at peak load</td></tr>
+              <tr><td>Set <code>GOMEMLIMIT</code></td><td>More aggressive collection near the soft limit</td><td>Allow for C libraries, explicit mappings and the page cache in the container budget</td></tr>
+              <tr><td>Use both</td><td>The smaller heap target governs</td><td>With room below the memory limit, <code>GOGC</code> can still determine the heap target</td></tr>
             </tbody>
           </table></div>
 
@@ -310,15 +304,14 @@ go vet ./...</code></pre>
             <li><strong>Explain flows with <code>-m=2</code>, prioritize fixes with <code>-benchmem</code>.</strong></li>
             <li><strong>Preallocate slices from credible bounds</strong> to cut <code>growslice</code> copies without trusting unbounded input.</li>
             <li><strong>Track both bytes/op and allocs/op.</strong> Trimming large copies often beats micro-optimizing single allocations.</li>
-            <li><strong>Dashboard allocation rate and live heap side by side.</strong> Rate drives GC CPU; live heap sets the memory floor.</li>
+            <li><strong>Track allocation rate and live heap separately.</strong> Divide the change in cumulative allocated bytes by the sampling interval, then compare it with live bytes at the last GC.</li>
             <li><strong>Include <code>GC Assist</code> in P99 investigations</strong> via short execution traces.</li>
             <li><strong>Load-test <code>GOGC</code> and <code>GOMEMLIMIT</code> with real headroom</strong> for container RSS, cgo, and traffic spikes.</li>
             <li><strong>Keep code independent of allocator internals</strong> such as size classes, tiny packing, and specialized stubs.</li>
           </ol>
 
           <p>
-            Summary: <strong>escape analysis follows lifetimes, allocation rate drives collection work, and live heap sets the scan floor.</strong>
-            <a href="../transport-http2-diagnostics/">Chapter VIII</a> sends our request back out over the network—connection pooling, HTTP/2 stream flow control, and joint production diagnosis.
+            <a href="../transport-http2-diagnostics/">Chapter VIII</a> compares <code>httptrace</code> events with server logs to locate the wait for a third HTTP/2 request.
           </p>
 
           <h2 id="sources">Source and Documentation Map</h2>

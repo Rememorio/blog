@@ -55,8 +55,7 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第七篇</p>
           <h1 class="long-title">分开测量堆分配速率和 GC 后的存活量</h1>
           <p class="lead">
-            只在当前函数里算完就丢的值，和要返回出去、发给别的 goroutine 或长期留存的值，寿命完全不同。
-            编译器据此决定把它留在栈上还是放到堆上。对象在堆上本身是正常机制；线上真正该盯紧的，是每秒分配有多快、多少对象长驻不走，以及 GC 是否拖慢了请求。
+            同一个 <code>fetchResult</code>，只在函数里用它算校验和，实验测到每次调用 0 次堆分配。把它的地址返回给调用方并保存在全局变量里，变成每次 1 次。多分配的字节到下轮 GC 时还剩多少？
           </p>
           <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：escape graph → mallocgc / mcache → pacer / assist</span><span>实验：memory_lab_test.go</span></div>
           <figure class="hero-image figure">
@@ -66,8 +65,6 @@
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>把“为什么进堆”“每秒造了多少对象”“GC 时还剩多少活对象”三件事拆开；再沿着逃逸图、每 P 的 <code>mcache</code> 分配快路径和并发 GC 写屏障/辅助标记读通整条内存链路。</p></div>
-
           <div class="evidence-note">
             <p>
               <strong>源码基线：</strong>核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 快照 <code>f043823a</code></a> 的 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go">escape.go</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/malloc.go">malloc.go</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgc.go">mgc.go</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/mgcpacer.go">mgcpacer.go</a>；切片元素字段取址修复核对自 <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b"><code>553df30b</code></a>（2026-10-22）。观测接口参照 <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a> 与 <a href="https://go.dev/doc/gc-guide">GC 指南</a>。
@@ -76,8 +73,7 @@
 
           <h2>一、拆清内存问题的三个指标</h2>
           <p>
-            在 <code>fetchd</code> 里，只在函数内部用完即弃的局部变量，编译器会优先放进当前协程的栈里，函数一返回瞬间回收。
-            一旦要把指针返回出去、发进 channel 或塞进更长寿的切片，这个值必须活得比当前栈帧更久，编译器就会把它分配到堆上。
+            假设服务每秒处理的请求翻了一倍。即使每次请求分配的字节数没变，每秒的分配量也会翻倍。若新增对象很快就能回收，GC 后的存活量可能变化很小。
           </p>
           <p>
             排查内存压力时，把三组数字分开看：<strong>分配速率</strong>（每秒造了多少新字节）、<strong>存活堆</strong>（每轮 GC 后还留着多少正在用的数据）和<strong>延迟开销</strong>（GC 标记和清扫抢走了请求多少 CPU）。
@@ -89,16 +85,16 @@
               <tr><td>变量为什么进了堆</td><td><code>-gcflags='-m=2'</code> 与引用去向</td><td>是否落在高 QPS 热路径上</td></tr>
               <tr><td>单段代码分配多少</td><td><code>Benchmark</code> + <code>-benchmem</code></td><td>线上真实请求的存活分布</td></tr>
               <tr><td>谁常驻占着内存</td><td>heap profile（当前存活视图）</td><td>瞬时分配流量有多大</td></tr>
-              <tr><td>谁每秒造出最多垃圾</td><td>allocs profile（累计分配视图）</td><td>对象回收后是否真存在泄漏</td></tr>
+              <tr><td>哪些位置累计分配最多</td><td>allocs profile（累计分配视图）</td><td>按时间窗取差值，再对照存活量</td></tr>
               <tr><td>GC 是否拖慢了 P99</td><td>metrics、<code>gctrace</code>、execution trace</td><td>具体是哪段代码触发了辅助标记</td></tr>
             </tbody>
           </table></div>
 
           <h2 id="escape">二、逃逸分析只守两条铁律</h2>
           <p>
-            Go 语言本身不规定哪种写法放栈或放堆；决定权在编译器的逃逸分析。源码顶部直接写明了它必须守住的两条铁律：
-            <strong>指向栈对象的指针不可存入堆中；指针的寿命不可长于它指向的栈对象。</strong>
-            只要能证明地址不出当前栈帧，哪怕写 <code>new(T)</code> 也能留在栈上；反过来，普通局部变量只要把地址返回出去或放进长寿对象，就会移到堆上。
+            编译器决定对象的存储位置。逃逸分析要满足两个条件。
+            <strong>指向栈对象的指针不能存入堆中，指针的寿命也不能长于它指向的栈对象。</strong>
+            <code>new(T)</code> 创建的对象也可能留在栈上。下面两个函数都禁止内联。测试把 <code>escapingResult</code> 返回的指针写入全局变量，所指对象需要在函数返回后继续存活。
           </p>
 
           <pre><code class="language-go">//go:noinline
@@ -132,8 +128,7 @@ func escapingResult() *fetchResult {
 
           <h3>2.2 切片预分配省掉的是反复搬家</h3>
           <p>
-            在 <code>fetchd</code> 聚合响应时，从空切片一路 <code>append</code> 64 个元素会多次撞上容量上限，反复触发 <code>growslice</code> 申新数组、搬旧数据。
-            预先按已知上限执行 <code>make([]fetchResult, 0, count)</code>，一次拿够底层数组：
+            <code>fetchd</code> 每批最多接收 8 个网址，按校验后的 <code>len(targets)</code> 预分配结果切片。实验把一批放大到 64 项，对比从空切片逐次 <code>append</code> 和一次分配足够容量的做法。下面两段分别示意这两种写法，<code>N</code> 表示序号，配套测试把序号写入 <code>Bytes</code>，<code>Status</code> 固定为 200。
           </p>
 
           <pre><code class="language-go">// 按需扩容：反复迁移底层数组
@@ -149,7 +144,7 @@ for i := 0; i &lt; count; i++ {
 }</code></pre>
 
           <p>
-            用 <code>f043823a</code> 快照跑 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/memory_lab_test.go">memory_lab_test.go</a> 聚齐 64 个结果：按需增长稳定消耗 <strong>7 allocs/op、约 9.1 KiB/op</strong>，预分配直接降到 <strong>1 alloc/op、约 4.8 KiB/op</strong>；返回指针为 1 alloc/op（64 B），只算校验和的值函数为 0 allocs/op。
+            用 <code>f043823a</code> 快照跑 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/memory_lab_test.go">memory_lab_test.go</a> 聚齐 64 个结果：按需增长测得 <strong>7 allocs/op、约 9.1 KiB/op</strong>，预分配直接降到 <strong>1 alloc/op、约 4.8 KiB/op</strong>；返回指针为 1 alloc/op（64 B），只算校验和的值函数为 0 allocs/op。
             预分配要以可信上界为准——拿外部未校验的大整数直接 <code>make</code> 反而会凭空撑爆内存。
           </p>
 
@@ -160,7 +155,7 @@ for i := 0; i &lt; count; i++ {
                 <strong>常量闭包消除捕获：</strong>当闭包按值捕获编译期常量（如 <code>n := 42; return func() int { return n }</code>），<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/cmd/compile/internal/escape/escape.go#L303-L410"><code>rewriteClosureVarsWithLiterals</code></a> 会把它改写成闭包体内的局部变量；若所有捕获清空，调用就能直接使用静态函数入口。
               </li>
               <li>
-                <strong>返回元素字段指针必须让底层数组上堆：</strong>编译器有一遍 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L7-L70">局部切片栈优化</a>（先用栈存底层数组，对外发布时再 <code>move2heap</code>）。但如果函数返回 <code>&amp;results[0].Bytes</code> 或内嵌数组元素 <code>&amp;s[i].field[j]</code>，旧切片头之外已经有了内部指针。<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L337-L368">快照 <code>553df30b</code></a> 沿结构体字段和数组下标追溯引用源，遇到这类取址就停止栈优化并直接上堆；回归测试见 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/test/fixedbugs/issue81612.go#L14-L125">issue81612.go</a>。
+                <strong>取址对切片栈优化的影响。</strong>编译器有一遍 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L7-L70">局部切片栈优化</a>（先用栈存底层数组，对外发布时再 <code>move2heap</code>）。但如果函数返回 <code>&amp;results[0].Bytes</code> 或内嵌数组元素 <code>&amp;s[i].field[j]</code>，旧切片头之外已经有了内部指针。<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/cmd/compile/internal/slice/slice.go#L337-L368">快照 <code>553df30b</code></a> 沿结构体字段和数组下标追溯引用源，遇到这类取址就停止栈优化并直接上堆；回归测试见 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/test/fixedbugs/issue81612.go#L14-L125">issue81612.go</a>。
               </li>
             </ul>
           </details>
@@ -172,8 +167,7 @@ for i := 0; i &lt; count; i++ {
   → 按尺寸分流：零大小 / tiny 无指针 / 小对象 mcache / 大对象 mheap
   → 累计分配字节不断推近下一次 GC 触发线</code></pre>
           <p>
-            <code>growslice</code> 回答“业务为什么又来要内存”，<code>mallocgc</code> 回答“runtime 从哪块地盘切内存”。
-            调高 <code>GOGC</code> 可以推迟下一轮 GC，消除不了这 7 次多余的数组申请和搬运。
+            本次实验里，预分配让分配次数从 7 次降到 1 次，省了 6 次。容量不足时 <code>growslice</code> 要向 <code>mallocgc</code> 申请新数组并搬移已有元素。调高 <code>GOGC</code> 可以推迟回收，切片仍会按原来的容量扩容。
           </p>
           <p>
             <code>mallocgc</code> 先按尺寸和是否含指针分四条路：0 字节直接返回共享的 <code>zerobase</code>；小于 16 B 且不含指针的迷你对象拼进 16 B 的 <code>tiny</code> 块；32 KiB 以下的小对象按尺寸档位（size class）和是否需 GC 扫描（scan/noscan）进当前 P 的私有缓存 <code>mcache</code>；超过 32 KiB 的大对象直接向全局 <code>mheap</code> 申请内存页。
@@ -192,7 +186,7 @@ if gcBlackenEnabled != 0 {
           <h3>3.1 为什么小对象分配快：当前 P 的 <code>mcache</code> 零锁取槽</h3>
           <p>
             每个 P 随身带着一份私有 <code>mcache</code>，里面按尺寸档位放着预切好的 <code>mspan</code>。
-            <code>nextFreeFast</code> 用一条 CPU 指令 <code>TrailingZeros64</code> 扫 <code>allocCache</code> 位图，找到第一个空闲槽位直接算出地址返回，全程无锁。
+            <code>nextFreeFast</code> 用 <code>TrailingZeros64</code> 查 <code>allocCache</code> 位图，找到空闲槽后直接算出地址，无需加锁。
             只有当前 <code>mspan</code> 用光了，<code>mcache.nextFree</code> 才调 <code>refill</code> 去 <code>mcentral</code> 换一块带空位的新 span（整个过程禁止抢占，防止 goroutine 中途切到别的 P 拿错缓存）。
           </p>
 
@@ -220,7 +214,7 @@ if gcBlackenEnabled != 0 {
             Go 用三色记录盘点进度：<strong>白色</strong>表示还没查到，<strong>灰色</strong>表示已找到但还没查完它指向谁，<strong>黑色</strong>表示自身和出边全部查清。
           </p>
           <p>
-            整轮 GC 夹在两次极短的全局暂停（STW）之间：第一次短暂停开启 <code>_GCmark</code>、打开写屏障并唤醒后台标记协程；接着业务协程恢复运行，与标记器并发干活；全图标完后做第二次短暂停进入 <code>_GCmarktermination</code> 收尾记账，再回到 <code>_GCoff</code> 关掉写屏障，把清扫留给后台慢慢做。
+            并发标记夹在两次短暂的全局暂停（STW）之间：第一次短暂停开启 <code>_GCmark</code>、打开写屏障并唤醒后台标记协程；接着业务协程恢复运行，与标记器并发干活；全图标完后做第二次短暂停进入 <code>_GCmarktermination</code> 收尾记账，再回到 <code>_GCoff</code> 关掉写屏障，把清扫留给后台慢慢做。
           </p>
 
           <figure class="figure"><img src="../assets/concurrent-gc-pacer.png" alt="并发 GC 周期：两次短暂停顿之间进行并发标记，后台标记、写屏障和分配协助共同维持正确性与进度，随后并发清扫；堆目标受 GOGC 和 GOMEMLIMIT 影响" /></figure>
@@ -242,9 +236,7 @@ if gcBlackenEnabled != 0 {
 
           <h3>4.2 分配跑得太快时，请求协程必须亲自帮忙标记</h3>
           <p>
-            后台标记工人默认按约 25% CPU 预算干活。如果业务请求疯狂分配新内存、眼看就要冲破堆目标，<code>mallocgc</code> 就会按分配字节扣减该协程的辅助额度（<code>deductAssistCredit</code>）。
-            额度扣成负数时，<code>gcAssistAlloc</code> 先试着向全局后台盈余借一点；借不到，这个<strong>正在处理用户请求的协程就得停下手头业务，亲自去帮 GC 扫对象图</strong>，还清欠账再继续跑。
-            这就是为什么很多时候 STW 暂停只有零点几毫秒，线上 P99 却飙高——真凶藏在 execution trace 的 <code>GC Assist</code> 区块里。
+            后台标记默认以约 25% 的 CPU 为目标。并发标记期间，<code>mallocgc</code> 通过 <code>deductAssistCredit</code> 按分配字节数扣减当前 goroutine 的辅助额度。余额为负时，<code>gcAssistAlloc</code> 先抵扣后台标记积累的盈余。盈余不够，请求 goroutine 就可能暂停业务工作，参与标记。即使 STW 不到 1 毫秒，也可以在 execution trace 中对照慢请求和 <code>GC Assist</code> 的起止时间，查看这段工作占了多少延迟。
           </p>
 
           <pre><code class="language-text">业务协程申请堆内存
@@ -261,12 +253,12 @@ if gcBlackenEnabled != 0 {
           </p>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>配置方式</th><th>实际效果</th><th>常见误区</th></tr></thead>
+            <thead><tr><th>配置方式</th><th>实际效果</th><th>调参时核对</th></tr></thead>
             <tbody>
-              <tr><td>调低 <code>GOGC</code></td><td>堆更小，GC 更频繁、CPU 更高</td><td>误以为能减少业务自身的分配字节</td></tr>
-              <tr><td>调高 <code>GOGC</code></td><td>堆更大，GC 次数减少</td><td>忽略峰值内存撑爆容器的风险</td></tr>
-              <tr><td>设置 <code>GOMEMLIMIT</code></td><td>贴近软目标时加速回收</td><td>设成与容器硬上限相等，没给 C/mmap/页缓存留余量</td></tr>
-              <tr><td>两者配合</td><td>比例目标与软上限取更紧者生效</td><td>设完软上限后以为 <code>GOGC</code> 失效</td></tr>
+              <tr><td>调低 <code>GOGC</code></td><td>堆目标变小，GC 通常更频繁</td><td>对照 GC CPU 和每次请求的分配字节数，后者取决于业务代码</td></tr>
+              <tr><td>调高 <code>GOGC</code></td><td>堆目标变大，GC 次数通常减少</td><td>高峰期内存离容器上限还有多少余量</td></tr>
+              <tr><td>设置 <code>GOMEMLIMIT</code></td><td>接近软上限时加快回收</td><td>从容器预算中扣除 C 库、显式映射和页缓存的占用</td></tr>
+              <tr><td>两者配合</td><td>两种堆目标取较小值</td><td>内存充裕时，<code>GOGC</code> 仍可决定堆目标</td></tr>
             </tbody>
           </table></div>
 
@@ -315,15 +307,14 @@ go vet ./...</code></pre>
             <li><strong>用 <code>-m=2</code> 看去向，用 <code>-benchmem</code> 算账。</strong>先定位热点函数再动手优化。</li>
             <li><strong>已知可信上界就一次预分配。</strong>既避开 <code>growslice</code> 反复搬运，也防恶意入参撑爆内存。</li>
             <li><strong>同时盯住分配字节数和对象个数。</strong>减少大块拷贝往往比抠单个小对象收益大得多。</li>
-            <li><strong>分开监控分配速率和存活堆。</strong>前者推高 GC CPU，后者决定内存底盘。</li>
+            <li><strong>分别记录分配速率和存活堆。</strong>用累计分配字节数的增量除以采样间隔，再和最近一次 GC 的存活字节数对照。</li>
             <li><strong>把 <code>GC Assist</code> 纳入尾延迟排查。</strong>线上抖动先抓一段短 trace 看请求协程有没有帮 GC 干活。</li>
             <li><strong>调 <code>GOGC</code> 与 <code>GOMEMLIMIT</code> 前做带余量压测。</strong>同时记录容器 RSS、Go 堆、GC CPU 与 P99。</li>
             <li><strong>业务代码远离底层内存布局假设。</strong>size class、tiny 拼块与专用分配表都会随版本升级继续演化。</li>
           </ol>
 
           <p>
-            带走三条核心关系：<strong>逃逸分析看对象寿命决定上不上堆，分配速率决定每秒制造多少回收工作，存活堆决定 GC 每次必须盘点的底盘大小。</strong>
-            <a href="../transport-http2-diagnostics/">第八篇</a>把这条请求送回网络层，看清连接复用、HTTP/2 多路流控，以及怎样用 <code>httptrace</code>、指标、pprof、trace 和 race 做联合排障。
+            <a href="../transport-http2-diagnostics/">第八篇</a>把 <code>httptrace</code> 的连接事件和服务端记录放在一起，定位第三条 HTTP/2 请求的等待。
           </p>
 
           <h2 id="sources">参考源码与文档</h2>

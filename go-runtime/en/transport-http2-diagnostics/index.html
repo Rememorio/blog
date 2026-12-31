@@ -65,8 +65,6 @@
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p>Compare the server’s request count with the client’s <code>httptrace</code> events, then follow each delay into the pool, the response body, or the flow-control windows.</p></div>
-
           <div class="evidence-note">
             <p>
               The lab compares <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L818-L840">Go 1.27.5</a> with the <a href="https://github.com/golang/go/tree/adec0c0186b6e1afce883d96c91a82a1b8e61678">Go 1.28rc1</a> release candidate. We trace the third request through the shared pool for built-in HTTP/1 and HTTP/2 in snapshot <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a>. The candidate uses the same allocation rules.
@@ -108,12 +106,12 @@ New socket ready → C already left → offer to others or close</code></pre>
 
           <h3>2.2 What the four pool settings actually control</h3>
           <div class="table-wrap"><table>
-            <thead><tr><th>Setting</th><th>What it counts</th><th>At the limit</th><th>Common confusion</th></tr></thead>
+            <thead><tr><th>Setting</th><th>What it counts</th><th>At the limit</th><th>Scope</th></tr></thead>
             <tbody>
-              <tr><td><code>MaxConnsPerHost</code></td><td>Counted connections + dials in progress</td><td>No new dial. Existing connections can still accept streams.</td><td>Counting requests</td></tr>
-              <tr><td><code>MaxIdleConnsPerHost</code></td><td>Idle sockets retained per host</td><td>Excess idle closes</td><td>Thinking it caps active concurrency</td></tr>
-              <tr><td><code>MaxIdleConns</code></td><td>Total idle across all hosts</td><td>LRU eviction</td><td>Thinking it caps total open sockets</td></tr>
-              <tr><td><code>IdleConnTimeout</code></td><td>Idle lifetime of a socket</td><td>Connection closes</td><td>Thinking it bounds request duration</td></tr>
+              <tr><td><code>MaxConnsPerHost</code></td><td>Counted connections + dials in progress</td><td>No new dial. Existing connections can still accept streams.</td><td>One HTTP/2 connection can serve several concurrent requests</td></tr>
+              <tr><td><code>MaxIdleConnsPerHost</code></td><td>Idle sockets retained per host</td><td>Excess idle connections close</td><td>Active connections use no idle slots</td></tr>
+              <tr><td><code>MaxIdleConns</code></td><td>Total idle across all hosts</td><td>LRU eviction</td><td>The total number of open connections can exceed this limit</td></tr>
+              <tr><td><code>IdleConnTimeout</code></td><td>Idle lifetime of a socket</td><td>Connection closes</td><td>A request context or client timeout bounds request duration</td></tr>
             </tbody>
           </table></div>
           <p>
@@ -160,7 +158,7 @@ resp.Body = body</code></pre>
 
           <p>
             Take a response of 1 MiB plus 8 KiB. At 1 MiB, <code>LimitReader</code> reports its own EOF and <code>fetchd</code> runs <code>defer resp.Body.Close()</code>. With a declared length the read loop checks the full size, which exceeds 256 KiB, so it skips the drain. With chunked framing and unknown length, <code>ContentLength</code> is −1. Draining the remaining 8 KiB to real EOF within 50 ms can still save a healthy keep-alive connection.
-            Confirm pooling via <code>httptrace.PutIdleConn</code> or the next <code>GotConn</code>, since <code>Close()</code> can return while draining is still in progress.
+            <code>Close()</code> can return while draining is still in progress. An <code>httptrace</code> event of <code>PutIdleConn(nil)</code> means the HTTP/1 connection was returned to the pool. Check <code>Reused</code> and the connection identity in the next <code>GotConn</code> event to see whether the next request used it.
           </p>
 
           <details>
@@ -231,8 +229,13 @@ type clientStream struct {
           <h2 id="lab">4. Zero-Sleep Labs for Reuse, Queueing, and Multiplexing</h2>
           <p>
             <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_lab_test.go">transport_lab_test.go</a>
-            uses <code>httptrace</code> and channel barriers to prove four behaviors: full EOF reads set <code>Reused=true</code> on the next request; closing an oversized body early forces a fresh dial; <code>MaxConnsPerHost=1</code> queues a second request in <code>GetConn</code> until canceled; and two concurrent HTTP/2 requests meet inside handlers over one warmed TLS socket (<code>StateNew == 1</code>).
-            On Go 1.27+, <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_drain_go127_test.go">transport_drain_go127_test.go</a> waits on <code>PutIdleConn</code> to prove early-close drain reuse on small bodies.
+            uses <code>httptrace</code> and channels to control request order. In the HTTP/1 tests, reading the first body to EOF and closing it gives the next request the same connection with <code>Reused=true</code>. Closing the first body early when its declared length is 262,145 bytes leads to a new connection.
+          </p>
+          <p>
+            Another HTTP/1 test sets <code>MaxConnsPerHost</code> to 1 and leaves the first response body unread. It cancels the second request as soon as <code>GetConn</code> fires. The client sees <code>context.Canceled</code> and only the first request reaches the server. The HTTP/2 test warms up one TLS connection, holds two concurrent requests in their handlers, and checks that the <code>StateNew</code> count is still one.
+          </p>
+          <p>
+            On Go 1.27 and later, <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_drain_go127_test.go">transport_drain_go127_test.go</a> closes a small response body early, then waits up to two seconds for <code>PutIdleConn</code>. A timeout or a callback error fails the test. On success it checks <code>Reused</code> on the next request.
           </p>
 
           <pre><code class="language-go">trace := &amp;httptrace.ClientTrace{
@@ -278,14 +281,14 @@ httptrace shows GetConn → GotConn climbing
           <figure class="figure"><img src="../assets/joint-diagnosis-evidence.png" alt="A joint-evidence desk aligns httptrace, metrics / pprof, and execution trace by request ID, version, and time window; runtime/metrics has no connection-pool metrics, and race checks executed paths in tests; hypotheses lead to minimal experiments and repeats at the same load" /></figure>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>Symptom</th><th>First evidence</th><th>Top hypothesis</th><th>Avoid first</th></tr></thead>
+            <thead><tr><th>Symptom</th><th>First evidence</th><th>Possible cause</th><th>Next check</th></tr></thead>
             <tbody>
-              <tr><td>GetConn → GotConn grows</td><td>httptrace + app in-flight count</td><td>Host cap, unread body, exhausted streams</td><td>Blindly raising <code>MaxIdleConns</code></td></tr>
-              <tr><td>Reuse drops; Connect/TLS climbs</td><td><code>GotConnInfo</code> + truncation counts</td><td>Per-request Transport, short idle timeout, large early close</td><td>Blaming DNS</td></tr>
-              <tr><td>GotConn fast; FirstByte slow</td><td>WroteRequest → GotFirstResponseByte</td><td>Upstream queue, compute, or proxy</td><td>Tweaking client pool limits</td></tr>
-              <tr><td>HTTP/2 body stalls</td><td>Trace + per-request bytes + server logs</td><td>Stream/connection window exhaustion or TCP loss</td><td>Assuming multiplexing never blocks</td></tr>
-              <tr><td>Runnable &amp; GC assist climb</td><td>Runtime metrics + execution trace</td><td>CPU saturation or allocation burst</td><td>Checking STW pauses alone</td></tr>
-              <tr><td>Block/mutex profile clusters</td><td>Windowed delta profiles</td><td>Channel backpressure or hot mutex</td><td>Reading heap profiles for locks</td></tr>
+              <tr><td>GetConn → GotConn grows</td><td>httptrace + app in-flight count</td><td>Host cap, unread body, exhausted streams</td><td>Check <code>MaxConnsPerHost</code> and stream capacity. Time DNS, connect and TLS separately</td></tr>
+              <tr><td>Reuse drops while dial and TLS costs rise</td><td><code>GotConnInfo</code> + truncation counts</td><td>Per-request Transport, short idle timeout, large early close</td><td>Compare idle durations and sizes of bodies closed early, grouped by target</td></tr>
+              <tr><td>Fast GotConn, slow first byte</td><td>WroteRequest → GotFirstResponseByte</td><td>Upstream queue, compute, or proxy</td><td>Match request IDs to arrival times at the proxy and upstream</td></tr>
+              <tr><td>HTTP/2 body stalls</td><td>Trace + per-request bytes + server logs</td><td>Stream/connection window exhaustion or TCP loss</td><td>Compare progress on other streams on the same connection and check TCP retransmissions</td></tr>
+              <tr><td>Runnable &amp; GC assist climb</td><td>Runtime metrics + execution trace</td><td>CPU saturation or allocation burst</td><td>Measure mark assists and runnable delays separately on slow requests</td></tr>
+              <tr><td>Block/mutex profile clusters</td><td>Windowed delta profiles</td><td>Channel backpressure or hot mutex</td><td>Inspect stacks at blocking sends and receives or at lock release</td></tr>
             </tbody>
           </table></div>
 
@@ -309,7 +312,7 @@ req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))</code></p
           <p>
             Instrument pool in-flight counts, queue waits, and reuse ratios as application metrics, paired with <code>runtime/metrics</code> (<code>/sched/goroutines/runnable:goroutines</code>, <code>/sched/latencies:seconds</code>, <code>/sync/mutex/wait/total:seconds</code>, <code>/cpu/classes/gc/mark/assist:cpu-seconds</code>).
             Pull <code>pprof</code> to find exact functions (enable <code>SetBlockProfileRate</code> / <code>SetMutexProfileFraction</code> only for bounded windows and reset afterward).
-            <strong>Keep <code>net/http/pprof</code> on an authenticated internal admin listener—never on a public business port.</strong>
+            Serve <code>net/http/pprof</code> on an authenticated internal admin listener to keep diagnostic data off public endpoints.
           </p>
 
           <pre><code class="language-bash">go tool pprof 'http://admin/debug/pprof/goroutine'
@@ -338,15 +341,13 @@ trace.WithRegion(ctx, "outbound-fetch", func() {
             <li><strong>Resource trends:</strong> in-flight sockets/streams, runnable Gs, mutex waits, and GC assist CPU.</li>
             <li><strong>Stack snapshots:</strong> goroutine, CPU, heap, or delta block/mutex profiles from the same window.</li>
             <li><strong>Timeline:</strong> a 5–10 second execution trace tagged with tasks, regions, and request IDs.</li>
-            <li><strong>Minimal repro:</strong> deterministic channel barriers with zero sleeps.</li>
+            <li><strong>Minimal reproduction.</strong> Have the first two handlers signal their arrival through a channel before the test sends the third request.</li>
             <li><strong>Single-variable fix:</strong> resolve leaks, early closes, or hotspots before tuning pool limits separately.</li>
-            <li><strong>Regression bar:</strong> unit tests, <code>-race</code>, resource caps, and tail latency all green.</li>
+            <li><strong>Regression checks.</strong> Rerun unit tests and <code>-race</code>, then compare resource usage and tail latency under the same load.</li>
           </ol>
 
           <p>
-            Our single <code>fetchd</code> request has now crossed values, scheduling, concurrency, abstractions, cancellation, memory, and networking.
-            Keep one rule: <strong>build a mechanism model from source, then confirm that your running service actually took that path with runtime evidence.</strong>
-            <a href="../version-evolution/">Chapter IX</a> closes the series on upgrades: what actually changes when you swap Go toolchains, bump <code>go.mod</code>, or flip compatibility settings?
+            In strict mode, switching toolchains while keeping <code>go.mod</code> fixed moved the wait for the third GET. <a href="../version-evolution/">Chapter IX</a> holds the compiler fixed instead and changes the module’s language version to see which values the loop closures read.
           </p>
 
           <h2 id="sources">Source and Documentation Map</h2>

@@ -85,10 +85,7 @@
             <p class="eyebrow">Go from Request to Production · Chapter I</p>
             <h1 class="long-title">Tracing a Request Through <code>net/http</code> and the Go Runtime</h1>
             <p class="lead">
-              Starting a Go HTTP service takes a few lines: register a <code>Handler</code>, call <code>ListenAndServe</code>, and traffic flows.
-              Production incidents ask harder questions: who runs <code>Accept</code>, do goroutines map to connections or requests,
-              who cancels downstream work when a client disconnects, and why can a stalled outbound read free its OS thread?
-              We answer each question by walking one concrete request from socket to JSON response.
+              Send <code>fetchd</code> a request with two URLs. One upstream responds quickly. The other has yet to send its response headers. The handler is waiting for the second result, and the worker fetching the slower URL is still in <code>client.Do</code>.
             </p>
             <div class="meta-line">
               <span>Source: Go development snapshot</span>
@@ -103,17 +100,12 @@
 
           <section class="article-body">
             <p>
-              One small service anchors the entire series. <code>fetchd</code> takes a list of URLs in a query string, fetches them concurrently
-              under a single 1.5-second deadline, records each status code and byte count, and writes JSON back to the caller.
-              You can read every line in two minutes, yet it hits the real handoffs of production Go: inbound connections, request contexts,
-              child goroutines, an outbound connection pool, socket waits, and response writes.
+              The two workers share a 1.5-second timeout. Even if the second fetch times out, its worker sends the error through <code>results</code>. Once both results arrive, the handler encodes status codes, byte counts and any errors as JSON.
             </p>
 
             <div class="reading-contract">
               <p>
-                <strong>What this chapter gives you:</strong> the first half walks the relay in plain terms—accept a connection, parse one request,
-                fan out workers, pause while the network is empty, resume on data, and write JSON. The second half maps every handoff to exact
-                functions in <code>net/http</code>, <code>internal/poll</code>, and the runtime.
+                On an ordinary HTTP/1 connection, the handler runs in the inbound connection’s goroutine. If the outbound request also uses HTTP/1, <code>readLoop</code> in <code>net/http</code> reads the socket while the worker waits for headers. If <code>readLoop</code> parks in <code>internal/poll</code>, the runtime can use that thread for another goroutine.
               </p>
             </div>
 
@@ -121,24 +113,13 @@
               <p>
                 Follow HTTP/1 and Linux epoll through a request. The listener, buffer and polling examples use <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e"><code>f043823a</code></a>. The <code>CONNECT</code> example uses <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1525-L1528"><code>553df30b</code></a>. Request dispatch and outbound pooling follow Go 1.28rc1 with links into development snapshot <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a>.
                 Public contracts follow the <a href="https://pkg.go.dev/net/http">net/http</a>, <a href="https://pkg.go.dev/context">context</a>, and
-                <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> docs. The detailed source walk covers HTTP/1.x and Linux epoll.
+                <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> docs.
               </p>
             </div>
 
-            <p>Five direct questions guide this walkthrough:</p>
-            <ol>
-              <li>Does <code>Server.Serve</code> spawn one goroutine per connection or one per request?</li>
-              <li>Where is <code>Request.Context()</code> created, and what cancels it when the handler returns?</li>
-              <li>How does <code>client.Do</code> reuse an idle socket or queue a new dial?</li>
-              <li>When <code>Read</code> has no data yet, what state hold the goroutine, OS thread, and file descriptor?</li>
-              <li>When a request turns slow in production, which diagnostic tool should you open first?</li>
-            </ol>
-
             <h2>1. Walk One Request in Plain Language</h2>
             <p>
-              A caller requests <code>/fetch</code>. The server accepts a TCP connection, reads one HTTP request from it, and hands that request to our handler.
-              The handler extracts two URLs and starts two workers. Each worker pauses while waiting on the upstream network and resumes once bytes arrive.
-              When both results come back, the handler encodes JSON and writes it onto the connection.
+              <code>Server.Serve</code> accepts a TCP connection and starts <code>c.serve</code> for it. This time the request is for <code>/fetch</code>. The handler validates two URLs, starts one worker per URL and writes JSON to the connection after receiving both results.
             </p>
             <pre><code class="language-text">1. The listener accepts one TCP connection
 2. The connection parses one /fetch request
@@ -147,9 +128,7 @@
 5. The handler gathers both results
 6. The connection writes JSON back to the caller</code></pre>
             <p>
-              Five layers take turns owning state along this path. Keep one basic rule straight from the start: <strong>one TCP connection can carry many requests in sequence.</strong>
-              When a single client reuses a keep-alive connection for request A and then request B, HTTP/1 serves both on the same connection goroutine.
-              A second client connecting at the same time creates a second connection goroutine.
+              If the client reuses this HTTP/1 connection, the same <code>c.serve</code> handles the next request in sequence. A second connection gets its own goroutine, even if it comes from the same client.
             </p>
 
             <div class="table-wrap">
@@ -198,10 +177,7 @@
             </div>
 
             <p>
-              The lifetimes differ at every layer. A request ends while its TCP connection stays open for the next request.
-              A worker parks on network I/O while its OS thread moves on to another goroutine.
-              A canceled request signals its workers, and those workers still have to check the signal and exit cleanly.
-              Every source file below explains how Go wires up those three behaviors.
+              Suppose the client disconnects before the second fetch finishes. When the server detects the disconnect, it cancels the request context. Cancellation reaches the outbound request. The worker still needs to handle the error and send its result before the handler can stop waiting.
             </p>
 
             <figure class="shape-example">
@@ -213,7 +189,7 @@ incoming request
   ├─ child goroutine: fetch go.dev
   ├─ child goroutine: fetch pkg.go.dev
   └─ JSON aggregation</code></pre>
-              <figcaption>Every chapter zooms into one part of this same request: values, scheduler, channels, types, cancellation, memory, networking, and upgrades.</figcaption>
+              <figcaption>The timeout starts after the handler validates both URLs. Both workers share the same deadline.</figcaption>
             </figure>
 
             <h2>2. Run <code>fetchd</code> Before Reading Internals</h2>
@@ -316,7 +292,7 @@ for {
 
             <p>
               The <code>go</code> keyword sits right before <code>c.serve</code>: <strong>ordinary HTTP/1 creates one service goroutine per TCP connection.</strong>
-              Ten sequential keep-alive requests from one client reuse that single goroutine; ten simultaneous connections spawn ten goroutines.
+              Ten sequential requests on a single keep-alive connection reuse one <code>c.serve</code> goroutine. Ten simultaneous connections get ten connection goroutines.
             </p>
 
             <figure class="figure">
@@ -328,7 +304,7 @@ for {
 
             <h3>Why the HTTP/1 handler runs directly inside <code>conn.serve</code></h3>
             <p>
-              After TLS setup and buffer initialization, <code>conn.serve</code> runs an HTTP/1 loop that calls <code>ServeHTTP</code> synchronously:
+              After negotiating TLS if needed and preparing the buffers, <code>conn.serve</code> calls <code>ServeHTTP</code> synchronously in the HTTP/1 loop.
             </p>
 
             <pre><code class="language-go">for {
@@ -354,9 +330,7 @@ for {
             </span>
 
             <p>
-              In plain HTTP/1, a connection serves one request-response pair at a time, so launching another goroutine per handler would add synchronization without protocol parallelism.
-              Application code can still spawn child goroutines—just as <code>fetchd</code> does—and then owns bounding their count, forwarding cancellation, and collecting their results.
-              HTTP/2 multiplexes concurrent streams on one connection through a separate protocol handler.
+              Go’s HTTP/1 server finishes the current response before processing the next request on that connection. Running the handler in a separate goroutine would add scheduling and synchronization costs while the connection loop waits for it. <code>fetchd</code> starts workers inside the handler, limits their number, forwards cancellation and collects results. HTTP/2 uses a separate protocol loop to multiplex concurrent streams on one connection.
             </p>
 
             <h3>How an idle connection hands back its 8 KiB buffers</h3>
@@ -395,8 +369,7 @@ for {
             <h2>4. How <code>Request.Context</code> Is Installed and Canceled</h2>
             <p>
               <code>r.Context()</code> sits inside a nested tree: the connection context lives above it, and our outbound calls hang below it.
-              Follow the worker fetching <code>go.dev</code>: when the client hangs up early, the server cancels the request context; because the worker passed that context to <code>NewRequestWithContext</code>, <code>client.Do</code> receives the stop signal right away.
-              After that signal fires, the worker still has to return, close its response body, and report completion to its caller.
+              The worker fetching <code>go.dev</code> passes the derived <code>ctx</code> to <code>NewRequestWithContext</code>. When the server detects a client disconnect, cancellation propagates to <code>Transport</code>. If <code>client.Do</code> returns an error, the worker records it and sends the result. If a response has already arrived, cancellation can interrupt the body read. The worker closes the body before sending the result.
             </p>
 
             <figure class="figure">
@@ -542,7 +515,6 @@ if pc, ok := pconn.cc.(*persistConn); ok {
             <p>
               Once HTTP/1 yields a <code>persistConn</code>, <code>roundTrip</code> sends the write job to <code>writech</code> and registers the response waiter on <code>reqch</code>.
               Dedicated read and write loops own the underlying socket while the caller waits for a response or cancellation.
-              One synchronous-looking <code>client.Do</code> call coordinates a pool, dial workers, and persistent read/write loops underneath.
             </p>
 
             <details>
@@ -561,9 +533,7 @@ if pc, ok := pconn.cc.(*persistConn); ok {
               Underneath, pollable sockets always attempt a nonblocking syscall first and hand off to the runtime poller only when the kernel reports <code>EAGAIN</code>.
             </p>
             <p>
-              Keep two goroutines separate here: our worker waits inside <code>client.Do</code>, while the HTTP/1 connection's <code>readLoop</code> reads from the socket.
-              When the kernel says no bytes are ready yet, the runtime parks <code>readLoop</code> on that socket's poll slot and lets the OS thread run other goroutines.
-              When bytes arrive, netpoll marks <code>readLoop</code> runnable, and once scheduled it retries the read.
+              While waiting for HTTP/1 response headers, the worker is in <code>client.Do</code> and the connection’s <code>readLoop</code> reads the socket. If the kernel returns <code>EAGAIN</code>, <code>readLoop</code> can park until the socket is ready. Once woken and scheduled, it retries the read.
             </p>
 
             <figure class="figure">
@@ -594,14 +564,13 @@ if pc, ok := pconn.cc.(*persistConn); ok {
             </span>
 
             <p>
-              If data is already buffered in the kernel, the first <code>syscall.Read</code> succeeds immediately and never parks the goroutine.
-              Only <code>EAGAIN</code> routes into <code>waitRead</code> and <code>pollDesc.wait('r')</code>.
+              If the first <code>syscall.Read</code> gets data, it returns immediately. On a pollable socket, <code>EAGAIN</code> takes the read through <code>waitRead</code> to <code>pollDesc.wait('r')</code>.
             </p>
 
             <h3><code>runtime_pollWait</code> bridges stdlib and runtime</h3>
             <p>
               <code>internal/poll</code> declares <code>runtime_pollWait</code>, linked to <code>poll_runtime_pollWait</code> in the runtime via <code>go:linkname</code>.
-              It checks close and deadline errors first, then calls <code>netpollblock</code> to store the current goroutine in the descriptor's read slot and park it.
+              After checking for a closed descriptor or an expired deadline, it calls <code>netpollblock</code>. If the <code>pollDesc</code> already records a read event, the goroutine can retry immediately. Otherwise it tries to register in the read slot and park.
             </p>
 
             <pre><code class="language-go">// internal/poll
@@ -623,8 +592,7 @@ func poll_runtime_pollWait(pd *pollDesc, mode int) int {
             </span>
 
             <p>
-              Once G moves to <code>_Gwaiting</code>, its OS thread M re-enters scheduling and picks up another runnable G on a P.
-              Waiting on ten thousand open connections therefore costs goroutine stacks, poll descriptors, connection structs, timers, and wake-up scheduling—far less than ten thousand blocked OS threads.
+              Once the goroutine enters <code>_Gwaiting</code>, its thread M can run another runnable goroutine on a P. Ten thousand connections can wait for data without tying up ten thousand threads. The costs include goroutine stacks, <code>pollDesc</code> structures, connection state, timers and wakeups.
             </p>
 
             <h3>Readiness events feed back into <code>findRunnable</code></h3>
@@ -660,21 +628,16 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
               <code>schedule → findRunnable</code> is the starting point for Chapter III.
             </p>
             <p>
-              Garbage collection touches every heap allocation along the way: parsed headers and URLs, JSON slices and strings, and pooled connection state.
-              To confirm whether GC slows down a specific request, align pprof profiles, execution traces, and <code>runtime/metrics</code> on the same window.
+              Temporary objects allocated while parsing headers and URLs or encoding JSON may become unreachable quickly. Pooled connections and buffers can survive many GC cycles. To investigate GC’s contribution to latency, compare <code>pprof</code>, execution traces and <code>runtime/metrics</code> over the same interval.
             </p>
 
             <div class="note">
               <p>
-                <strong>First triage split:</strong> low CPU with many <code>IO wait</code> stacks points to network or upstream waits; saturated CPU with many runnable goroutines points to compute or scheduler contention; rising allocation rate, live heap, and GC CPU together point to memory and collection work.
+                Low CPU usage and many <code>IO wait</code> stacks point to the network or an upstream service. High CPU usage and a backlog of runnable goroutines point to compute hotspots or scheduling contention. If allocation rate, live heap and GC CPU rise together, investigate escapes and collection costs.
               </p>
             </div>
 
             <h2>8. Pick Production Evidence by Symptom</h2>
-            <p>
-              In an incident, start with the tool that isolates the slow layer, then verify the mechanism in source.
-            </p>
-
             <div class="table-wrap">
               <table>
                 <thead>
@@ -682,7 +645,7 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
                     <th>Symptom</th>
                     <th>Check first</th>
                     <th>Likely layer</th>
-                    <th>Avoid jumping to</th>
+                    <th>Next check</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -690,52 +653,47 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
                     <td>High tail latency, low CPU</td>
                     <td>trace, goroutine profile, <code>httptrace</code></td>
                     <td>Pool queueing, DNS/dial, response header/body, netpoll</td>
-                    <td>Blaming the Go scheduler</td>
+                    <td>Compare time to acquire a connection with time spent waiting for the first byte</td>
                   </tr>
                   <tr>
                     <td>CPU pegged at 100%</td>
                     <td>CPU profile, trace runnable latency</td>
                     <td>Handler compute, JSON encoding, lock spin, GC assist</td>
-                    <td>Assuming every web service is I/O-bound</td>
+                    <td>Compare the hottest CPU stacks with time spent runnable</td>
                   </tr>
                   <tr>
                     <td>Goroutine count climbs steadily</td>
                     <td>Two goroutine profiles over time, wait reasons</td>
                     <td>Unexited workers, abandoned channels, unclosed bodies</td>
-                    <td>Expecting GC to kill blocked goroutines</td>
+                    <td>Trace recurring blocked stacks to the code responsible for wakeup or cancellation</td>
                   </tr>
                   <tr>
                     <td>Connections or FDs near limit</td>
                     <td>Socket states, Transport caps, body closes, FD metrics</td>
                     <td>Listener backlog, idle pool, slow upstreams, leaks</td>
-                    <td>Only raising ulimit</td>
+                    <td>After traffic subsides, compare open connections per target with the idle pool limits</td>
                   </tr>
                   <tr>
                     <td>Memory and GC CPU climb together</td>
                     <td>Heap/allocs profiles, runtime metrics, trace GC bands</td>
                     <td>Request parsing, slice growth, large buffers, caches</td>
-                    <td>Lowering <code>GOGC</code> blindly</td>
+                    <td>Compare bytes allocated over the interval with live heap after GC</td>
                   </tr>
                   <tr>
                     <td>Intermittent shared-state corruption</td>
                     <td><kbd>go test -race</kbd>, minimal concurrent repro</td>
                     <td>Shared slices or maps across child goroutines</td>
-                    <td>Adding <code>time.Sleep</code> to “verify”</td>
+                    <td>Coordinate a concurrent start with a channel and check both access stacks in the race report</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
             <p>
-              Each tool answers one question: <code>pprof</code> aggregates where resources go, <code>trace</code> records timeline causality (why work waited at a given millisecond), and <code>-race</code> catches unsynchronized memory accesses along executed paths.
-              A solid diagnosis aligns a source mechanism with runtime evidence.
+              <code>pprof</code> groups CPU, memory or blocking samples by stack. <code>trace</code> puts waiting, wakeup and execution on one timeline. <code>-race</code> detects conflicting unsynchronized accesses on paths the test actually exercises.
             </p>
 
             <h2>9. How the Next Eight Chapters Stay on One Request</h2>
-            <p>
-              Every later chapter keeps <code>fetchd</code> and this exact request, zooming in on one layer with runnable tests and pinned source links.
-            </p>
-
             <div class="table-wrap">
               <table>
                 <thead>
@@ -806,8 +764,7 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
             </div>
 
             <p>
-              Carry three habits into the rest of the series: <strong>trace who creates, stops, and cleans up every lifetime; separate synchronous Go APIs from the nonblocking waits underneath; confirm source hypotheses with runtime measurements.</strong>
-              <a href="../value-semantics/">Chapter II</a> opens up <code>fetchd</code>'s URL slice, result channel, and JSON batch to trace exactly which bytes Go copies and which backing storage remains shared.
+              <code>fetchd</code> reads URLs from <code>targets</code>, sends <code>fetchResult</code> values through a channel and appends them to <code>batch</code>. <a href="../value-semantics/">Chapter II</a> follows those steps to see which values get copied and which storage remains shared.
             </p>
 
             <h2 id="sources">Source and Documentation References</h2>

@@ -65,8 +65,6 @@
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p>先用服务端收到的请求数和客户端的 <code>httptrace</code> 对照，再看连接池、响应体和流控窗口分别能解释哪段等待。</p></div>
-
           <div class="evidence-note">
             <p>
               实验对比 <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L818-L840">Go 1.27.5</a> 与候选版 <a href="https://github.com/golang/go/tree/adec0c0186b6e1afce883d96c91a82a1b8e61678">Go 1.28rc1</a>。下文沿开发快照 <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a> 的内置 HTTP/1、HTTP/2 共用连接池追踪第三条请求，候选版在这里使用同一套分配规则。
@@ -108,12 +106,12 @@ client := &amp;http.Client{Transport: transport} // 进程内复用</code></pre>
 
           <h3>2.2 四个连接池参数各管什么</h3>
           <div class="table-wrap"><table>
-            <thead><tr><th>配置项</th><th>统计对象</th><th>触顶后果</th><th>常见混淆</th></tr></thead>
+            <thead><tr><th>配置项</th><th>统计对象</th><th>触顶后果</th><th>适用范围</th></tr></thead>
             <tbody>
-              <tr><td><code>MaxConnsPerHost</code></td><td>计入池的连接数 + 正在拨号数</td><td>暂停新拨号，已建连接还能接新流</td><td>当成请求并发数</td></tr>
-              <tr><td><code>MaxIdleConnsPerHost</code></td><td>单域名保留的空闲数</td><td>多余空闲连接关闭</td><td>误以为能限并发请求</td></tr>
-              <tr><td><code>MaxIdleConns</code></td><td>全域名空闲总和</td><td>按 LRU 淘汰最老空闲</td><td>误以为是总连接硬上限</td></tr>
-              <tr><td><code>IdleConnTimeout</code></td><td>单条连接空闲时长</td><td>超时关闭</td><td>误以为是请求超时</td></tr>
+              <tr><td><code>MaxConnsPerHost</code></td><td>计入池的连接数 + 正在拨号数</td><td>暂停新拨号，已建连接还能接新流</td><td>同一条 HTTP/2 连接可并发处理多条请求</td></tr>
+              <tr><td><code>MaxIdleConnsPerHost</code></td><td>单域名保留的空闲数</td><td>多余空闲连接关闭</td><td>活跃连接不占空闲名额</td></tr>
+              <tr><td><code>MaxIdleConns</code></td><td>全域名空闲总和</td><td>按 LRU 淘汰最老空闲</td><td>活跃和空闲连接之和可以超过该值</td></tr>
+              <tr><td><code>IdleConnTimeout</code></td><td>单条连接空闲时长</td><td>超时关闭</td><td>请求的时间预算由 context 或客户端超时控制</td></tr>
             </tbody>
           </table></div>
           <p>
@@ -160,7 +158,7 @@ resp.Body = body</code></pre>
 
           <p>
             同样是 1 MiB 加 8 KiB 的响应，<code>fetchd</code> 读到 1 MiB 时，<code>LimitReader</code> 给出自己的 EOF，随后由 <code>defer resp.Body.Close()</code> 提前关闭响应体。如果上游声明了完整长度，读循环看的是总长度，超过 256 KiB 就放弃排空。换成未知长度的分块响应，<code>ContentLength</code> 为 −1，剩下的 8 KiB 若能在 50 毫秒内排完并读到真实 EOF，健康的长连接还有机会复用。
-            想确认连接是否真回了池，看 <code>httptrace.PutIdleConn</code> 或下一笔 <code>GotConn</code>，切勿把 <code>Close()</code> 返回当成已经回池。
+            <code>Close()</code> 可以先于后台排空返回。<code>httptrace</code> 的 <code>PutIdleConn(nil)</code> 表示这条 HTTP/1 连接已成功交回连接池。要确认下一条请求是否复用了它，再对照 <code>GotConn</code> 的 <code>Reused</code> 和连接标识。
           </p>
 
           <details>
@@ -231,8 +229,13 @@ type clientStream struct {
           <h2 id="lab">四、用零 Sleep 测试验证复用、排队与多路复用</h2>
           <p>
             <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_lab_test.go">transport_lab_test.go</a>
-            借助 <code>httptrace</code> 和 channel 屏障验证四项事实：读到 EOF 关闭后下一请求 <code>Reused=true</code>；超过排空门槛的大响应提前关闭会建新连接；<code>MaxConnsPerHost=1</code> 且首笔响应未读时，第二笔卡在 <code>GetConn</code> 并响应取消；HTTP/2 预热一条 TLS 连接后两个并发请求同时在服务端汇合且 <code>StateNew</code> 保持为 1。
-            Go 1.27+ 另含 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_drain_go127_test.go">transport_drain_go127_test.go</a>，显式等待 <code>PutIdleConn</code> 验证小响应提前关闭后的排空复用。
+            用 <code>httptrace</code> 和 channel 控制请求顺序。HTTP/1 测试中，首个响应体读到 EOF 再关闭，下一次 <code>GotConn</code> 报告同一连接且 <code>Reused=true</code>。若首个响应声明长度为 262145 字节，提前关闭后下一次用的是新连接。
+          </p>
+          <p>
+            另一个 HTTP/1 测试把 <code>MaxConnsPerHost</code> 设为 1，保留首个响应体不读。第二条请求触发 <code>GetConn</code> 后，测试立即取消它。客户端收到 <code>context.Canceled</code>，服务端只处理了第一条。HTTP/2 测试则预热一条 TLS 连接，让两个并发请求同时停在 handler 里，<code>StateNew</code> 的计数仍是 1。
+          </p>
+          <p>
+            Go 1.27 及以上版本还会运行 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_drain_go127_test.go">transport_drain_go127_test.go</a>。它提前关闭小响应体，最多等 2 秒接收 <code>PutIdleConn</code> 的回调。超时或回调报告错误时测试失败，成功后再检查下一条请求的 <code>Reused</code>。
           </p>
 
           <pre><code class="language-go">trace := &amp;httptrace.ClientTrace{
@@ -278,14 +281,14 @@ httptrace 发现 GetConn → GotConn 拉长
           <figure class="figure"><img src="../assets/joint-diagnosis-evidence.png" alt="联合取证工作台：按请求 ID、版本和同一时间窗口对齐 httptrace、metrics / pprof 与 execution trace；runtime/metrics 不提供连接池指标，race 在测试环境检查执行过的路径；提出假设后用最小实验和同负载复验" /></figure>
 
           <div class="table-wrap"><table>
-            <thead><tr><th>症状</th><th>先拿的最小证据</th><th>头号怀疑方向</th><th>避开的弯路</th></tr></thead>
+            <thead><tr><th>症状</th><th>先看</th><th>可能原因</th><th>下一步核对</th></tr></thead>
             <tbody>
-              <tr><td>GetConn → GotConn 拉长</td><td>httptrace + 应用在途计数</td><td>域名连接上限、响应体未 EOF、stream 耗尽</td><td>盲目调大 <code>MaxIdleConns</code></td></tr>
-              <tr><td>复用率掉、建连/TLS 涨</td><td><code>GotConnInfo</code> + 响应截断统计</td><td>每次新建 Transport、空闲超时短、大包提前关</td><td>直接怪 DNS</td></tr>
-              <tr><td>GotConn 快、首字节慢</td><td>WroteRequest → GotFirstResponseByte</td><td>上游排队、计算慢或中间代理卡顿</td><td>死调客户端连接池</td></tr>
-              <tr><td>HTTP/2 读体卡死</td><td>trace + 单请求字节 + 服务端日志</td><td>stream/连接流控窗口耗尽或 TCP 丢包</td><td>默认多路复用无阻塞</td></tr>
-              <tr><td>runnable 与 GC assist 同涨</td><td>runtime metrics + execution trace</td><td>CPU 打满、瞬时分配爆发</td><td>只盯着 STW 暂停</td></tr>
-              <tr><td>block/mutex profile 聚集</td><td>开采样后的差值 profile</td><td>channel 背压或热锁争抢</td><td>拿 heap profile 猜锁等待</td></tr>
+              <tr><td>GetConn → GotConn 拉长</td><td>httptrace + 应用在途计数</td><td>域名连接上限、响应体未 EOF、stream 耗尽</td><td>对照 <code>MaxConnsPerHost</code> 和可用流数，单独记录 DNS、建连和 TLS 耗时</td></tr>
+              <tr><td>复用率掉、建连/TLS 涨</td><td><code>GotConnInfo</code> + 响应截断统计</td><td>每次新建 Transport、空闲超时短、大包提前关</td><td>按目标分组，对照空闲时长和提前关闭的响应大小</td></tr>
+              <tr><td>GotConn 快、首字节慢</td><td>WroteRequest → GotFirstResponseByte</td><td>上游排队、计算慢或中间代理卡顿</td><td>按请求 ID 核对代理和上游收到请求的时间</td></tr>
+              <tr><td>HTTP/2 读体卡死</td><td>trace + 单请求字节 + 服务端日志</td><td>stream/连接流控窗口耗尽或 TCP 丢包</td><td>对照同一连接上其他流的读取进度和 TCP 重传</td></tr>
+              <tr><td>runnable 与 GC assist 同涨</td><td>runtime metrics + execution trace</td><td>CPU 打满、瞬时分配爆发</td><td>把慢请求的辅助标记区间与调度等待时间分开量</td></tr>
+              <tr><td>block/mutex profile 聚集</td><td>开采样后的差值 profile</td><td>channel 背压或热锁争抢</td><td>对照阻塞的收发操作和释放锁的调用栈</td></tr>
             </tbody>
           </table></div>
 
@@ -309,7 +312,7 @@ req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))</code></p
           <p>
             连接池的在途数、排队耗时与复用率需要业务自己埋应用指标，<code>runtime/metrics</code> 负责补齐 runtime 侧的 <code>/sched/goroutines/runnable:goroutines</code>、<code>/sched/latencies:seconds</code>、<code>/sync/mutex/wait/total:seconds</code> 与 <code>/cpu/classes/gc/mark/assist:cpu-seconds</code>。
             定位具体函数时用 <code>pprof</code>（block/mutex 需在短窗内临时设好 <code>SetBlockProfileRate</code> / <code>SetMutexProfileFraction</code> 并及时还原）。
-            <strong>安全红线：把 <code>net/http/pprof</code> 绑在带认证的内网管理端口上，切勿挂到公网业务端口。</strong>
+            把 <code>net/http/pprof</code> 绑定到有身份验证的内网管理端口，避免通过公网业务端口暴露诊断数据。
           </p>
 
           <pre><code class="language-bash">go tool pprof 'http://admin/debug/pprof/goroutine'
@@ -338,15 +341,13 @@ trace.WithRegion(ctx, "outbound-fetch", func() {
             <li><strong>资源趋势：</strong>在途连接/stream、runnable 协程、锁等待与 GC assist CPU。</li>
             <li><strong>调用栈快照：</strong>同一窗口的 goroutine/CPU/heap 或 block/mutex profile。</li>
             <li><strong>时间线：</strong>5–10 秒带 task/region 与请求 ID 的 execution trace。</li>
-            <li><strong>最小复现：</strong>用 channel 屏障写确定性测试，杜绝 <code>time.Sleep</code> 碰运气。</li>
+            <li><strong>最小复现。</strong>让前两个 handler 各自在入口向 channel 发送一次通知。测试收齐两次通知后再发第三条请求。</li>
             <li><strong>单变量修复：</strong>先修泄漏、早关或热点代码，再单独调连接池与 stream 参数。</li>
-            <li><strong>回归验收：</strong>单测、<code>-race</code>、资源水位与尾延迟全部过线。</li>
+            <li><strong>回归验收。</strong>重跑单测和 <code>-race</code>，在相同负载下比较资源用量和尾延迟。</li>
           </ol>
 
           <p>
-            走到这里，同一条 <code>fetchd</code> 请求已经完整跑通了值语义、调度、并发、类型、取消、内存和网络八道关。
-            核心方法只有一句：<strong>用源码建立机制模型，再用线上证据和确定性实验验证系统真的走了那条路。</strong>
-            <a href="../version-evolution/">第九篇</a>最后把视角拉到升级现场：换了新版 Go 工具链、改了 <code>go.mod</code>，究竟改变了语言、兼容开关还是底层实现？
+            严格模式下，保持 <code>go.mod</code> 不变，只换工具链，第三条 GET 等待的位置就变了。<a href="../version-evolution/">第九篇</a>反过来固定编译器，只改模块的语言版本，观察循环里的闭包读到的值。
           </p>
 
           <h2 id="sources">参考源码与文档</h2>

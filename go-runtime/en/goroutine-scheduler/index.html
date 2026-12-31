@@ -54,16 +54,13 @@
           <p class="eyebrow">Go from Request to Production · Chapter III</p>
           <h1 class="long-title">Tracing a <code>goroutine</code> from Runnable to Running</h1>
           <p class="lead">
-            Writing <code>go h.fetch(...)</code> puts a new task on a queue. It skips creating a fresh OS thread and makes no promise that the function starts immediately.
-            Picture goroutines as task cards and threads as workers, separate “waiting on I/O” from “ready and waiting for CPU,” and then trace G, M, P, and the scheduler loop.
+            <code>go h.fetch(...)</code> puts a new goroutine on a run queue. The function starts when a thread holding a P picks it to run. If the goroutine parks on a network read, it needs another turn on the CPU after wake-up.
           </p>
           <div class="meta-line"><span>Source: Go development snapshot</span><span>Path: newproc → runq → schedule → execute</span><span>Lab: scheduler_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/goroutine-scheduler-overview.png" alt="Go goroutine scheduling overview: go h.fetch passes through newproc to create a G in a run queue; the scheduler matches the G with an OS thread M and execution resources P before it becomes running" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a concrete mental model for G, M, and P, why 1,000 goroutines share a handful of OS threads, and how to separate resource waits from CPU queueing in production metrics and traces.</p></div>
-
           <div class="evidence-note">
             <p>
               <strong>Source baseline:</strong> scheduler core links are verified against <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go snapshot <code>f043823a</code></a> (<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go">runtime/proc.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go">runtime/runtime2.go</a>); pre-execution safe points and preemption retries use <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b"><code>553df30b</code></a> (2026-10-22). Background docs: <a href="https://go.dev/src/runtime/HACKING">runtime HACKING</a> and <a href="https://pkg.go.dev/runtime/metrics">runtime/metrics</a>.
@@ -73,7 +70,7 @@
           <h2>1. Eight Goroutines Are Eight Task Cards, Not Eight Threads</h2>
           <p>
             <code>fetchd</code> spawns up to eight workers for eight URLs. Picture eight task cards: one computes, another waits on the network,
-            and another has data ready and waits for a worker thread. The scheduler hands ready cards to a bounded pool of OS threads, so eight cards represent eight concurrent jobs while actual parallel execution depends on available CPU slots.
+            and a third is ready to run and waiting for a thread. All eight can wait on the network concurrently. The available Ps and CPU resources limit how many can run Go code in parallel.
           </p>
           <pre><code class="language-text">Life of the “fetch go.dev” task card:
 created → runnable → running → waiting on network
@@ -94,20 +91,19 @@ created → runnable → running → waiting on network
           </table></div>
 
           <p>
-            None of those bindings is permanent. An M switches freely between Gs, and a G can resume on a different M after parking.
-            When an M blocks inside a slow syscall, it hands off its P so another M can keep running Go code.
+            An M can run another G when its current G parks or exits. If an M blocks in a long syscall, the runtime can hand its P to another thread. A parked G may resume on a different M.
           </p>
 
           <h3><code>GOMAXPROCS</code> caps parallel Go execution</h3>
           <p>
             The runtime keeps one P per <code>GOMAXPROCS</code>. With 1,000 runnable Gs and <code>GOMAXPROCS=8</code>, at most eight threads execute user Go code simultaneously while the rest wait in run queues.
             Total OS threads can still exceed eight due to blocking syscalls, cgo, and runtime helpers.
-            Since Go 1.25, Linux defaults read cgroup CPU limits automatically; explicit environment or <code>runtime.GOMAXPROCS</code> settings disable automatic updates, so always check live metrics during triage.
+            Since Go 1.25 the Linux default accounts for cgroup CPU limits. Main modules declaring <code>go 1.24</code> or earlier retain the old default. Setting parallelism explicitly through the environment or <code>runtime.GOMAXPROCS</code> disables automatic updates. Check the live value during diagnosis.
           </p>
 
           <h2>2. Goroutine States Tell More Than Total Count</h2>
           <p>
-            <code>runtime2.go</code> tracks each G's state explicitly. Ten thousand goroutines can signal healthy concurrency or acute CPU starvation depending on which state they sit in.
+            The states in <code>runtime2.go</code> distinguish execution, queueing, and resource waits.
           </p>
 
           <div class="table-wrap"><table>
@@ -126,7 +122,7 @@ created → runnable → running → waiting on network
 
           <h2 id="newproc">3. How <code>go h.fetch</code> Becomes a Runnable G</h2>
           <p>
-            The compiler lowers every <code>go</code> statement to <code>runtime.newproc</code>. Five actions happen in order: reuse or allocate a G struct, record its entry function, mark it runnable, enqueue it, and wake an idle P if one exists.
+            The compiler lowers a <code>go</code> statement to a call to <code>runtime.newproc</code>. The runtime reuses or allocates a G, sets the entry point, marks it runnable, enqueues it, and wakes a worker thread if needed.
           </p>
 
           <pre><code class="language-go">// The compiler turns a go statement into a call to this.
@@ -153,7 +149,6 @@ func newproc(fn *funcval) {
           <p>
             On the system stack, <code>newproc1</code> pulls a recycled G from the current P's free pool via <code>gfget</code>, calling <code>malg(stackMin)</code> only when the pool is empty.
             It primes the stack pointer, sets <code>goexit</code> as the return PC, wires the entry function, assigns a <code>goid</code>, and transitions the G from <code>_Gdead</code> to <code>_Grunnable</code>.
-            The function body still awaits its turn on an M/P pair.
           </p>
 
           <pre><code class="language-go">newg := gfget(pp)
@@ -193,8 +188,7 @@ runqputslow(pp, gp, h, t) // Try to move half the local queue and the pending gp
 
           <h3 id="find-runnable">3.3 How <code>schedule</code> and <code>findRunnable</code> pick the next G</h3>
           <p>
-            <code>schedule</code> itself is compact: it asks <code>findRunnable</code> for a runnable G, handles locked Ms, and jumps into <code>execute</code>.
-            The search priority lives inside <code>findRunnable</code>.
+            <code>schedule</code> calls <code>findRunnable</code> to pick a runnable G, handles thread affinity and other special cases, then calls <code>execute</code>.
           </p>
 
           <pre><code class="language-go">func schedule() {
@@ -303,7 +297,7 @@ histogram := samples[2].Value.Float64Histogram()</code></pre>
           <h3>Run the burst, trace, and handoff lab</h3>
           <p>
             <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/scheduler_lab_test.go">scheduler_lab_test.go</a>
-            spawns 64 goroutines, waits for their startup notifications, and closes <code>release</code> to unblock them all at once. Open <code>scheduler.trace</code> to inspect exact park, unblock, and run events.
+            starts 64 goroutines and closes <code>release</code> after receiving all 64 <code>ready</code> notifications. Each worker sends <code>ready</code> before reading <code>release</code>, so some may find the channel already closed. In <code>scheduler.trace</code>, identify the Gs that actually parked and compare their wake-up and start times.
           </p>
 
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
@@ -319,9 +313,9 @@ GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pr
             <tbody>
               <tr><td>Scheduler metrics</td><td>Long-term runnable count and latency trends</td><td>Trace to identify which Gs queued</td></tr>
               <tr><td>Execution trace</td><td>Exact G/P/M, unblock, syscall, and GC timelines</td><td>Metrics for always-on alerting</td></tr>
-              <tr><td><code>schedtrace</code></td><td>Periodic snapshots of P, thread, and queue lengths</td><td>Trace for causal event order</td></tr>
+              <tr><td><code>schedtrace</code></td><td>Snapshots of Ps, threads and queue lengths every second with the setting above</td><td>Trace for causal event order</td></tr>
               <tr><td>Goroutine profile</td><td>Instantaneous stacks and wait reasons</td><td>Metrics or trace for past runnable queueing</td></tr>
-              <tr><td>CPU profile</td><td>Where running CPU time went</td><td>Runnable latency for time spent off CPU</td></tr>
+              <tr><td>CPU profile</td><td>Where running CPU time went</td><td>Scheduling latency for time spent runnable before getting CPU time</td></tr>
             </tbody>
           </table></div>
 
@@ -329,14 +323,13 @@ GODEBUG=schedtrace=1000,scheddetail=1 go test -run TestSchedulerBurst</code></pr
           <ol>
             <li><strong>Separate concurrent I/O waits from parallel CPU work.</strong> Eight workers wait on upstreams concurrently; JSON encoding still shares your P budget and container quota.</li>
             <li><strong>Cap fan-out before touching scheduler knobs.</strong> Bound worker concurrency with explicit pools or semaphores; <code>GOMAXPROCS</code> controls CPU parallelism, never request admission.</li>
-            <li><strong>Alert on waiting and runnable counts separately.</strong> Waiting spikes signal downstream latency or leaks; runnable spikes signal CPU exhaustion or wake-up storms.</li>
+            <li><strong>Track waiting and runnable Gs separately.</strong> If waits rise, inspect stacks to distinguish idle connections from stalled requests. If runnable counts and scheduling latency climb together, check CPU quotas and bursts of wake-ups.</li>
             <li><strong>Synchronize with channels and locks; leave <code>runtime.Gosched</code> for narrow experiments.</strong> Correctness belongs in explicit wait/wake edges.</li>
-            <li><strong>Move from metrics to short trace windows to source.</strong> Spot the anomaly window first, capture a focused trace, then check the exact runtime path.</li>
+            <li>Use metrics to identify the time window, capture a short trace, and match the delay to the runtime path.</li>
           </ol>
 
           <p>
-            Keep three checkpoints clear: <strong>spawning G builds a task card, readiness puts it in a queue, and pairing with M and P actually advances execution.</strong>
-            <a href="../channels-and-locks/">Chapter IV</a> zooms into <code>fetchd</code>'s result channel—walking <code>chansend/chanrecv</code>, <code>sudog</code>, <code>selectgo</code>, <code>sync.Mutex</code>, and runtime semaphores—to show when to pick a channel, when to pick a lock, and where backpressure forms.
+            <a href="../channels-and-locks/">Chapter IV</a> uses a one-slot channel to show where the second send blocks.
           </p>
 
           <h2 id="sources">Source and Documentation References</h2>
