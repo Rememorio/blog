@@ -207,12 +207,12 @@
             <p class="eyebrow">Codex 源码阅读 · 第四篇</p>
             <h1>模型提出的工具调用怎样变成本地执行</h1>
             <p class="lead">
-              模型提出用 <code>exec_command</code> 跑测试，Codex 先从这一步的菜单识别工具，等调度器拿到锁，才把调用交给注册表、前置钩子和审批沙箱，
-              最后再变回带编号的输出送回模型与历史。这一篇顺着一条真实的工具调用走完全程。
+              模型请求用 <code>exec_command</code> 跑测试。Codex 先从当前步骤的工具列表中识别这条调用，等调度器拿到锁，再交给注册表和前置钩子检查。
+              测试进程启动后，模型怎样知道该读哪条命令的输出？
             </p>
             <div class="meta-line">
               <span>系列 4 / 13</span>
-              <span>主线：StepContext 菜单 → ToolRouter → ToolRegistry → 读写锁并发 → 结果回传</span>
+              <span>主线：StepContext → ToolRouter 解析 → 获取读写锁 → ToolRegistry 派发 → 结果回传</span>
               <span>基准：openai/codex@cfbdbdcc4a</span>
             </div>
             <figure class="hero-image">
@@ -286,7 +286,7 @@
               收到模型流里的工具调用项后，
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/router.rs#L303-L381"><code>ToolRouter::build_tool_call</code></a>
               先按响应类型把原始条目解析成带命名空间的 <code>ToolCall</code>（覆盖普通 <code>FunctionCall</code>、客户端侧 <code>ToolSearchCall</code> 和 <code>CustomToolCall</code>）。
-              接着 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/router.rs#L419-L440"><code>dispatch_tool_call_with_state</code></a>
+              调度器<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/parallel.rs#L346-L404">取得读写锁并复核执行条件</a>后，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/router.rs#L419-L440"><code>dispatch_tool_call_with_state</code></a>
               把它包装成 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/context.rs#L124-L155"><code>ToolInvocation</code></a>——
               里面除了模型传的参数，还打包了 <code>session</code>、<code>step_context</code>、取消令牌、diff 追踪器、<code>call_id</code> 和调用来源，最后交给 <code>ToolRegistry</code>。
             </p>
@@ -298,7 +298,7 @@
   -> ToolRegistry::dispatch_any_with_state(...)
        1. 校验工具名、来源与参数格式（非法时返回 RespondToModel 错误）
        2. 运行 PreToolUse 钩子（可阻断或改写输入）
-       3. 触发工具启动生命周期并调用具体 handler（有副作用的工具进 ToolOrchestrator）
+       3. 通知扩展工具即将启动，再调用对应的处理器
        4. 按实际执行结果报告完成状态，再按需向模型返回钩子反馈</code></pre>
 
             <p>
@@ -332,12 +332,18 @@
               </p>
             </details>
 
-            <h2>五、有副作用的工具再进审批与沙箱，结果分三路回流</h2>
+            <h2>五、启动命令和向进程写入，审批有什么不同？</h2>
             <p>
-              一旦工具准备启动进程、改写文件或访问网络，具体处理器就会进入
-              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L113-L162"><code>ToolOrchestrator::run</code></a>
-              做审批、沙箱装配与失败重试（第五篇完整展开）。工具执行完毕后，结果立刻分三条线交接：
+              <code>exec_command</code> 启动命令、<code>apply_patch</code> 应用补丁时，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L113-L162"><code>ToolOrchestrator::run</code></a> 负责审批、选择沙箱和处理拒绝后的重试。第五篇会用同一条命令的两次审批说明这个过程。
             </p>
+            <p>
+              例如，<code>npm test</code> 进入监听模式并返回 <code>session_id</code>。下一次调用 <code>write_stdin</code> 时，进程已经在运行。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/unified_exec/process_manager.rs#L1017-L1092">进程管理器</a>会在原终端上串行处理输入，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/unified_exec/stdin_approval.rs#L191-L230">单独判断新输入是否需要审批</a>。传空字符串只读取输出，输入审批会跳过这次轮询。
+            </p>
+            <p>
+              MCP 工具另有审批逻辑。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/mcp_tool_call.rs#L2004-L2077"><code>maybe_request_mcp_tool_approval</code></a> 根据工具策略和已有授权，决定是否需要发起新的审批请求。
+            </p>
+
+            <h3>执行结果怎样送回模型和客户端</h3>
             <ol>
               <li>
                 <strong>回到模型下一轮输入：</strong>
@@ -351,19 +357,18 @@
                 通知扩展订阅者。
               </li>
               <li>
-                <strong>写入历史与 Rollout：</strong>回合主循环收齐在途 future 后，通过 <code>record_conversation_items</code> 把封装好的 <code>ResponseItemEnvelope</code> 写入内存历史并落盘。需要特别留意：UnifiedExec 返回 <code>session_id</code> 时只表示进程仍在运行，后续还需读取输出和退出码确认命令结束。
+                <strong>写入历史与 Rollout：</strong>回合主循环处理在途调用的结果，通过 <code>record_conversation_items</code> 把 <code>ResponseItemEnvelope</code> 写入内存历史并交给 Rollout 持久化。
               </li>
             </ol>
 
             <div class="note key-point">
               <p>
-                <strong>整条工具管线的核心分工：</strong><code>StepContext</code> 锁定菜单和环境版本，<code>ToolRouter</code> 把调用解析并派发到 <code>ToolRegistry</code>，
-                <code>ToolCallRuntime</code> 用读写锁管住并发与取消，有副作用的处理器交由 <code>ToolOrchestrator</code> 过审批和沙箱，最后把结构化回执写回模型输入与持久历史。
+                测试命令返回 <code>session_id</code> 时，模型已经拿到这次工具调用的结果，测试进程仍在运行。继续用这个 ID 读取输出，直到拿到退出码，才能判断测试是否通过。
               </p>
             </div>
 
             <p>
-              下一篇直接切进最关键的安全关口：<strong>当命令或补丁准备触碰本地文件系统和网络时，审批策略、钩子、Guardian 与沙箱分别怎样拦住高危操作？</strong>
+              下一篇继续追踪命令执行。<strong>用户批准了命令，为什么沙箱仍会拦下文件写入？</strong>
             </p>
 
             <nav class="chapter-pager" aria-label="上下篇导航">

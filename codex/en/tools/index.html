@@ -207,13 +207,13 @@
             <p class="eyebrow">Codex Source Notes · Part IV</p>
             <h1>How a Model Tool Request Becomes Local Execution</h1>
             <p class="lead">
-              When the model asks to call <code>exec_command</code> and run tests, Codex passes that request
-              through the step’s router and concurrency lock before dispatch to the registry, hooks and conditional
-              approval and sandboxing before returning a structured result to the next prompt.
+              When the model asks <code>exec_command</code> to run tests, Codex resolves the call against the current step’s tools.
+              The scheduler acquires a lock before dispatching to the registry and pre-tool hooks.
+              Once the tests start, how does the model know which command’s output to read?
             </p>
             <div class="meta-line">
               <span>Series 4 / 13</span>
-              <span>Route: StepContext menu &rarr; ToolRouter &rarr; ToolRegistry &rarr; RwLock &rarr; output</span>
+              <span>Route: StepContext &rarr; ToolRouter parsing &rarr; RwLock &rarr; ToolRegistry dispatch &rarr; output</span>
               <span>Baseline: openai/codex@cfbdbdcc4a</span>
             </div>
             <figure class="hero-image">
@@ -290,7 +290,7 @@
             <p>
               When the model emits a call,
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/router.rs#L303-L381"><code>ToolRouter::build_tool_call</code></a>
-              parses <code>FunctionCall</code>, client-side <code>ToolSearchCall</code>, or <code>CustomToolCall</code> into a namespaced <code>ToolCall</code>.
+              parses <code>FunctionCall</code>, client-side <code>ToolSearchCall</code>, or <code>CustomToolCall</code> into a namespaced <code>ToolCall</code>. Once the scheduler <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/parallel.rs#L346-L404">acquires the lock and rechecks eligibility</a>,
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/router.rs#L419-L440"><code>dispatch_tool_call_with_state</code></a>
               wraps it into a <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/context.rs#L124-L155"><code>ToolInvocation</code></a>
               carrying <code>session</code>, <code>step_context</code>, cancellation token, diff tracker, <code>call_id</code>, source, and payload.
@@ -303,7 +303,7 @@
   -> ToolRegistry::dispatch_any_with_state(...)
        1. Validate tool name, call source, and payload (invalid -> RespondToModel)
        2. Run PreToolUse hooks (may block or rewrite input)
-       3. Emit lifecycle start and invoke handler (side-effecting tools enter ToolOrchestrator)
+       3. Notify extensions that the tool is starting, then invoke its handler
        4. Report the execution outcome and return any hook feedback to the model</code></pre>
 
             <p>
@@ -339,12 +339,18 @@
               </p>
             </details>
 
-            <h2>5. Side Effects Pass the Orchestrator; Results Fan Out Three Ways</h2>
+            <h2>5. How Approvals Differ Between Starting a Command and Writing to It</h2>
             <p>
-              Tools touching processes, files, or networking hand off to
-              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L113-L162"><code>ToolOrchestrator::run</code></a>
-              for approval, sandbox setup, and denial retries (covered in Part V). Once execution finishes, outputs split across three destinations:
+              When <code>exec_command</code> launches a command or <code>apply_patch</code> applies edits, <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/tools/orchestrator.rs#L113-L162"><code>ToolOrchestrator::run</code></a> handles approval, sandbox selection and retries after a denial. Part V follows two approval requests for the same command.
             </p>
+            <p>
+              Suppose <code>npm test</code> enters watch mode and returns a <code>session_id</code>. By the time <code>write_stdin</code> runs, the process is already live. The <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/unified_exec/process_manager.rs#L1017-L1092">process manager</a> serializes input on the original terminal and <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/unified_exec/stdin_approval.rs#L191-L230">checks the new input separately for approval</a>. Polling with an empty string reads output and skips the input approval check.
+            </p>
+            <p>
+              MCP calls have a separate approval path. <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/mcp_tool_call.rs#L2004-L2077"><code>maybe_request_mcp_tool_approval</code></a> checks tool policy and existing grants to decide whether to request a new decision.
+            </p>
+
+            <h3>How Results Reach the Model and the Client</h3>
             <ol>
               <li>
                 <strong>Next model request:</strong>
@@ -360,20 +366,17 @@
               </li>
               <li>
                 <strong>Durable history:</strong> the turn loop drains in-flight futures and persists each <code>ResponseItemEnvelope</code> through <code>record_conversation_items</code>.
-                For UnifiedExec, a returned <code>session_id</code> indicates a still-running background process; subsequent polls and exit status establish completion.
               </li>
             </ol>
 
             <div class="note key-point">
               <p>
-                <strong>Pipeline summary:</strong> <code>StepContext</code> pins the menu and environment, <code>ToolRouter</code> parses and dispatches to <code>ToolRegistry</code>,
-                <code>ToolCallRuntime</code> governs concurrency and cancellation with a read/write lock, side-effecting runtimes pass through <code>ToolOrchestrator</code>,
-                and paired outputs return to history and live events.
+                When a test command returns a <code>session_id</code>, the model already has a tool result while the test process is still running. Keep polling that ID for output and check the exit code to learn whether the tests passed.
               </p>
             </div>
 
             <p>
-              Part V zooms into the authority gate itself: <strong>how approval policies, permission hooks, Guardian review, and sandboxes guard every local side effect.</strong>
+              Part V follows the same command into the sandbox. <strong>Why can a file write still fail after the user approves the command?</strong>
             </p>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
