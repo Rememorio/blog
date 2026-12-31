@@ -78,7 +78,6 @@
             <h1>Tracing an OpenClaw Turn from a Telegram Message to a Reply</h1>
             <p class="lead">
               You step away from your desk for lunch and CI pings about a failing test suite. From Telegram on your phone, you text OpenClaw: “Check the failing tests in the project, fix them, and send the result back here.”
-              This chapter traces that message in chronological order—from channel admission and session lookup to the model–tool loop, event streams, and final reply.
             </p>
             <div class="meta-line">
               <span>Part 1 / 8</span>
@@ -101,12 +100,6 @@
           <section class="article-body">
             <p>After the Telegram request arrives, OpenClaw checks whether it can trigger an agent, locates the conversation and waits for its turn. The model requests tool calls and the runtime returns their results. Live progress reaches the UI through events. The final reply travels back through Telegram delivery.</p>
             <p>If the patch lands before the model times out while writing its summary, replaying the whole turn risks applying a change twice. To find where to resume, follow the records each step leaves behind.</p>
-
-            <div class="reading-contract">
-              <p>
-                <strong>What you will walk away with:</strong> A clear runtime map explaining why channel adapters normalize events first, why <code>sessionKey</code> comes before model selection, how the model and governed tool runner trade control inside one turn, what separates the <code>assistant</code>, <code>tool</code>, and <code>lifecycle</code> streams, and which of four data records owns each stage.
-              </p>
-            </div>
 
             <div class="evidence-note">
               <p>
@@ -160,11 +153,11 @@
 
             <h3>1.2 The channel kernel normalizes provider events before admission</h3>
             <p>
-              Telegram, Slack, Discord, and WebChat all deliver different raw payloads. OpenClaw keeps platform-specific parsing inside each channel adapter and sends normalized input into one shared entry point:
+              Telegram, Slack, Discord and WebChat each use a different event format. OpenClaw calls the appropriate channel adapter from a shared entry point,
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/channels/turn/run-channel-turn.ts#L138-L206"><code>runChannelTurn</code></a>.
             </p>
             <p>
-              The kernel runs three crisp checks up front: <code>ingest</code> converts the raw payload into a standard input, <code>classify</code> checks whether that event type may start a turn, and <code>preflight</code> applies policy admission. Reactions, channel-handled UI clicks, and filtered chatter finish right here before touching any model. Dropped messages can still follow a policy-controlled history path so operators can audit why no reply appeared.
+              <code>ingest</code> normalizes the payload, <code>classify</code> checks whether the event can start a turn, and <code>preflight</code> applies admission policy. Reactions, button clicks handled by the channel and filtered group messages can stop here before a model runs. Policy can still allow discarded messages into history for auditing.
             </p>
             <pre><code class="language-typescript">const input = await params.adapter.ingest(params.raw);
 if (!input) {
@@ -177,16 +170,13 @@ if (!eventClass.canStartAgentTurn) {
 
             <h3>1.3 Session addressing happens before model selection</h3>
             <p>
-              Right after admission, OpenClaw answers a question that takes priority over which LLM to call: <strong>which conversation ledger owns this message?</strong>
-            </p>
-            <p>
               Routing folds channel, account, peer, thread, and binding rules into a stable <code>sessionKey</code>, and admission pairs it with its physical store instance. A run can fail over from one model provider to another mid-flight, while queues, durable history, and delivery targets need a fixed session address from the start. That is why
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/auto-reply/reply/agent-runner-run.ts#L92-L139"><code>runReplyAgent</code></a>
               takes <code>sessionEntry</code>, <code>sessionStore</code>, <code>sessionKey</code>, <code>queueKey</code>, and the resolved queue policy as core parameters.
             </p>
             <div class="note">
               <p>
-                <strong>Fast debugging habit:</strong> When one user suddenly seems to lose memory across chats, compare the resolved route and <code>sessionKey</code> first. Many apparent context bugs start as two separate sessions upstream of the model.
+                If the agent forgets an instruction when you switch windows, compare the routes and <code>sessionKey</code> values for both messages. Different sessions have separate histories. If the session matches, check the prompt and memory next.
               </p>
             </div>
 
@@ -195,7 +185,7 @@ if (!eventClass.canStartAgentTurn) {
               Five seconds after sending “fix the failing tests,” you send a quick follow-up: “Hold off on touching generated files.” Letting both turns read the old history and mutate files in parallel would race right past your constraint.
             </p>
             <p>
-              OpenClaw guards ordering and capacity with two distinct gates:
+              The session controller orders turns before the global pool allocates execution slots.
             </p>
             <ul>
               <li>
@@ -215,9 +205,9 @@ if (!eventClass.canStartAgentTurn) {
             <h2>2. How a message enters the model–tool loop</h2>
             <h3>2.1 Staged dispatch lets non-model paths exit cleanly</h3>
             <p>
-              Once routed, the message enters
+              After channel admission, the message enters
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/auto-reply/reply/dispatch-from-config.ts#L98-L202"><code>dispatchReplyFromConfig</code></a>,
-              a linear pipeline of eight stages: gather, delivery prep, operation context, operation, route choice, execution prep, execute, and finalize/audit. Any stage can return <code>status: "complete"</code> early—slash commands, policy blocks, and no-model answers close cleanly at their own stage without spinning up the embedded agent.
+              a pipeline with eight stages covering request collection, delivery preparation, operation context, operation preparation, routing, execution preparation, execution and final auditing. Any stage can return <code>status: "complete"</code>. Slash commands, policy blocks and quick replies can finish before a model runs.
             </p>
             <figure class="shape-example">
               <pre><code class="language-typescript">// Inner dispatch sequence (early complete exits and disposal omitted)
@@ -231,7 +221,7 @@ const route     = await chooseDispatchRoute(operation.state);
 const execution = await prepareDispatchExecution(route.state);
 const executed  = await executeDispatch(execution);
 return await finalizeDispatchAndAudit(executed.state);</code></pre>
-              <figcaption>Each stage can conclude on its own terms, keeping audit records accurate and avoiding wasted model setup.</figcaption>
+              <figcaption>If the first stage can answer the request, the dispatcher returns that result and skips the remaining setup. The audit record identifies where processing stopped.</figcaption>
             </figure>
 
             <details>
@@ -246,13 +236,13 @@ return await finalizeDispatchAndAudit(executed.state);</code></pre>
               <p>
                 If another mutation updates the session store while dispatch is preparing, the outer loop in
                 <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/auto-reply/reply/dispatch-from-config.ts#L65-L96"><code>dispatch-from-config.ts</code></a>
-                refreshes the session snapshot and retries once while the source remains live and unaborted.
+                refreshes the session snapshot and retries once while the source remains live and unaborted. A second conflict goes back to the channel’s inbound handler.
               </p>
             </details>
 
             <h3>2.2 From channel bridge into the embedded runner</h3>
             <p>
-              Turns that require an LLM cross into <code>runReplyAgent</code>, which bridges channel behavior (typing indicators, block streaming, reply threading) to the embedded runtime entry
+              For turns that need a model, <code>runReplyAgent</code> manages typing indicators, streamed replies and threads, then hands execution to
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/agents/embedded-agent-runner/run-orchestrator.ts#L116-L164"><code>runEmbeddedAgent</code></a>.
             </p>
             <p>
@@ -321,7 +311,7 @@ return await finalizeDispatchAndAudit(executed.state);</code></pre>
             <p>
               Inside the lifecycle subscriber,
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts#L286-L330"><code>handleAgentStart</code> and <code>handleAgentEnd</code></a>
-              classify a finished attempt using more than streamed text: they inspect completed assistant fallback text (excluding <code>error</code> and <code>aborted</code> stop reasons), deterministic side effects, committed messaging-tool deliveries, accepted session spawns, and created cron jobs.
+              check streamed chunks and final visible text for the attempt. They exclude fallback text when the stop reason is <code>error</code> or <code>aborted</code>. They also check for deterministic side effects, messages sent by tools, accepted requests to start child sessions and newly created cron jobs.
             </p>
             <p>
               When
@@ -332,9 +322,8 @@ return await finalizeDispatchAndAudit(executed.state);</code></pre>
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/auto-reply/reply/agent-lifecycle-terminal.ts#L128-L190">terminal backstop</a>
               retains its error and metadata, publishing final <code>end</code> or <code>error</code> only after model fallback and post-turn work finish. Callers waiting through
               <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/agent-turn/agent-wait.ts#L189-L264"><code>agent.wait</code></a>
-              may receive queued <code>pending</code>, <code>timeout</code>, or a terminal snapshot containing
-              <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/agent-turn/agent-job.ts#L211-L221"><code>terminalDelivery</code>, <code>terminalReceipt</code>, and <code>terminalReply</code></a>.
-              <strong>Visible text, completed execution, and confirmed channel delivery are three distinct facts.</strong>
+              may receive <code>pending</code> while queued, <code>timeout</code> when the wait expires, or a terminal snapshot. To check whether the channel received the reply, inspect
+              <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/agent-turn/agent-job.ts#L211-L221"><code>terminalDelivery</code>, <code>terminalReceipt</code>, and <code>terminalReply</code></a> in that snapshot.
             </p>
             <p>If the turn yields to a background test command, call <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/src/gateway/agent-turn/agent-wait.ts#L57-L105"><code>agent.wait</code></a> with <code>resumed: true</code>. Once work resumes, read the <a href="https://github.com/openclaw/openclaw/blob/88b4716a1f2754cd245380c5390184a5eabafe4d/docs/gateway/protocol/rpc-talk-config-and-agents.md#L176">new <code>runId</code> and reply <code>payloads</code></a> from the result. A timeout before resumption still carries the original run ID.</p>
 
@@ -344,7 +333,7 @@ return await finalizeDispatchAndAudit(executed.state);</code></pre>
                 src="../assets/overview-state-owners.png"
                 alt="Four data objects in an OpenClaw turn: FinalizedMsgContext for inbound facts, SessionEntry and transcript for durable history, temporary model view for this turn, and ReplyPayload for outbound delivery"
               />
-              <figcaption>Splitting one turn into four data records makes every failure point to a single owner.</figcaption>
+              <figcaption>Compare the incoming test request, the stored conversation, the input the model received and the reply prepared for Telegram.</figcaption>
             </figure>
             <ol>
               <li><strong><code>FinalizedMsgContext</code> (inbound):</strong> Normalized channel facts. Check here first when message text, sender, or thread metadata looks wrong.</li>
@@ -370,7 +359,7 @@ return await finalizeDispatchAndAudit(executed.state);</code></pre>
                 src="../assets/openclaw-reading-route.png"
                 alt="Eight-part OpenClaw source route: main path, Gateway, routing and sessions, context and memory, capability assembly, security gates, multi-agent, and always-on recovery"
               />
-              <figcaption>With the single-turn path mapped out, each remaining chapter opens one boundary along it.</figcaption>
+              <figcaption>See Part 3 for when a follow-up takes effect and Part 8 for resuming the test fix after a restart.</figcaption>
             </figure>
             <div class="table-wrap">
               <table>
@@ -424,17 +413,6 @@ return await finalizeDispatchAndAudit(executed.state);</code></pre>
                   </tr>
                 </tbody>
               </table>
-            </div>
-
-            <div class="note key-point">
-              <p>
-                <strong>Five transferable takeaways:</strong>
-                (1) Normalize provider payloads before shared admission runs.
-                (2) Establish session address and turn order before picking a model.
-                (3) Let the model propose actions while a governed runtime executes them.
-                (4) Keep visible text, run completion, and channel delivery as separate signals.
-                (5) Base retry safety on durable claims and side-effect evidence.
-              </p>
             </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
