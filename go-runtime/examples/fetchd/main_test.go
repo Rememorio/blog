@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -64,6 +65,25 @@ func TestFetchHandlerPropagatesDeadline(t *testing.T) {
 
 	if !strings.Contains(recorder.Body.String(), "request deadline exceeded") {
 		t.Fatalf("response = %q, want deadline error", recorder.Body.String())
+	}
+}
+
+func TestFetchHandlerRejectsPartialBatch(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+
+	handler := fetchHandler{client: upstream.Client(), timeout: time.Second, maxTargets: 8}
+	for _, bad := range []string{"%zz", "https:/missing-host"} {
+		target := "/fetch?url=" + url.QueryEscape(upstream.URL) + "&url=" + bad
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusBadRequest || calls.Load() != 0 {
+			t.Errorf("url=%q: status = %d, upstream calls = %d, want 400 and 0", bad, recorder.Code, calls.Load())
+		}
 	}
 }
 

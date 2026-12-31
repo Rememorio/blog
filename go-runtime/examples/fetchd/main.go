@@ -36,14 +36,19 @@ func (h fetchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targets := r.URL.Query()["url"]
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid query string", http.StatusBadRequest)
+		return
+	}
+	targets := query["url"]
 	if len(targets) == 0 || len(targets) > h.maxTargets {
 		http.Error(w, "provide between 1 and 8 url parameters", http.StatusBadRequest)
 		return
 	}
 	for _, target := range targets {
 		parsed, err := url.ParseRequestURI(target)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			http.Error(w, "every url must be an absolute HTTP(S) URL", http.StatusBadRequest)
 			return
 		}

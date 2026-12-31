@@ -120,9 +120,7 @@
 
             <div class="evidence-note">
               <p>
-                <strong>Source baseline:</strong> code links and line ranges are verified against the
-                <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go development snapshot <code>f043823a</code></a> (2026-09-19);
-                the <code>CONNECT</code> close rule uses <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1525-L1528"><code>553df30b</code></a> (2026-10-22).
+                Follow HTTP/1 and Linux epoll through a request. The listener, buffer and polling examples use <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e"><code>f043823a</code></a>. The <code>CONNECT</code> example uses <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1525-L1528"><code>553df30b</code></a>. Request dispatch and outbound pooling follow Go 1.28rc1 with links into development snapshot <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a>.
                 Public contracts follow the <a href="https://pkg.go.dev/net/http">net/http</a>, <a href="https://pkg.go.dev/context">context</a>, and
                 <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> docs. The detailed source walk covers HTTP/1.x and Linux epoll.
               </p>
@@ -208,7 +206,7 @@
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-go">// Request shape used across all nine chapters
+              <pre><code class="language-text">Request used throughout the series
 GET /fetch?url=https://go.dev/&amp;url=https://pkg.go.dev/net/http
 
 incoming request
@@ -222,12 +220,35 @@ incoming request
             <h2>2. Run <code>fetchd</code> Before Reading Internals</h2>
             <p>
               The full runnable service lives in <a href="https://github.com/Rememorio/blog/tree/main/go-runtime/examples/fetchd">go-runtime/examples/fetchd</a>.
-              Its handler uses only the standard library: it derives a 1.5-second context from <code>r.Context()</code>, launches bounded workers,
-              and attaches that context to every outbound request.
+              Replace the second URL with <code>%zz</code> and send <code>/fetch?url=https://go.dev/&amp;url=%zz</code>. <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/url/url.go#L1190-L1195"><code>r.URL.Query()</code></a> drops the malformed pair. Starting one worker per remaining URL would give the caller a 200 with one result and no indication of which input failed.
+            </p>
+            <p>
+              We validate the whole batch before sending anything. <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/url/url.go#L964-L982"><code>url.ParseQuery</code></a> returns both the first URL and a decoding error. The handler checks that error first, then checks the count, schemes and hostnames. Any failure returns 400 and sends zero upstream requests. Once validation succeeds, all workers share a 1.5-second timeout.
             </p>
 
             <pre><code class="language-go">func (h fetchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    targets := r.URL.Query()["url"]
+    if r.Method != http.MethodGet {
+        http.Error(w, "GET requests only", http.StatusMethodNotAllowed)
+        return
+    }
+
+    query, err := url.ParseQuery(r.URL.RawQuery)
+    if err != nil {
+        http.Error(w, "invalid query string", http.StatusBadRequest)
+        return
+    }
+    targets := query["url"]
+    if len(targets) == 0 || len(targets) > h.maxTargets {
+        http.Error(w, "provide between 1 and 8 url parameters", http.StatusBadRequest)
+        return
+    }
+    for _, target := range targets {
+        parsed, err := url.ParseRequestURI(target)
+        if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" &amp;&amp; parsed.Scheme != "https") {
+            http.Error(w, "every url must be an absolute HTTP(S) URL", http.StatusBadRequest)
+            return
+        }
+    }
 
     ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
     defer cancel()
@@ -241,13 +262,15 @@ incoming request
     for range targets {
         batch = append(batch, &lt;-results)
     }
-    json.NewEncoder(w).Encode(batch)
+
+    w.Header().Set("Content-Type", "application/json")
+    if err := json.NewEncoder(w).Encode(batch); err != nil {
+        log.Printf("encode response: %v", err)
+    }
 }</code></pre>
 
             <p>
-              Three guardrails are built in. First, the handler caps input at eight URLs to bound fan-out.
-              Second, <code>results</code> has buffer capacity equal to the worker count, so an early return in future edits still leaves room for workers to deposit their results and exit.
-              Third, <code>NewRequestWithContext</code> carries inbound cancellation straight into <code>Transport</code>.
+              Each request starts at most eight workers. Each sends one result, so the entire batch fits in <code>results</code>. A worker can exit even before the collector starts reading. <code>NewRequestWithContext</code> carries inbound cancellation through the shared <code>ctx</code> to <code>Transport</code>.
             </p>
 
             <pre><code class="language-go">transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -314,7 +337,9 @@ for {
     // parsing and error responses omitted
 
     inFlightResponse = w
-    serverHandler{c.server}.ServeHTTP(w, w.req)
+    if err := c.server.HandleRequest(w, w.req); err != nil {
+        return
+    }
     inFlightResponse = nil
 
     w.cancelCtx()
@@ -326,7 +351,7 @@ for {
     // Wait for the next request: brief probe, release empty idle buffers, reacquire on data
 }</code></pre>
             <span class="source-caption">
-              Source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2139-L2306">the HTTP/1 loop in conn.serve</a>.
+              <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2164-L2268">HTTP/1 request loop with error responses and Hijack omitted</a>
             </span>
 
             <p>
@@ -363,7 +388,7 @@ for {
                   <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1828-L1836">reuse check</a>.
                 </li>
                 <li>
-                  <strong>Catching handler panics:</strong> a <code>defer</code> at the top of <code>conn.serve</code> recovers ordinary panics, logs the goroutine stack, and closes non-hijacked connections (<code>ErrAbortHandler</code> aborts silently without a stack trace). External writes already performed by the handler remain committed.
+                  If the handler panics in the serving goroutine, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925"><code>Server.HandleRequest</code></a> recovers and returns an error. Ordinary panics log a stack. <code>ErrAbortHandler</code> aborts silently. On error the HTTP/1 loop returns. Its <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2047-L2059">cleanup</a> cancels the active request and closes the connection unless ownership has transferred. The application remains responsible for writes already made.
                 </li>
               </ul>
             </details>
@@ -406,8 +431,7 @@ w = &amp;response{
             </span>
 
             <p>
-              <code>response</code> keeps <code>cancelCtx</code> private and calls <code>w.cancelCtx()</code> the moment <code>ServeHTTP</code> returns.
-              Any background goroutine that holds onto <code>r.Context()</code> will see <code>Done()</code> close as soon as the response finishes.
+              On a regular HTTP/1 connection, after <code>HandleRequest</code> returns normally, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2245-L2256"><code>conn.serve</code></a> calls <code>w.cancelCtx()</code> before <code>finishRequest()</code>. When a background goroutine sees <code>r.Context().Done()</code> close, response bytes may still be buffered. A test calling <code>srv.HandleRequest</code> directly has no outer connection loop to cancel the request.
               Put work that must outlive a request into a dedicated queue or worker pool with its own bounded context.
             </p>
 
@@ -453,63 +477,68 @@ w = &amp;response{
 
             <h2>5. How Outbound Work Enters <code>Transport</code></h2>
             <p>
-              <code>serverHandler.ServeHTTP</code> selects <code>Server.Handler</code> (falling back to <code>DefaultServeMux</code>),
-              handles <code>OPTIONS *</code>, cleans up multipart temp files on return, and calls into our handler. From there, each worker calls <code>h.client.Do(req)</code>.
+              <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925"><code>Server.HandleRequest</code></a> associates the request with the server’s parsing limits, then dispatches an ordinary GET to <code>Server.Handler</code>, falling back to <code>DefaultServeMux</code>. In <code>fetchd</code> each worker then calls <code>h.client.Do(req)</code>.
             </p>
+            <details>
+              <summary>Testing server query limits with Go 1.28rc1</summary>
+              <p><a href="../version-evolution/#upgrade">Chapter IX</a> sets an eight-entry parser limit. Calling <code>handler.ServeHTTP</code> directly bypasses server settings. Use the entry point below with a handler that checks <code>r.ParseQuery()</code> first. Eight URLs plus a trace parameter yield a 400. <code>HandleRequest</code> still returns a nil error because the handler processed the bad input normally.</p>
+            <pre><code class="language-go">// Go 1.28rc1
+srv := &amp;http.Server{
+    QueryLimits: url.QueryLimits{MaxValueCount: 8},
+    Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if err := r.ParseQuery(); err != nil {
+            http.Error(w, "invalid query string", http.StatusBadRequest)
+            return
+        }
+    }),
+}
+raw := strings.Repeat("url=https://go.dev/&amp;", 8) + "trace=1"
+req := httptest.NewRequest("GET", "/fetch?"+raw, nil)
+rec := httptest.NewRecorder()
+err := srv.HandleRequest(rec, req)
+fmt.Println(rec.Code, err) // 400 &lt;nil&gt;</code></pre>
+            <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925">Server.HandleRequest</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/serve_test.go#L8615-L8658">TestServerRequestQueryLimits</a></span>
+            </details>
+
             <pre><code class="language-text">worker calls client.Do
-  → try to borrow an idle connection
-  → otherwise queue a new dial
+  → try an idle HTTP/1 connection or a free HTTP/2 stream slot
+  → otherwise wait for capacity or a new dial to finish
   → write the HTTP request onto the connection
   → wait for response headers and body
   → read and close the body so the connection can return to the pool</code></pre>
-            <p>
-              <code>RoundTrip</code>, <code>getConn</code>, and <code>persistConn</code> are the exact standard-library stages behind those six steps.
-            </p>
-
-            <pre><code class="language-go">// Ordinary handler selection; OPTIONS * and multipart cleanup omitted.
-func (sh serverHandler) ServeHTTP(rw ResponseWriter, req *Request) {
-    handler := sh.srv.Handler
-    if handler == nil {
-        handler = DefaultServeMux
-    }
-    handler.ServeHTTP(rw, req)
-}</code></pre>
-            <span class="source-caption">
-              Source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3553-L3568">serverHandler.ServeHTTP</a>.
-            </span>
-
             <h3><code>RoundTrip</code> acquires a connection and picks the protocol</h3>
             <p>
-              <code>Client.Do</code> handles redirects and cookies; a single HTTP exchange goes to <code>Transport.RoundTrip</code>.
-              Inside <code>roundTrip</code>, the loop checks context cancellation, builds the target connection key, asks <code>getConn</code> for a connection,
-              and dispatches to HTTP/2 (<code>pconn.alt.RoundTrip</code>) or HTTP/1 (<code>persistConn.roundTrip</code>).
+              <code>Client.Do</code> handles redirects and cookies. For a regular GET, Go 1.28rc1’s <code>Transport.roundTrip</code> looks up a connection by target and proxy settings. HTTP/1 hands the cancel function to <code>persistConn</code> so its read loop can clean up the request after the body. HTTP/2 calls <code>RoundTrip</code> on a connection with a slot reserved.
             </p>
 
-            <pre><code class="language-go">for {
-    select {
-    case &lt;-ctx.Done():
-        return nil, context.Cause(ctx)
-    default:
-    }
+            <pre><code class="language-go">cm, err := t.connectMethodForRequest(req)
+if err != nil {
+    req.closeBody()
+    return nil, err
+}
 
-    treq := &amp;transportRequest{Request: req, ctx: ctx, cancel: cancel}
-    cm, err := t.connectMethodForRequest(treq)
-    pconn, err := t.getConn(treq, cm)
+pconn, canRetry, err := t.getConn(ctx, cm, req.wantsClose())
+if err != nil {
+    req.closeBody()
+    return nil, err
+}
 
-    if pconn.alt != nil {
-        resp, err = pconn.alt.RoundTrip(req) // HTTP/2 or alternate protocol
-    } else {
-        resp, err = pconn.roundTrip(treq)    // HTTP/1
+var resp *Response
+if pc, ok := pconn.cc.(*persistConn); ok {
+    resp, err = pc.roundTripWithCancel(ctx, cancel, req)
+    if err == nil {
+        // persistConn will call cancel.
+        cancel = nil
     }
+} else {
+    resp, err = pconn.cc.RoundTrip(req)
 }</code></pre>
             <span class="source-caption">
-              Source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/roundtrip.go#L22-L34">Transport.RoundTrip</a> and
-              <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L609-L729">Transport.roundTrip</a>.
+              <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L661-L711">Transport.roundTrip</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1190-L1206">getConn</a>
             </span>
 
             <p>
-              <code>getConn</code> checks the idle pool first and queues a dial on a miss. With <code>MaxConnsPerHost</code> set, excess requests wait in a per-host queue before any dial starts.
-              When goroutine profiles pile up near <code>getConn</code>, check whether the host cap and slow upstreams are forming a queue before blaming DNS.
+              <code>getConn</code> needs a connection that can take this request. An HTTP/1 connection must be idle for reuse. An HTTP/2 connection can take a new stream while another response is in flight. The Go 1.28rc1 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L640-L712">pool</a> tries to reserve capacity and uses the protocol and connection limit to decide when to dial. <a href="../transport-http2-diagnostics/">Chapter VIII</a> traces three concurrent requests through that decision.
             </p>
             <p>
               Once HTTP/1 yields a <code>persistConn</code>, <code>roundTrip</code> sends the write job to <code>writech</code> and registers the response waiter on <code>reqch</code>.
@@ -520,10 +549,10 @@ func (sh serverHandler) ServeHTTP(rw ResponseWriter, req *Request) {
             <details>
               <summary>Under the hood: detached dial contexts and bounded draining on early Close</summary>
               <p>
-                <strong>Detached dialing:</strong> <code>getConn</code> wraps the dial context with <code>context.WithoutCancel</code> so trace values remain intact while an in-flight TCP/TLS handshake can finish for another waiting request even if the original caller cancels. The caller still exits immediately on <code>treq.ctx.Done()</code>, and <code>wantConn</code> runs its own cancellation cleanup.
+                A request can time out while waiting for a connection. Go 1.28rc1 creates the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L272-L295">dial</a> context with <code>context.WithoutCancel</code> to retain trace values and gives the dial its own cancel function. A handshake already in progress can still serve the next request in the pool.
               </p>
               <p>
-                <strong>Bounded early-close drain:</strong> callers should still consume what they need and call <code>resp.Body.Close()</code>. On live HTTP/1 keep-alive connections with declared length at most 256 KiB (or unknown length), an early <code>Close</code> can return first while the read loop tries to drain unread bytes within 50 ms; reaching real EOF lets the connection rejoin the pool. Chapter VIII covers every branch and the <code>PutIdleConn</code> lab; see the <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L2596-L2624">HTTP/1 drain recovery path</a>.
+                <strong>Bounded early-close drain:</strong> callers should still consume what they need and call <code>resp.Body.Close()</code>. On live HTTP/1 keep-alive connections with declared length at most 256 KiB (or unknown length), an early <code>Close</code> can return first while the read loop tries to drain unread bytes within 50 ms; reaching real EOF lets the connection rejoin the pool. Chapter VIII covers every branch and the <code>PutIdleConn</code> lab; see the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2040-L2065">HTTP/1 drain recovery path</a>.
               </p>
             </details>
 
@@ -794,10 +823,10 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3596-L3742">ListenAndServe and Server.Serve</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2009-L2307">conn.serve</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1118-L1210">conn.readRequest</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3553-L3568">serverHandler.ServeHTTP</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/roundtrip.go#L22-L34">Transport.RoundTrip</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L609-L729">Transport.roundTrip</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L1554-L1687">getConn and dial queue</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925">Server.HandleRequest</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/roundtrip.go#L22-L34">Transport.RoundTrip</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L661-L711">Transport.roundTrip</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L640-L712">poolGetConn and cancellation</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L2973-L3051">persistConn.roundTrip</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/poll/fd_unix.go#L145-L182">internal/poll.FD.Read</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/poll/fd_poll_runtime.go#L80-L100">pollDesc.wait</a></li>

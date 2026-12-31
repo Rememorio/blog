@@ -117,7 +117,7 @@
 
             <div class="evidence-note">
               <p>
-                <strong>源码基线：</strong>正文代码与行号核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e">Go 开发快照 <code>f043823a</code></a>（2026-09-19）；<code>CONNECT</code> 关闭条件核对自 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1525-L1528"><code>553df30b</code></a>（2026-10-22）。
+                沿 HTTP/1 和 Linux epoll 读请求主线。监听、缓冲与网络轮询沿用 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e"><code>f043823a</code></a>，<code>CONNECT</code> 示例对应 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1525-L1528"><code>553df30b</code></a>。请求分派和出站连接池采用 Go 1.28rc1 的路径，链接指向开发快照 <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a>。
                 API 约定参照 <a href="https://pkg.go.dev/net/http">net/http</a>、<a href="https://pkg.go.dev/context">context</a> 与 <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> 文档。源码主线以普通 HTTP/1.x 和 Linux epoll 为例展开。
               </p>
             </div>
@@ -200,7 +200,7 @@
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-go">// 贯穿全系列的请求样例
+              <pre><code class="language-text">贯穿全系列的请求样例
 GET /fetch?url=https://go.dev/&amp;url=https://pkg.go.dev/net/http
 
 incoming request
@@ -214,11 +214,35 @@ incoming request
             <h2>二、先让 <code>fetchd</code> 真正跑起来</h2>
             <p>
               完整可运行代码放在 <a href="https://github.com/Rememorio/blog/tree/main/go-runtime/examples/fetchd">go-runtime/examples/fetchd</a>。
-              核心 handler 只用标准库：它从入站请求派生出带 1.5 秒超时的 <code>ctx</code>，按网址数量开出有上限的 worker，再把同一个 <code>ctx</code> 传给每一次出站请求。
+              把第二个网址换成 <code>%zz</code>，再请求 <code>/fetch?url=https://go.dev/&amp;url=%zz</code>。<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/url/url.go#L1190-L1195"><code>r.URL.Query()</code></a> 会丢掉转义错误的那一项。此时按切片长度启动 worker，客户端就会收到 200 和一条结果，连哪一项失败都无从得知。
+            </p>
+            <p>
+              我们约定整批通过校验才发请求。<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/url/url.go#L964-L982"><code>url.ParseQuery</code></a> 会同时返回第一个网址和解码错误，handler 先检查错误，再检查数量、协议和主机名。任何一项不合格，整批返回 400，上游收到零次请求。通过校验后，所有 worker 共用 1.5 秒的超时。
             </p>
 
             <pre><code class="language-go">func (h fetchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    targets := r.URL.Query()["url"]
+    if r.Method != http.MethodGet {
+        http.Error(w, "GET requests only", http.StatusMethodNotAllowed)
+        return
+    }
+
+    query, err := url.ParseQuery(r.URL.RawQuery)
+    if err != nil {
+        http.Error(w, "invalid query string", http.StatusBadRequest)
+        return
+    }
+    targets := query["url"]
+    if len(targets) == 0 || len(targets) > h.maxTargets {
+        http.Error(w, "provide between 1 and 8 url parameters", http.StatusBadRequest)
+        return
+    }
+    for _, target := range targets {
+        parsed, err := url.ParseRequestURI(target)
+        if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" &amp;&amp; parsed.Scheme != "https") {
+            http.Error(w, "every url must be an absolute HTTP(S) URL", http.StatusBadRequest)
+            return
+        }
+    }
 
     ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
     defer cancel()
@@ -232,12 +256,15 @@ incoming request
     for range targets {
         batch = append(batch, &lt;-results)
     }
-    json.NewEncoder(w).Encode(batch)
+
+    w.Header().Set("Content-Type", "application/json")
+    if err := json.NewEncoder(w).Encode(batch); err != nil {
+        log.Printf("encode response: %v", err)
+    }
 }</code></pre>
 
             <p>
-              这里提前埋了三道护栏：第一，每次最多收 8 个 URL，挡住无上限的 goroutine 扇出；第二，结果 channel 的容量和任务数相等，
-              哪怕以后代码改成提前返回，worker 放下结果时也不会死死卡住；第三，出站请求通过 <code>NewRequestWithContext</code> 绑定 <code>ctx</code>，让入站取消顺着调用链传进 <code>Transport</code>。
+              一次请求最多启动 8 个 worker，每个 worker 只发一条结果。<code>results</code> 恰好能装下这一批，即使收集方还没开始读，发送方也能退出。出站请求通过 <code>NewRequestWithContext</code> 接入同一个 <code>ctx</code>，入站取消会传到 <code>Transport</code>。
             </p>
 
             <pre><code class="language-go">transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -303,7 +330,9 @@ for {
     // 省略请求解析与错误响应
 
     inFlightResponse = w
-    serverHandler{c.server}.ServeHTTP(w, w.req)
+    if err := c.server.HandleRequest(w, w.req); err != nil {
+        return
+    }
     inFlightResponse = nil
 
     w.cancelCtx()
@@ -315,7 +344,7 @@ for {
     // 等下一请求：短暂探测；空闲且缓冲为空时归还缓冲，数据到达后再取回
 }</code></pre>
             <span class="source-caption">
-              对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2139-L2306">conn.serve 的 HTTP/1 循环</a>。
+              <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2164-L2268">普通 HTTP/1 请求循环，省略错误响应与 Hijack 分支</a>
             </span>
 
             <p>
@@ -350,7 +379,7 @@ for {
                   <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/server.go#L1828-L1836">复用检查</a>在回完响应后直接结束。
                 </li>
                 <li>
-                  <strong>panic 恢复兜住连接循环：</strong><code>conn.serve</code> 顶部的 <code>defer</code> 会恢复普通 panic、打印当前 goroutine 堆栈并关闭未接管的连接；<code>ErrAbortHandler</code> 专门用来静默中止连接且不打堆栈。它保住的是进程不崩，已经发出去的外部写入或数据库修改仍要靠业务自己收尾。
+                  如果 handler 在当前 goroutine 中 panic，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925"><code>Server.HandleRequest</code></a> 会恢复并返回错误。普通 panic 会留下堆栈，<code>ErrAbortHandler</code> 则静默中止。HTTP/1 循环收到错误直接返回，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2047-L2059">退出时</a>取消在途请求并关闭未接管的连接。已经写出的数据仍需业务处理。
                 </li>
               </ul>
             </details>
@@ -393,8 +422,7 @@ w = &amp;response{
             </span>
 
             <p>
-              <code>cancelCtx</code> 藏在 <code>response</code> 里，不暴露给 handler。只要 <code>ServeHTTP</code> 一返回，连接循环马上调用 <code>w.cancelCtx()</code>。
-              因此如果 handler 随手起一个后台 goroutine 并塞进 <code>r.Context()</code>，响应刚发完，那个后台任务就会立刻看到 <code>Done()</code> 关闭。
+              在普通 HTTP/1 连接上，<code>HandleRequest</code> 正常返回后，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L2245-L2256"><code>conn.serve</code></a> 先调用 <code>w.cancelCtx()</code>，随后才执行 <code>finishRequest()</code>。因此后台 goroutine 看到 <code>r.Context().Done()</code> 关闭时，响应可能还留在写缓冲里。测试若只调用 <code>srv.HandleRequest</code>，就没有外层连接循环替你取消请求。
               真正需要活得比单次请求久的后台任务，应该交给有独立生命周期和超时上限的队列或常驻 worker。
             </p>
 
@@ -440,63 +468,68 @@ w = &amp;response{
 
             <h2>五、handler 发出出站请求后，<code>Transport</code> 做了什么</h2>
             <p>
-              <code>serverHandler.ServeHTTP</code> 很薄：挑出配置好的 <code>Server.Handler</code>（没配就退回 <code>DefaultServeMux</code>），
-              顺手处理通用 <code>OPTIONS *</code> 并在返回后清理表单上传临时文件，然后就进了我们的 <code>fetchHandler</code>，接着走到 <code>h.client.Do(req)</code>。
+              前面的 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925"><code>Server.HandleRequest</code></a> 会把服务器的解析限制关联到请求，再把普通 GET 交给 <code>Server.Handler</code>，未配置时使用 <code>DefaultServeMux</code>。在 <code>fetchd</code> 里，每个 worker 接着调用 <code>h.client.Do(req)</code>。
             </p>
+            <details>
+              <summary>用 Go 1.28rc1 测试服务器查询限制</summary>
+              <p><a href="../version-evolution/#upgrade">第九篇</a>给解析器设了 8 项的限制。直接调用 <code>handler.ServeHTTP</code> 会绕开服务器设置。要测这项限制，用下面的入口，让 handler 先检查 <code>r.ParseQuery()</code> 的错误。8 个网址加一个跟踪参数会得到 400，而 <code>HandleRequest</code> 返回的错误仍是 <code>nil</code>，因为 handler 正常处理了这条坏请求。</p>
+            <pre><code class="language-go">// Go 1.28rc1
+srv := &amp;http.Server{
+    QueryLimits: url.QueryLimits{MaxValueCount: 8},
+    Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if err := r.ParseQuery(); err != nil {
+            http.Error(w, "invalid query string", http.StatusBadRequest)
+            return
+        }
+    }),
+}
+raw := strings.Repeat("url=https://go.dev/&amp;", 8) + "trace=1"
+req := httptest.NewRequest("GET", "/fetch?"+raw, nil)
+rec := httptest.NewRecorder()
+err := srv.HandleRequest(rec, req)
+fmt.Println(rec.Code, err) // 400 &lt;nil&gt;</code></pre>
+            <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925">Server.HandleRequest</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/serve_test.go#L8615-L8658">TestServerRequestQueryLimits</a></span>
+            </details>
+
             <pre><code class="language-text">worker 调用 client.Do
-  → 先找一条现成的空闲连接
-  → 没有就排队建一条新连接
+  → 先找空闲的 HTTP/1 连接或还有名额的 HTTP/2 连接
+  → 没有可用名额，等连接可用或新拨号完成
   → 拿到连接后把请求写出去
   → 等响应头和响应体回来
   → 读完并关闭 body，让连接有机会回池</code></pre>
-            <p>
-              下面看到的 <code>RoundTrip</code>、<code>getConn</code> 和 <code>persistConn</code>，正好就是这六步在标准库里的对应函数。
-            </p>
-
-            <pre><code class="language-go">// 省略 OPTIONS * 与 multipart 临时文件清理
-func (sh serverHandler) ServeHTTP(rw ResponseWriter, req *Request) {
-    handler := sh.srv.Handler
-    if handler == nil {
-        handler = DefaultServeMux
-    }
-    handler.ServeHTTP(rw, req)
-}</code></pre>
-            <span class="source-caption">
-              对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3553-L3568">serverHandler.ServeHTTP</a>。
-            </span>
-
             <h3><code>RoundTrip</code> 先拿连接，再分流协议</h3>
             <p>
-              <code>Client.Do</code> 外层管重定向和 Cookie；单次 HTTP 往返落在 <code>Transport.RoundTrip</code>。
-              公开方法校验完接收者后进入内部 <code>roundTrip</code> 循环：检查 <code>ctx</code> 是否已取消、算出连接目标键、找连接池要连接，
-              最后按协议分流——HTTP/2 走 <code>pconn.alt.RoundTrip</code>，HTTP/1 走 <code>persistConn.roundTrip</code>。
+              <code>Client.Do</code> 负责重定向和 Cookie。看一次普通 GET，Go 1.28rc1 的 <code>Transport.roundTrip</code> 根据目标和代理配置找连接。HTTP/1 把取消函数交给 <code>persistConn</code>，让读循环在响应体处理结束后清理请求。HTTP/2 在已经预留名额的连接上执行 <code>RoundTrip</code>。
             </p>
 
-            <pre><code class="language-go">for {
-    select {
-    case &lt;-ctx.Done():
-        return nil, context.Cause(ctx)
-    default:
-    }
+            <pre><code class="language-go">cm, err := t.connectMethodForRequest(req)
+if err != nil {
+    req.closeBody()
+    return nil, err
+}
 
-    treq := &amp;transportRequest{Request: req, ctx: ctx, cancel: cancel}
-    cm, err := t.connectMethodForRequest(treq)
-    pconn, err := t.getConn(treq, cm)
+pconn, canRetry, err := t.getConn(ctx, cm, req.wantsClose())
+if err != nil {
+    req.closeBody()
+    return nil, err
+}
 
-    if pconn.alt != nil {
-        resp, err = pconn.alt.RoundTrip(req) // HTTP/2 等扩展协议路径
-    } else {
-        resp, err = pconn.roundTrip(treq)    // HTTP/1
+var resp *Response
+if pc, ok := pconn.cc.(*persistConn); ok {
+    resp, err = pc.roundTripWithCancel(ctx, cancel, req)
+    if err == nil {
+        // persistConn will call cancel.
+        cancel = nil
     }
+} else {
+    resp, err = pconn.cc.RoundTrip(req)
 }</code></pre>
             <span class="source-caption">
-              对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/roundtrip.go#L22-L34">Transport.RoundTrip</a>、
-              <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L609-L729">Transport.roundTrip</a>。
+              <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L661-L711">Transport.roundTrip</a>、<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1190-L1206">getConn</a>
             </span>
 
             <p>
-              <code>getConn</code> 先试着从空闲池拿连接；没有现成的就排队拨号。配了 <code>MaxConnsPerHost</code> 后，连接额度用光的新请求会在单域名等待队列里排队。
-              因此在线上抓到大量协程停在 <code>getConn</code> 附近时，先排查连接上限配小了还是上游回包慢把连接占住了，再查 DNS 与建连耗时。
+              <code>getConn</code> 要找一条能接下这次请求的连接。对 HTTP/1 来说，可以复用的连接得先空下来。对 HTTP/2 来说，一条正在回包的连接还可能接收新 stream。Go 1.28rc1 的<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L640-L712">连接池</a>会先尝试预留名额，再按连接上限和协议决定要不要拨号。<a href="../transport-http2-diagnostics/">第八篇</a>用三条并发请求拆开等待时间。
             </p>
             <p>
               拿到 HTTP/1 的 <code>persistConn</code> 后，<code>roundTrip</code> 把写请求递给 <code>writech</code>，把等响应的回执递给 <code>reqch</code>。
@@ -507,10 +540,10 @@ func (sh serverHandler) ServeHTTP(rw ResponseWriter, req *Request) {
             <details>
               <summary>展开看源码细节：拨号为什么脱离单个请求取消，以及提前 Close 时的有界排空</summary>
               <p>
-                <strong>拨号上下文与请求等待分开管：</strong><code>getConn</code> 拨号时用 <code>context.WithoutCancel</code> 保留请求附带的 trace 值，同时暂时脱开单次请求的取消信号——因为已经在半路上的 TCP/TLS 握手建完后，马上还能给下一个请求复用。调用方自己依然盯着 <code>treq.ctx.Done()</code>，超时会立刻返回错误；<code>wantConn</code> 也有独立的取消清理路径。
+                请求在等连接时超时，可以先结束等待。Go 1.28rc1 创建<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L272-L295">拨号</a>上下文时用 <code>context.WithoutCancel</code> 保留请求携带的 trace 值，另设取消函数。这样，一次尚未完成的握手仍有机会服务同池的下一个请求。
               </p>
               <p>
-                <strong>提前关闭响应体时的补救排空：</strong>业务代码仍应读完需要的响应并调用 <code>resp.Body.Close()</code>。当前快照里，如果连接还健康、开启了长连接且声明长度不超过 256 KiB（未知长度也符合），提前 <code>Close</code> 会先返回，由后台读循环在 50 毫秒内尝试把剩余字节排空；真读到 EOF 且其他复用条件都满足，连接才回池。详细分支和 <code>PutIdleConn</code> 验证见<a href="../transport-http2-diagnostics/">第八篇</a>，源码见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L2596-L2624">HTTP/1 排空补救路径</a>。
+                <strong>提前关闭响应体时的补救排空：</strong>业务代码仍应读完需要的响应并调用 <code>resp.Body.Close()</code>。当前快照里，如果连接还健康、开启了长连接且声明长度不超过 256 KiB（未知长度也符合），提前 <code>Close</code> 会先返回，由后台读循环在 50 毫秒内尝试把剩余字节排空；真读到 EOF 且其他复用条件都满足，连接才回池。详细分支和 <code>PutIdleConn</code> 验证见<a href="../transport-http2-diagnostics/">第八篇</a>，源码见 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2040-L2065">HTTP/1 排空补救路径</a>。
               </p>
             </details>
 
@@ -780,10 +813,10 @@ casgstatus(gp, _Gwaiting, _Grunnable)</code></pre>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3596-L3742">ListenAndServe and Server.Serve</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L2009-L2307">conn.serve</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L1118-L1210">conn.readRequest</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/server.go#L3553-L3568">serverHandler.ServeHTTP</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/roundtrip.go#L22-L34">Transport.RoundTrip</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L609-L729">Transport.roundTrip</a></li>
-              <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L1554-L1687">getConn and dial queue</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/server.go#L3868-L3925">Server.HandleRequest</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/roundtrip.go#L22-L34">Transport.RoundTrip</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L661-L711">Transport.roundTrip</a></li>
+              <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L640-L712">poolGetConn and cancellation</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/transport.go#L2973-L3051">persistConn.roundTrip</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/poll/fd_unix.go#L145-L182">internal/poll.FD.Read</a></li>
               <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/internal/poll/fd_poll_runtime.go#L80-L100">pollDesc.wait</a></li>
