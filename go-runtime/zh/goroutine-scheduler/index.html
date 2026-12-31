@@ -143,7 +143,10 @@ func newproc(fn *funcval) {
 }</code></pre>
           <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L5332-L5478">runtime.newproc 与 newproc1</a>。</span>
 
-          <figure class="figure"><img src="../assets/go-statement-newproc.png" alt="go 语句到 runnable G 的源码路径：go h.fetch 经 newproc 和 newproc1 获取 G、准备 stack/goid、切换到 _Grunnable，再由 runqput 放入 runnext、local runq 或溢出到 global runq" /></figure>
+          <figure class="figure">
+            <img src="../assets/go-statement-newproc.png" alt="go h.fetch 进入 newproc，newproc1 准备栈和 goid 并把 G 标为 _Grunnable，随后 runqput 将它放进 runnext。" />
+            <figcaption>图中 <code>runnext</code> 原本为空，新 G 入槽后还要等调度器选中，才会执行 <code>h.fetch</code>。</figcaption>
+          </figure>
 
           <h3>3.1 <code>newproc1</code> 优先复用旧卡，再填初始现场</h3>
           <p>
@@ -174,8 +177,9 @@ casgstatus(newg, _Gdead, _Grunnable)</code></pre>
             本地队列减少锁争抢、保住 CPU 缓存热度；全局队列负责装溢出任务和兜底公平。
           </p>
           <p>
-            <code>newproc</code> 放任务时会先尝试塞进 <code>runnext</code>：新唤醒或刚创建的搭档协程马上接棒，并继承当前时间片剩下的额度，减少来回通信的等待；槽里原来的旧任务会被挪进普通本地队列。
-            要是 256 格本地队列也满了，<code>runqputslow</code> 会打包取走本地一半任务连同新 G 一起放进全局队列，让其他闲着的 P 能分摊压力。
+            <code>newproc</code> 给 <code>runqput</code> 传入 <code>next=true</code>，优先尝试把新 G 放进 <code>runnext</code>。调度器从这个槽取出 G 时，它可以接着用当前时间片。
+            若槽里已有任务，新 G 替换它，原来的 G 转去排本地队列。跳过 <code>runnext</code> 时，排本地队列的就是新 G 自己。
+            本地队列满时，<code>runqputslow</code> 尝试把队列里的一半任务和待入队的 <code>gp</code> 一起转到全局队列。若其他线程抢先取走了任务，<code>runqput</code> 会重试本地入队。
           </p>
 
           <pre><code class="language-go">if t-h &lt; uint32(len(pp.runq)) {
@@ -183,7 +187,7 @@ casgstatus(newg, _Gdead, _Grunnable)</code></pre>
     atomic.StoreRel(&amp;pp.runqtail, t+1)
     return
 }
-runqputslow(pp, gp, h, t) // 拆出一半本地任务 + 新 G → 全局队列</code></pre>
+runqputslow(pp, gp, h, t) // 尝试把一半本地任务和待入队的 gp 转到全局队列</code></pre>
           <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L7532-L7620">runqput 与 runqputslow</a>；P 队列字段见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L774-L820">runtime.p</a>。</span>
 
           <h3 id="find-runnable">3.3 <code>schedule</code> 与 <code>findRunnable</code> 怎样找下一份活</h3>
@@ -198,18 +202,20 @@ runqputslow(pp, gp, h, t) // 拆出一半本地任务 + 新 G → 全局队列</
 }</code></pre>
           <span class="source-caption">对应源码：<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L4149-L4247">runtime.schedule</a>。</span>
 
-          <figure class="figure"><img src="../assets/find-runnable-route.png" alt="Go findRunnable 主搜索环：先处理 timers、trace 和 GC，以及每 61 tick 的全局公平检查，再查 local runq、普通 global runq、netpoll 与 stealWork；任一来源找到 G 就返回 execute，未找到才继续；停放 M 前重查来源" /></figure>
+          <figure class="figure">
+            <img src="../assets/find-runnable-route.png" alt="findRunnable 在第三档从本地取到 G 并返回，跳过本轮后续的全局队列、网络轮询和工作窃取。" />
+            <figcaption>第 2 档只在 <code>schedtick % 61 == 0</code> 时优先查全局队列。本轮在第 3 档找到了 G，调度器就可以准备执行它。</figcaption>
+          </figure>
 
-          <p>
-            按顺序拆开这张找活地图（只要任何一步捞到任务就立刻返回执行）：
-          </p>
+          <p>按图中的顺序读 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L3401-L3814"><code>findRunnable</code></a> 的主要分支。</p>
           <ol>
-            <li><strong>先看系统级事务：</strong>检查到期的定时器、trace 读取器和待命的 GC 标记协程。</li>
-            <li><strong>每 61 轮照顾一次全局队列：</strong>每当 <code>schedtick % 61 == 0</code> 且全局队列有活，强制先从全局领一个，防止两个本地协程来回互醒把全局队列饿死。</li>
-            <li><strong>常规查本地再查全局：</strong>先读当前 P 的 <code>runnext</code> 和本地队列，空了再查全局队列。</li>
-            <li><strong>查网卡就绪事件：</strong>做一次非阻塞 <code>netpoll</code>，把刚收到数据的网络协程捞回来。</li>
-            <li><strong>去别的 P 批量顺活（工作窃取）：</strong>进入自旋的 M 调 <code>stealWork</code> 随机挑别的 P，一次顺走对方本地队列的一半——当场跑一个，剩下的装进自己队列，省去频繁跨 P 抢锁。</li>
-            <li><strong>真没活了才休眠：</strong>准备释放 P 并让线程 M 休眠前后，还会把全局队列、定时器与 netpoll 再复查一遍，防止“刚放进新任务，最后一个工人恰好睡着”的丢唤醒事故。</li>
+            <li>先处理到期的定时器，检查 trace 读取器和 GC 标记协程。</li>
+            <li>当 <code>schedtick % 61 == 0</code> 且全局队列非空时，先尝试从全局取一个 G，给长期排队的任务一次机会。</li>
+            <li><code>runqget</code> 先看当前 P 的 <code>runnext</code>，再看本地环形队列。图中的指针就停在这里。</li>
+            <li>本地没取到 G，且全局队列非空时，<code>globrunqgetbatch</code> 尝试取出一批 G。调度器返回一个，其余放入当前 P 的本地队列。</li>
+            <li>网络轮询器已初始化、有等待者且没有其他线程在轮询时，尝试用 <code>netpoll(0)</code> 非阻塞地查一次就绪事件。</li>
+            <li>允许自旋的 M 调用 <code>stealWork</code>，按随机顺序查看其他 P。从对方的本地环形队列窃取工作时，一次取走约一半的 G，选一个运行，其余留在本地。</li>
+            <li>准备停放 M 时，再检查队列、定时器和网络事件，以免漏掉刚到的工作。</li>
           </ol>
 
           <h3>3.4 <code>execute</code> 真正把任务切上 CPU</h3>

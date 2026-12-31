@@ -144,7 +144,10 @@ func newproc(fn *funcval) {
 }</code></pre>
           <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L5332-L5478">runtime.newproc and newproc1</a>.</span>
 
-          <figure class="figure"><img src="../assets/go-statement-newproc.png" alt="Source path from a go statement to a runnable G: go h.fetch enters newproc and newproc1, which obtains a G, prepares its stack and goid, changes status to _Grunnable, and lets runqput use runnext, the local run queue, or global overflow" /></figure>
+          <figure class="figure">
+            <img src="../assets/go-statement-newproc.png" alt="For go h.fetch, newproc calls newproc1 to prepare the stack, assign a goid and mark the G _Grunnable. Here runqput places it in runnext." />
+            <figcaption>In this example, <code>runnext</code> was empty. The new G waits there until the scheduler picks it to run <code>h.fetch</code>.</figcaption>
+          </figure>
 
           <h3>3.1 <code>newproc1</code> reuses a free G first</h3>
           <p>
@@ -175,8 +178,9 @@ casgstatus(newg, _Gdead, _Grunnable)</code></pre>
             Local queues avoid lock contention and keep CPU caches warm; the global queue handles overflow and cross-P fairness.
           </p>
           <p>
-            <code>newproc</code> calls <code>runqput</code> with <code>next=true</code>, placing the new G into <code>runnext</code> so tightly communicating goroutines hand off quickly and inherit the remaining time slice; any previous occupant shifts to the normal local queue.
-            When the 256-slot ring fills up, <code>runqputslow</code> moves half the local queue plus the new G onto the global queue so other Ps can share the burst.
+            <code>newproc</code> passes <code>next=true</code> to <code>runqput</code> to try the <code>runnext</code> slot first. A G picked from that slot can inherit the rest of the current time slice.
+            If the slot was occupied, the new G replaces its occupant and the displaced G heads to the local queue. When <code>runqput</code> skips the slot, the new G itself heads to the local queue.
+            If the ring is full, <code>runqputslow</code> tries to move half the queue and the pending <code>gp</code> to the global queue. If another thread took work first, <code>runqput</code> retries the local enqueue.
           </p>
 
           <pre><code class="language-go">if t-h &lt; uint32(len(pp.runq)) {
@@ -184,7 +188,7 @@ casgstatus(newg, _Gdead, _Grunnable)</code></pre>
     atomic.StoreRel(&amp;pp.runqtail, t+1)
     return
 }
-runqputslow(pp, gp, h, t) // half of local Gs + new G → global queue</code></pre>
+runqputslow(pp, gp, h, t) // Try to move half the local queue and the pending gp to the global queue.</code></pre>
           <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L7532-L7620">runqput and runqputslow</a>; P fields in <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/runtime2.go#L774-L820">runtime.p</a>.</span>
 
           <h3 id="find-runnable">3.3 How <code>schedule</code> and <code>findRunnable</code> pick the next G</h3>
@@ -200,18 +204,20 @@ runqputslow(pp, gp, h, t) // half of local Gs + new G → global queue</code></p
 }</code></pre>
           <span class="source-caption">Pinned source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L4149-L4247">runtime.schedule</a>.</span>
 
-          <figure class="figure"><img src="../assets/find-runnable-route.png" alt="The main Go findRunnable search loop checks timers, trace, and GC plus a global fairness check every 61 ticks, then the local queue, ordinary global queue, netpoll, and stealWork; a hit returns a G for execute immediately, and the scheduler rechecks sources before parking M" /></figure>
+          <figure class="figure">
+            <img src="../assets/find-runnable-route.png" alt="At step 3, findRunnable returns a local G and skips the later global queue check, network poll and work stealing." />
+            <figcaption>Step 2 gives the global queue priority when <code>schedtick % 61 == 0</code>. Here the local lookup at step 3 supplies the G.</figcaption>
+          </figure>
 
-          <p>
-            <code>findRunnable</code> returns as soon as any step succeeds:
-          </p>
+          <p>Trace the numbered steps through <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/runtime/proc.go#L3401-L3814"><code>findRunnable</code></a>.</p>
           <ol>
-            <li><strong>Runtime maintenance first:</strong> check due timers, trace readers, and waiting GC mark workers.</li>
-            <li><strong>Global fairness every 61 ticks:</strong> when <code>schedtick % 61 == 0</code> and the global queue is non-empty, pull from global first so ping-ponging local Gs cannot starve queued work.</li>
-            <li><strong>Local queue, then global queue:</strong> pop <code>runnext</code> or local <code>runq</code>, falling back to the global queue.</li>
-            <li><strong>Nonblocking netpoll:</strong> collect any I/O-ready Gs from the network poller.</li>
-            <li><strong>Batch work stealing:</strong> spinning Ms call <code>stealWork</code> against randomized victim Ps, grabbing roughly half of a victim's local queue—running one immediately and refilling their own local queue to cut cross-P contention.</li>
-            <li><strong>Recheck before parking:</strong> before releasing P and parking M, recheck queues, timers, and netpoll so newly arriving work never gets stranded with all workers asleep.</li>
+            <li>Process due timers and check for a trace reader or a GC mark worker.</li>
+            <li>When <code>schedtick % 61 == 0</code> and the global queue has work, try to take one G from it first to give queued work a turn.</li>
+            <li><code>runqget</code> checks the current P’s <code>runnext</code> slot and then its local ring. This is where the pointer stops in the diagram.</li>
+            <li>If the local lookup misses and the global queue has work, <code>globrunqgetbatch</code> tries to take a batch. The scheduler returns one G and puts any others on the current P’s local queue.</li>
+            <li>If the network poller is initialized, has waiters and no other thread is polling, try a nonblocking <code>netpoll(0)</code> for ready events.</li>
+            <li>An M allowed to spin calls <code>stealWork</code> to check other Ps in random order. When stealing from another P’s local ring, it takes roughly half the Gs, runs one and keeps the rest locally.</li>
+            <li>Recheck queues, timers and network events before parking M so newly arrived work can still run.</li>
           </ol>
 
           <h3>3.4 <code>execute</code> transitions runnable into running</h3>
