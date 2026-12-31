@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>长对话为什么有时秒回、有时突然变慢：看懂请求前缀 | Claude Code 源码阅读（十）</title>
+    <title>长对话变慢了，怎么判断提示词缓存是否命中 | Claude Code 源码阅读（十）</title>
     <meta
       name="description"
-      content="把前九篇全部串起来：从缓存断点摆放、动态内容挪到尾部、测试头整场粘住、大结果预览逐字节复用，到响应级缓存断层检测，读懂 Claude Code 怎样维护稳定的请求前缀。"
+      content="用两轮请求的 token 用量排查延迟。沿着工具定义、系统提示词和消息寻找前缀变化，再看一次性摘要、工具预览和缓存编辑如何影响读数。"
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="长对话为什么有时秒回、有时突然变慢：看懂请求前缀" />
+    <meta property="og:title" content="长对话变慢了，怎么判断提示词缓存是否命中" />
     <meta
       property="og:description"
-      content="Prompt Cache 的速度来自连续请求能否保持一字不差的前缀。这一篇拆清 Claude Code 为了护住这条前缀做的全部工程细节。"
+      content="用两轮请求的 token 用量排查延迟。沿着工具定义、系统提示词和消息寻找前缀变化，再看一次性摘要、工具预览和缓存编辑如何影响读数。"
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/fork-cache-prefix.png" />
@@ -55,247 +55,263 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code 源码阅读 · 第十篇</p>
-            <h1>长对话为什么有时秒回、有时突然变慢：看懂请求前缀</h1>
+            <h1>长对话变慢了，怎么判断提示词缓存是否命中</h1>
             <p class="lead">
-              修订单折扣单测聊到第 18 轮，前面十几轮都是两秒出字，怎么第 19 轮突然卡了十几秒、费用还猛涨了一截？
-              读到最后一篇，前面九篇的许多古怪设计终于汇成一条暗线：服务端缓存认的是<strong>从头开始一字不差的请求前缀</strong>，
-              Claude Code 几乎把半套运行时都围绕这条前缀精雕细琢。
+              排查订单折扣到了第 19 轮，你只问了一句“修好了吗”，等到第一个字出现却比上一轮久得多。先看这两次模型请求各复用了多少输入。哪怕只多了一句追问，前面也可能已经换过工具定义，或者整段排查过程刚被压成了一份摘要。
             </p>
             <div class="meta-line">
               <span>系列 10 / 10</span>
-              <span>终章收束：用前缀纪律串起全系列</span>
-              <span>范围：2026-03-31 公开镜像快照</span>
+              <span>从两次请求的用量变化查起</span>
+              <span>2026-03-31 公开镜像快照</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/fork-cache-prefix.png"
-                alt="一次性内部 Fork 复用父会话已经缓存的前缀 S，在断点后附上短任务 F；F 照常发送，但跳过写入旁路缓存尾部"
+                alt="一次性摘要请求沿用父会话前缀 S，把任务 F 放在缓存断点之后。F 仍作为输入发送和处理"
               />
-              <figcaption>把缓存断点停在共享前缀末尾，一次性旁路任务就能白蹭前面几万字的缓存，又不污染主线尾部。</figcaption>
+              <figcaption>S 是可以和主对话共享的输入，F 是这次才需要的摘要指令。这样布置断点，服务端有机会复用 S，F 仍按普通输入处理。</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              你可以把 Anthropic 的 Prompt Cache 想象成一本带书签的厚字典：只要下一轮翻开时，从第 1 页到书签那一页的每一个字、
-              每一个工具定义、甚至请求头里的开关都和上一轮完全一致，服务端就直接从书签后面接着读，又快又省钱；
-              可只要第 3 页悄悄多了一行字，书签后面几万字就全得重新算一遍。
-            </p>
-
             <div class="reading-contract">
-              <p>
-                <strong>这篇帮你搞清什么：</strong>看懂缓存断点在系统提示词和消息里各插在哪里；
-                明白延迟工具、晚连上的 MCP、测试请求头和超长工具输出替换分别怎么防止把前缀改花；
-                以及缓存真的突然掉了，客户端怎样自动对比前后请求找出嫌疑原因。
-              </p>
+              <p><strong>先算复用了多少，再查旧前缀在哪里变了。</strong> 同样是缓存读取量下降，替换旧日志、连接新工具和压缩对话会留下不同的线索。</p>
             </div>
 
             <div class="evidence-note">
-              <p>
-                <strong>资料范围：</strong>接口规则参考
-                <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic Prompt Caching 文档</a>；
-                客户端请求构造、替换状态与断层检测核对自
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 公开镜像快照</a>。
-              </p>
+              <p>缓存匹配规则与用量字段来自 <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic 提示词缓存文档</a>。断点、可选缓存编辑与诊断逻辑来自 <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026 年 3 月 31 日的公开镜像快照</a>。下表为演算示例。</p>
             </div>
-
-            <h2>一、书签怎么插：系统块和消息体各有规矩</h2>
-            <p>
-              在接口层，插书签靠的是 <code>cache_control</code> 字段。
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L430"><code>getCacheControl()</code> 与 <code>should1hCacheTTL()</code></a>
-              生成这个标记时，第一条纪律是<strong>会话中途别乱换缓存有效期（TTL）</strong>：
-              客户端在会话启动确定资格后会把结果缓存起来，避免聊到一半缓存标记突然从 5 分钟变成 1 小时，连带着把前缀形状改掉。
-            </p>
-
-            <p>
-              插书签的位置由两处把关：系统提示词块在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237"><code>buildSystemPromptBlocks()</code></a>
-              里加标记（注释特意提醒别乱拆多块，以免触碰 API 上限）；消息数组这边由
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109"><code>addCacheBreakpoints()</code></a>
-              只插<strong>一个</strong>消息级断点：
-            </p>
-
-            <figure class="shape-example">
-              <pre><code class="language-text">普通主线对话：
-  [系统 + 工具 + 稳定历史 S] + [本轮最新消息 U] ◀── 断点插在最后，顺手把 S + U 写进缓存
-
-一次性旁路任务（如生成摘要、记忆提炼，设置 skipCacheWrite）：
-  [父会话共享前缀 S] ◀── 断点往前移一格 + [一次性任务指令 F]
-  效果：白读 S 的热缓存；F 照常算输入，但不再为 S + F 写一份没人会接着聊的废缓存</code></pre>
-              <figcaption>把断点往前挪一格，是“蹭父会话缓存、不浪费缓存写入费”的核心技巧。</figcaption>
-            </figure>
-
-            <h2>二、把爱变动的东西统统挪出前缀</h2>
-            <p>
-              写代码的过程中，环境总在变：外部工具晚连上了、延迟工具刚被搜出来、某个实验开关临时打开了。
-              如果随手把这些新信息插在系统提示词或消息最开头，前缀立刻就断。Claude Code 沿着整个请求做了六处“防变动”隔离：
-            </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr>
-                    <th>容易变动的东西</th>
-                    <th>如果直接改开头会怎样</th>
-                    <th>源码怎么躲开前缀</th>
-                  </tr>
+                <tr>
+                  <th>响应 <code>usage</code> 中的输入</th>
+                  <th>第 18 轮</th>
+                  <th>第 19 轮</th>
+                </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td><code>CLAUDE.md</code> 与记忆</td>
-                    <td>每轮扫盘改写 <code>messages[0]</code>，前缀全作废</td>
-                    <td>进程内缓存读取结果，只在重载或压缩时刷新（第二篇）。</td>
-                  </tr>
-                  <tr>
-                    <td>延迟加载工具列表</td>
-                    <td>每发现一个新工具就改开头提示消息</td>
-                    <td>启用增量模式后，改在对话尾部追加 <code>deferred_tools_delta</code> 补丁（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1322-L1345"><code>claude.ts</code></a>）。</td>
-                  </tr>
-                  <tr>
-                    <td>晚连上的 Chrome / MCP 说明</td>
-                    <td>追加进系统提示词，直接打穿整条缓存</td>
-                    <td>改走尾部的 <code>mcp_instructions_delta</code>（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1347-L1356"><code>claude.ts</code></a>）。</td>
-                  </tr>
-                  <tr>
-                    <td>MCP 工具与内置工具混排</td>
-                    <td>新工具按字母插队，后面工具定义全移位</td>
-                    <td>内置工具固定连续排在最前，MCP 与顾问工具追加在后（第六篇）。</td>
-                  </tr>
-                  <tr>
-                    <td>动态 MCP 工具与全局缓存</td>
-                    <td>把某用户私有工具混进全局缓存范围</td>
-                    <td>检测到动态 MCP 工具时主动切出系统提示词的全局缓存路径（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230"><code>claude.ts</code></a>）。</td>
-                  </tr>
-                  <tr>
-                    <td>Beta 请求头（如快速模式、缓存编辑）</td>
-                    <td>中途开关一次头字段，服务端缓存键直接变</td>
-                    <td>一旦某请求头首次发出去，整场会话粘住持续发送，只在请求体里动态开关实际行为（<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1689"><code>claude.ts</code></a>）。</td>
-                  </tr>
+                <tr>
+                  <td>读取已有缓存 <code>cache_read_input_tokens</code></td>
+                  <td>80,000</td>
+                  <td>60,000</td>
+                </tr>
+                <tr>
+                  <td>新写入缓存 <code>cache_creation_input_tokens</code></td>
+                  <td>3,000</td>
+                  <td>24,000</td>
+                </tr>
+                <tr>
+                  <td>其余输入 <code>input_tokens</code></td>
+                  <td>100</td>
+                  <td>100</td>
+                </tr>
+                <tr>
+                  <td>合计</td>
+                  <td>83,100</td>
+                  <td>84,100</td>
+                </tr>
                 </tbody>
               </table>
             </div>
 
-            <h2>三、压缩和替换大输出时，照样死守逐字节一致</h2>
             <p>
-              除了防着新东西插队，还有两处最容易在不知不觉中把旧前缀改花的暗坑：<strong>缩短旧工具输出</strong>和<strong>压缩长历史</strong>。
+              第 19 轮仍命中 6 万 token。总输入只增加 1,000，读缓存却少了 2 万，写缓存多了 2.1 万。这值得比较两次请求的前半段。若复用量基本持平，用户感受到的等待也可能发生在模型调用之前，例如等待测试进程退出。
             </p>
 
-            <h3>3.1 大输出替换：见过的就冻住，换过的原样复用</h3>
+            <h2 id="一-书签怎么插-系统块和消息体各有规矩">一、服务端能复用到哪里</h2>
+
             <p>
-              跑完 <code>pnpm test</code> 吐出五万字日志时，客户端会把完整日志存盘，只把一小段预览放进消息。
-              这里藏着一个隐蔽的缓存杀手：假如第 5 轮时 A 日志没被替换、B 日志被换成了预览，结果第 6 轮重新算预算又把 A 替换了，
-              或者重新去硬盘读 B 拼出了一段多了个换行符的新预览——前面已经热好的前缀瞬间报废。
+              输入从开头到某个位置的连续部分叫前缀。Anthropic 按 <code>tools → system → messages</code> 的顺序构造前缀。假设只改了末尾的追问，前面的工具、系统提示词和旧消息仍可能匹配。若改变了最前面的工具定义，包含这处变化的旧前缀就用不上了。
             </p>
 
             <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L789"><code>ContentReplacementState</code></a>
-              立下了一条铁律：每条工具结果只做一次决定。
+              <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">显式断点</a>由 <code>cache_control</code> 标出，每次请求最多四个。服务端从每个断点向前查找已经写过的匹配项，每个断点最多查 20 个内容块位置，算上断点本身。假设上次写在第 100 块，这次只在第 119 块设断点，就还能查到第 100 块。移到第 120 块，最远只能查到第 101 块。这里数的是内容块，一条工具消息就可能带好几个。
+            </p>
+
+            <p>
+              除此之外，缓存还要达到模型规定的最小长度，且条目仍然可用。默认有效期是 5 分钟，命中会刷新，也可选择 1 小时。客户端<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L358-L374">构造标记</a>时，在常规路径上会<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L393-L433">缓存资格和来源名单</a>，每次再检查当前调用来源。Bedrock 有独立的显式设置。
+            </p>
+
+            <h3>1.1 为什么摘要指令放在断点后</h3>
+
+            <p>
+              启用缓存后，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237">系统提示词</a>按<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/api.ts#L321-L404">分块策略</a>给符合条件的块加标记。消息数组另选<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109">一个目标位置</a>，通常是最后一条消息。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L588-L621">用户消息</a>标在最后一块，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L633-L668">助手消息</a>末尾若是思考块则跳过该标记。
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">seenIds      = { A, B }
-replacements = { B: "结果已存入 /path/...，前 300 字符预览..." }
+              <pre><code class="language-text">主对话    [ S ] [ U ] │
+摘要请求  [ S ] │ [ F ]
 
-第 6 轮重新组装请求时：
-  · A（已见过、没替换） → 永久冻住保留原文，后续轮次保持不变
-  · B（已见过、已替换） → 直接查表贴回同一串字节，跳过重新读盘重拼
-  · C（本轮刚出现的新结果）→ 只有它参与本轮预算裁决</code></pre>
-              <figcaption>这也是第九篇坚持把替换账写进磁盘、第七篇 Fork 坚持克隆替换账的原因：跨轮、续跑和分叉都必须算出同一串字节。</figcaption>
-            </figure>
-
-            <h3>3.2 缓存编辑与摘要 Fork</h3>
-            <p>
-              同样的思路也贯穿了压缩：缓存已经变冷时，按时间直接把旧工具输出清空成占位文本，省下重算成本；
-              缓存还热着时，则走 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L295-L390"><code>cachedMicrocompactPath()</code></a>，
-              保持本地旧消息原样，在发请求时附上 <code>cache_edits</code> 指令，并在
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1528-L1533"><code>paramsFromContext</code> 构造前一次性消费</a>，
-              避免同轮重试时把删除指令发重或漏发。到了真要做全量压缩时，写摘要的那一轮也默认走共享前缀 Fork，尽量蹭完父会话最后一把热缓存。
-            </p>
-
-            <h2>四、缓存真掉了怎么办：用请求指纹抓现场</h2>
-            <p>
-              就算做了这么多防护，第 19 轮还是突然变慢了——到底是工具变了、系统提示词变了、测试头变了，还是单纯服务端缓存过期？
-              Claude Code 内置了一套缓存断层检测器
-              （<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L481"><code>promptCacheBreakDetection.ts</code></a>）。
-            </p>
-
-            <figure class="figure">
-              <img
-                src="../assets/prompt-cache-break-detection.png"
-                alt="缓存断层检测：发请求前记录系统提示词、工具列表、缓存标记、请求头等状态哈希，响应回来后对比 cache_read_input_tokens，排除预期的缓存编辑删除后输出变化清单"
-              />
-              <figcaption>它把客户端所有会影响缓存键的字段都留了指纹，响应一回来就能逐项对账排查。</figcaption>
+S  共享历史
+U  本轮追问
+F  整理折扣排查进展的指令</code></pre>
+              <figcaption>用竖线表示消息断点。假定整理后的任务指令单独占一条消息，前一条消息的末块可以加标记。</figcaption>
             </figure>
 
             <p>
-              每次发请求前，客户端调用 <code>recordPromptState()</code>，把系统提示词哈希、生效工具列表哈希（排除未发送的延迟工具）、
-              缓存标记哈希、请求头、模型、思考强度等全部记成一份指纹；
-              响应回来后，<code>checkResponseForCacheBreak()</code> 拿本轮的 <code>cache_read_input_tokens</code> 跟上一轮比对——
-              只有当跌幅超过 5% 且至少掉了 2,000 tokens，而且刚才没有排过预期的 <code>cache_edits</code> 删除时，
-              才把前后两份指纹里变了的字段拉出一张嫌疑清单供诊断。当然，如果清单里全都没变，那往往就指向服务端过期、驱逐或路由切换。
+              传统压缩的<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L1178-L1214">共享前缀分支</a>把摘要指令作为 <code>promptMessages</code> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L522-L556">接到父历史后面</a>，并<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L685-L702">传入 <code>skipCacheWrite</code></a>。它将断点目标移到倒数第二条消息。若 S 已命中，F 仍要计算，只省下为 S + F 单独写缓存的成本。若 S 未命中，S 本身仍可能产生写入。
             </p>
 
-            <h2>五、回头看全系列：十篇合在一起护同一件事</h2>
             <p>
-              读完第十篇，回头再扫一遍前九篇，十个模块彼此咬合成一套完整的工程系统：
+              这条指令属于摘要任务。该分支默认会尝试另存子任务记录。主对话接下来用的是<a href="../context-management/">第三篇</a>里的<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L588-L625">摘要消息和恢复材料</a>。这里还有个容易忽略的区别，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/extractMemories/extractMemories.ts#L395-L437">记忆提炼</a>设置的是 <code>skipTranscript</code>，它跳过子任务记录，调用处没有设置 <code>skipCacheWrite</code>。
+            </p>
+
+            <h2 id="二-把爱变动的东西统统挪出前缀">二、工具刚连上，前缀哪里会变</h2>
+
+            <p>
+              假设文档服务在会话中途连上，既提供 <code>mcp__docs__search</code>，也附带使用说明。工具定义和说明出现在请求的不同位置。
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr>
-                    <th>回头看前九篇</th>
-                    <th>表面在解决什么</th>
-                    <th>落到请求前缀与运行纪律上</th>
-                  </tr>
+                <tr>
+                  <th>变化</th>
+                  <th>客户端如何处理</th>
+                </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td>01 总览 &amp; 04 工具</td>
-                    <td>走通对话循环和本地动手</td>
-                    <td>把输入排队、工具分批、回执配对理顺成稳定主线。</td>
-                  </tr>
-                  <tr>
-                    <td>02 长期记忆</td>
-                    <td>跨会话记住 <code>pnpm test</code></td>
-                    <td>用内存缓存稳住 <code>messages[0]</code>，不在稳定轮次里反复改开头。</td>
-                  </tr>
-                  <tr>
-                    <td>03 上下文管理</td>
-                    <td>对话太长装不下</td>
-                    <td>先轻后重减压，热缓存优先用引用删除，迫不得已才重建新前缀。</td>
-                  </tr>
-                  <tr>
-                    <td>05 权限 &amp; 08 Hooks</td>
-                    <td>管住副作用与扩展流程</td>
-                    <td>钩子输出和拒绝原因按规范入队，避免随意篡改历史前缀。</td>
-                  </tr>
-                  <tr>
-                    <td>06 能力 &amp; 07 子代理</td>
-                    <td>接入技能、MCP 与分工协作</td>
-                    <td>内置工具固定在前保前缀；需要共享背景的子任务靠 Fork 照抄父前缀。</td>
-                  </tr>
-                  <tr>
-                    <td>09 记录与恢复</td>
-                    <td>关机重启接着干</td>
-                    <td>连同大结果替换账一起持久化，保证明天发出的字节和昨天一模一样。</td>
-                  </tr>
+                <tr>
+                  <td>新工具定义</td>
+                  <td><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367"><code>assembleToolPool()</code></a> 过滤被拒绝的 MCP 工具，分别排序内置和 MCP 工具，再按这个顺序拼接去重。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1374-L1396">可选顾问工具</a>排在常规工具之后。</td>
+                </tr>
+                <tr>
+                  <td>系统提示词缓存范围</td>
+                  <td>启用全局缓存功能时，若有<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230">实际展开的 MCP 工具</a>，客户端跳过系统提示词的全局缓存策略，仍可使用其他范围的标记。</td>
+                </tr>
+                <tr>
+                  <td>延迟工具名称</td>
+                  <td>启用 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/attachments.ts#L1454-L1475"><code>deferred_tools_delta</code></a> 可随消息补充变动。另一条路径会在<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1327-L1345">消息开头插入清单</a>。</td>
+                </tr>
+                <tr>
+                  <td>浏览器或服务器说明</td>
+                  <td>启用 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/attachments.ts#L1559-L1585"><code>mcp_instructions_delta</code></a> 可通过附件提供。关闭时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/prompts.ts#L579-L604">已连接服务提供的说明</a>进入<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/prompts.ts#L508-L520">默认系统提示词</a>。符合条件的 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1347-L1369">Chrome 搜索指引</a>也会追加到这里。</td>
+                </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <p>
+              分组排序保留了内置工具的顺序。要判断后面的系统提示词和消息能否命中，还得看这次请求实际带了哪些工具定义。另一个常见变化来自<a href="../memory-layer/">项目规则</a>。规则在硬盘上改了，只有<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/context.ts#L152-L189">用户上下文</a>真正带上新文本时，这处修改才会影响消息前缀。
+            </p>
+
+            <p>
+              快速模式和缓存编辑等部分 Beta 请求头会<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1442">保留首次启用的状态</a>。以缓存编辑为例，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1650-L1689">请求体</a>仍按当次开关、模型和来源决定是否带编辑指令。清理系统提示词时还会<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/systemPromptSections.ts#L60-L68">重置这些请求头的状态</a>。
+            </p>
+
+            <h2 id="三-压缩和替换大输出时-照样死守逐字节一致">三、旧日志缩短了，为什么读取量会下降</h2>
+
+            <h3 id="3-1-大输出替换-见过的就冻住-换过的原样复用">3.1 同一份日志，下轮还发哪一版</h3>
+
+            <p>
+              5 万字符的 <code>pnpm test</code> 纯文本超过 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L419-L429">Bash</a> 默认<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L55-L77">单条上限</a> 3 万。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L302-L333">成功落盘</a>后，消息里的 <code>&lt;persisted-output&gt;</code> 预览会被<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L550-L573">合计预算跳过</a>。下面这组结果则需要跨轮记住替换决定。
+            </p>
+
+            <p>
+              假设<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L447-L462">合计预算已开启</a>，八份新工具结果都符合条件，每份 2.8 万字符，归并为<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L600-L638">一条用户消息</a>。22.4 万超过<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/toolLimits.ts#L13-L49">默认的 20 万</a>。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L669-L692">选择器</a>挑出一份，剩下 19.6 万字符原文，实际发送时还要加预览。假设 A 被选中且写盘成功。
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-text">seenIds        A B C D E F G H
+replacements   A → 完整预览字符串（含路径）
+下次组装       A → 原预览      B 至 H → 原文</code></pre>
+              <figcaption>简化的进程内状态。A 至 H 是工具调用 ID。只有新出现的合格结果才可以被这套预算选中。</figcaption>
+            </figure>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L641-L667">按既有决定分组</a>后，A 直接取回原字符串。已保留的正文仍计入<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L796-L832">预算判断</a>，却不会被这套逻辑改成预览。若写盘失败，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L853-L875">该结果也按原文保留</a>。支持恢复的查询会<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L365-L394">另存替换记录</a>，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L960-L988">重启时按 ID 还原</a>。这能避免预览模板的变化改写旧输入。服务端缓存是否仍有效，要另查有效期。
+            </p>
+
+            <h3 id="3-2-缓存编辑与摘要-fork">3.2 把正文换成占位符，还是请求按引用删除</h3>
+
+            <p>
+              假设随后要清理 B。直接改成<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L422-L492">占位文本</a>，或者从请求中删掉 B，都会让覆盖 B 的旧前缀无法匹配。直接删除整个结果块还要处理工具调用与结果的配对。写入较短的新前缀后，后续请求才有机会复用新版。
+            </p>
+
+            <p>
+              在<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L291">可选的缓存编辑路径</a>中，假设此前请求就已启用相同协议，且 B 在最后一个缓存标记所在消息之前。客户端给 B 加上 <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3164-L3209"><code>cache_reference</code></a>，值取工具调用 ID。清理时仍发送原来的 B，在后面的用户消息中带上删除指令。下面只展示相关字段。
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-json">{"type":"cache_edits","edits":[{"type":"delete","cache_reference":"B"}]}</code></pre>
+              <figcaption>保留旧块的请求形状有利于查找原前缀。删除指令要求从供模型使用的上下文中移除 B，缓存读取量仍可能随之减少。</figcaption>
+            </figure>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1650-L1689">这条路径</a>要求功能和模型支持，且接口为第一方、来源为 <code>repl_main_thread</code>。客户端在构造重试参数前<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1528-L1539">取出一次待处理指令</a>，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3112-L3162">按引用去重</a>，把新指令放进最后一条用户消息，并记住位置。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/contentArray.ts#L21-L51">插入函数</a>放在最后一个工具结果之后，没有工具结果时则放在末块前。服务端返回后，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L866-L892">主循环</a>用累计删除量减去本次基线，得到这一轮报告的删除量。
+            </p>
+
+            <h2 id="四-缓存真掉了怎么办-用请求指纹抓现场">四、第 19 轮少读的两万 token 怎么查</h2>
+
+            <figure class="figure">
+              <img
+                src="../assets/prompt-cache-break-detection.png"
+                alt="缓存检测器比较同一来源的前后读数，先排除预期删除，再对降幅超过 5% 且至少 2,000 token 的请求检查变化"
+              />
+              <figcaption>先看有哪些内容被主动清理，再对照发生变化的请求字段。检测器记录的变化可以缩小排查范围。</figcaption>
+            </figure>
+
+            <p>
+              启用检测时，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1460-L1486"><code>recordPromptState()</code></a> 按<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L107-L158">调用来源和代理</a>保存信息，跳过 <code>defer_loading</code> 工具，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L247-L295">分别计算</a>系统文本、工具定义和系统块缓存标记的哈希，同时记录模型、Beta 设置和思考强度等。检测器没有记录整段消息正文的哈希，项目规则或旧日志的变化还需要单独对照。
+            </p>
+
+            <p>
+              先选两次可比较的请求。<code>compact</code> 与默认主线程 <code>repl_main_thread</code> 共用一份基线。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/promptCategory.ts#L36-L49">非默认输出样式</a>有单独的来源名，受跟踪的子代理按 <code>agentId</code> 区分。
+            </p>
+
+            <p>
+              收到响应后，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L2382-L2392">客户端</a>交给<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L437-L494">检测器</a>比较。检测器会跳过模型名中含 <code>haiku</code> 的响应。符合条件的首轮建立基线。<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L669-L698">压缩会重置基线</a>，<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L305-L375">排定缓存删除</a>和<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L511-L529">按时间清理</a>也能标记一次预期下降。其余情况下，读取量下降<strong>超过 5% 且至少减少 2,000 token</strong> 才进入进一步诊断。
+            </p>
+
+            <p>
+              示例从 8 万降到 6 万，降幅为 25%。先确认两次请求属于同一条主对话，再查有无预期清理。若没有，比较新接入工具的定义、系统块和消息中最早的差异。字段看起来都相同时，沿断点往回数内容块，并核对请求间隔与有效期。仅凭这些计数还无法区分服务端路由变化或条目被驱逐。
+            </p>
+
+            <h2 id="五-回头看全系列-十篇合在一起护同一件事">五、从一次变慢回查整个会话</h2>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                <tr>
+                  <th>想核实什么</th>
+                  <th>回到哪一篇</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr>
+                  <td>时间花在了等待命令还是生成回复？</td>
+                  <td><a href="../overview/">01 主循环</a> · <a href="../tools/">04 工具</a></td>
+                </tr>
+                <tr>
+                  <td>项目规则是否重载，旧消息是否被缩短？</td>
+                  <td><a href="../memory-layer/">02 记忆</a> · <a href="../context-management/">03 上下文</a></td>
+                </tr>
+                <tr>
+                  <td>有没有等待授权或执行额外检查？</td>
+                  <td><a href="../permissions/">05 权限</a> · <a href="../hooks-lifecycle/">08 钩子</a></td>
+                </tr>
+                <tr>
+                  <td>工具定义是否变化，比较的是哪一个代理？</td>
+                  <td><a href="../commands-skills-mcp/">06 工具来源</a> · <a href="../subagents-fork/">07 子代理</a></td>
+                </tr>
+                <tr>
+                  <td>重启后恢复的是哪一份预览？</td>
+                  <td><a href="../transcript-resume/">09 会话恢复</a></td>
+                </tr>
                 </tbody>
               </table>
             </div>
 
             <div class="note key-point">
-              <p>
-                <strong>全系列收尾的一句经验：</strong>
-                做长期运行的编程 Agent，模型能力决定上限，客户端工程决定它能不能又稳、又安全、又便宜地跑完五十轮。
-                把“给人看的界面、存硬盘的档案、发模型的请求”拆清楚，再用权限守住副作用、用前缀纪律守住缓存，整套系统就立住了。
-              </p>
+              <p><strong>第 19 轮复用了 6 万 token，较上轮少了 2 万。</strong> 要把这次等待归因于缓存，还需要把输入变化和首个输出到达的时间对上，并扣除测试、权限确认和钩子花掉的时间。</p>
             </div>
 
             <nav class="chapter-pager" aria-label="上下篇导航">
               <a href="../transcript-resume/">
                 <span class="pager-label">上一篇 · 第九篇</span>
-                <span class="pager-title">← 关掉终端再回来，Claude Code 怎样把会话原样接上</span>
+                <span class="pager-title">← 重开终端后，Claude Code 从哪里接着工作</span>
               </a>
               <a class="pager-next" href="../">
                 <span class="pager-label">系列完结</span>
@@ -305,15 +321,14 @@ replacements = { B: "结果已存入 /path/...，前 300 字符预览..." }
 
             <h2 id="sources">参考源码与文档</h2>
             <ul class="source-list">
-              <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic Prompt Caching 文档</a></li>
+              <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic 提示词缓存与用量字段</a></li>
               <li><a href="https://code.claude.com/docs/en/overview">Claude Code 官方概览</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L430">claude.ts：getCacheControl 与 1h TTL 资格缓存</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1689">claude.ts：全局缓存策略、增量补丁与粘滞请求头</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3048-L3237">claude.ts：addCacheBreakpoints 与系统提示词分块</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L483-L633">AgentTool.tsx：Fork 照抄父级前缀</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L390">microCompact.ts：时间清空与缓存编辑路径</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L849">toolResultStorage.ts：ContentReplacementState 冻结与原子性</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L698">promptCacheBreakDetection.ts：缓存断层记录与比对</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L393-L433">有效期选择</a>与<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109">消息断点</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237">系统块</a>与<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367">工具排序</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L522-L556">一次性任务输入</a>与<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L1178-L1214">摘要 fork</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L389-L412">替换状态</a>与<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L960-L988">会话重建</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3127-L3209">缓存编辑</a>与<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L866-L892">删除量</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L247-L295">记录请求变化</a>与<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L437-L494">判断异常下降</a></li>
             </ul>
           </section>
         </article>

@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Why Long Sessions Reply in Seconds—or Suddenly Slow Down: Inside the Request Prefix | Claude Code Source Notes (Part 10)</title>
+    <title>How to Check Prompt Cache Hits When a Long Session Slows Down | Claude Code Source Notes (Part 10)</title>
     <meta
       name="description"
-      content="Tie all nine earlier chapters together around byte-for-byte prefix stability: cache breakpoint placement, tail deltas, sticky beta headers, frozen output previews, and live cache-break detection."
+      content="Compare token usage across requests, then trace changes to tools, system instructions and messages. Learn how summary forks, tool previews and cache edits affect the numbers."
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="Why Long Sessions Reply in Seconds—or Suddenly Slow Down: Inside the Request Prefix" />
+    <meta property="og:title" content="How to Check Prompt Cache Hits When a Long Session Slows Down" />
     <meta
       property="og:description"
-      content="Prompt Cache speed depends on keeping consecutive request prefixes identical byte for byte. See every engineering guard Claude Code builds around that prefix."
+      content="Compare token usage across requests, then trace changes to tools, system instructions and messages. Learn how summary forks, tool previews and cache edits affect the numbers."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/fork-cache-prefix.png" />
@@ -55,247 +55,263 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code Source Notes · Part 10</p>
-            <h1>Why Long Sessions Reply in Seconds—or Suddenly Slow Down: Inside the Request Prefix</h1>
+            <h1>How to Check Prompt Cache Hits When a Long Session Slows Down</h1>
             <p class="lead">
-              Eighteen turns into fixing <code>discount.test.ts</code> in the order-service repo, replies have been streaming back in two seconds—then turn 19 stalls for fifteen seconds and spikes your spend.
-              In this final chapter, the curious design choices from the first nine parts connect into one throughline: server-side prompt caching matches a
-              <strong>byte-for-byte identical request prefix from the very start</strong>, and half of Claude Code's runtime is engineered to protect it.
+              By turn 19 of a discount investigation, your only question is “Is it fixed?” Yet the first word takes much longer to appear. Start by comparing how much input the last two model calls reused. A short follow-up can arrive just after a tool definition changed or the investigation was condensed into a summary.
             </p>
             <div class="meta-line">
               <span>Series 10 / 10</span>
-              <span>Series finale: prefix discipline across all ten chapters</span>
-              <span>Scope: 2026-03-31 public mirror snapshot</span>
+              <span>Comparing two requests</span>
+              <span>Public mirror, March 31, 2026</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/fork-cache-prefix.png"
-                alt="One-off internal Fork reuses cached parent prefix S and appends short task F after the breakpoint; F runs as normal input while skipping a throwaway tail cache write"
+                alt="A one-off summary request puts its task F after a breakpoint on the parent prefix S. The model still receives and processes F."
               />
-              <figcaption>Stopping the cache breakpoint at the end of the shared prefix lets one-off side tasks reuse tens of thousands of cached tokens while keeping the main tail clean.</figcaption>
+              <figcaption>S is input shared with the parent conversation. F is the instruction to summarize it. The service may reuse S while processing F as ordinary input.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              Think of Anthropic's Prompt Cache as a thick reference book holding a bookmark: whenever the next request opens with the exact same text,
-              tool definitions, and cache-relevant headers from page 1 through the bookmark, the server reads straight from the bookmark—fast and inexpensive.
-              Slip a single extra line onto page 3, and every token after it must be recomputed from scratch.
-            </p>
-
             <div class="reading-contract">
-              <p>
-                <strong>What this chapter covers:</strong> Where cache breakpoints land in system blocks and message arrays;
-                how deferred tools, late-connecting MCP servers, beta headers, and oversized output previews avoid mutating the prefix;
-                and how the client automatically compares request fingerprints whenever a cache drop occurs.
-              </p>
+              <p><strong>Measure reuse first, then locate the earliest prefix change.</strong> Replacing logs, connecting a tool and compacting history can all reduce cache reads. They leave different evidence.</p>
             </div>
 
             <div class="evidence-note">
-              <p>
-                <strong>Source scope:</strong> Caching rules follow the
-                <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic Prompt Caching docs</a>.
-                Client request assembly, replacement state, and cache-break detection are verified against the
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public mirror snapshot</a>.
-              </p>
+              <p><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic’s prompt caching guide</a> defines prefix matching and usage fields. Breakpoints, optional cache edits and diagnostics below follow the <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">March 31, 2026 public mirror</a>. The numbers are illustrative.</p>
             </div>
-
-            <h2>1. Placing the Bookmark: Separate Rules for System Blocks and Messages</h2>
-            <p>
-              On the wire, bookmarks are written with <code>cache_control</code>.
-              When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L430"><code>getCacheControl()</code> and <code>should1hCacheTTL()</code></a>
-              build that marker, their first rule is <strong>keep cache TTL steady across the session</strong>:
-              the client resolves 1-hour eligibility once at startup and memoizes the result so a session never switches mid-flight from a 5-minute TTL to a 1-hour TTL and alters the prefix shape.
-            </p>
-
-            <p>
-              Two builders control where markers sit. System prompt blocks are marked in
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237"><code>buildSystemPromptBlocks()</code></a>
-              (with comments explicitly warning against splitting into extra blocks that could hit API limits). On the message array,
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109"><code>addCacheBreakpoints()</code></a>
-              places <strong>a single</strong> message-level breakpoint:
-            </p>
-
-            <figure class="shape-example">
-              <pre><code class="language-text">Standard main conversation:
-  [System + tools + stable history S] + [Current turn message U] ◀── Breakpoint at the end; writes S + U to cache
-
-One-off side task (summary or memory extraction, with skipCacheWrite):
-  [Shared parent prefix S] ◀── Breakpoint shifted back one slot + [One-off task directive F]
-  Effect: Reads warm cache for S; computes F as regular input while skipping a throwaway cache write for S + F</code></pre>
-              <figcaption>Shifting the breakpoint back by one slot lets side tasks read the parent's warm cache while skipping throwaway cache-write fees.</figcaption>
-            </figure>
-
-            <h2>2. Moving Every Volatile Signal Out of the Prefix</h2>
-            <p>
-              Real coding sessions shift continuously: an external server finishes connecting, a deferred tool gets discovered, or a feature flag flips.
-              Dropping those updates into the system prompt or opening message would break the prefix immediately. Claude Code isolates six volatile inputs across the request:
-            </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr>
-                    <th>Volatile Input</th>
-                    <th>Impact If Placed at the Head</th>
-                    <th>How the Source Protects the Prefix</th>
-                  </tr>
+                <tr>
+                  <th>Input in response <code>usage</code></th>
+                  <th>Turn 18</th>
+                  <th>Turn 19</th>
+                </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td><code>CLAUDE.md</code> &amp; memory files</td>
-                    <td>Re-scanning disk rewrites <code>messages[0]</code> and breaks the prefix</td>
-                    <td>Memoized in process memory; refreshed only on reload or compaction (Part 2).</td>
-                  </tr>
-                  <tr>
-                    <td>Deferred tool list</td>
-                    <td>Each newly discovered tool mutates the opening prompt</td>
-                    <td>Delta mode appends a <code>deferred_tools_delta</code> patch at the tail (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1322-L1345"><code>claude.ts</code></a>).</td>
-                  </tr>
-                  <tr>
-                    <td>Late-connecting Chrome / MCP instructions</td>
-                    <td>Appending to the system prompt invalidates the entire cache</td>
-                    <td>Sent at the tail via <code>mcp_instructions_delta</code> (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1347-L1356"><code>claude.ts</code></a>).</td>
-                  </tr>
-                  <tr>
-                    <td>MCP tools mixed with built-in tools</td>
-                    <td>Alphabetical insertion shifts downstream tool schema offsets</td>
-                    <td>Built-in tools stay pinned in a contiguous front block; MCP and advisor tools append behind them (Part 6).</td>
-                  </tr>
-                  <tr>
-                    <td>Dynamic MCP tools vs. global cache</td>
-                    <td>User-private tools could mix into global cache scope</td>
-                    <td>Exits the global system-prompt cache path whenever dynamic MCP tools are detected (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230"><code>claude.ts</code></a>).</td>
-                  </tr>
-                  <tr>
-                    <td>Beta headers (fast mode, cache edits)</td>
-                    <td>Toggling a header mid-session mutates the server cache key</td>
-                    <td>Once sent, the header stays sticky for the rest of the session while request-body fields toggle live behavior (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1689"><code>claude.ts</code></a>).</td>
-                  </tr>
+                <tr>
+                  <td>Read from cache <code>cache_read_input_tokens</code></td>
+                  <td>80,000</td>
+                  <td>60,000</td>
+                </tr>
+                <tr>
+                  <td>Written to cache <code>cache_creation_input_tokens</code></td>
+                  <td>3,000</td>
+                  <td>24,000</td>
+                </tr>
+                <tr>
+                  <td>Other input <code>input_tokens</code></td>
+                  <td>100</td>
+                  <td>100</td>
+                </tr>
+                <tr>
+                  <td>Total</td>
+                  <td>83,100</td>
+                  <td>84,100</td>
+                </tr>
                 </tbody>
               </table>
             </div>
 
-            <h2>3. Byte-for-Byte Discipline During Large-Output Replacement and Compaction</h2>
             <p>
-              Alongside keeping new updates at the tail, two internal mechanisms can quietly mutate earlier messages if left unguarded:
-              <strong>shortening oversized tool results</strong> and <strong>compacting long history</strong>.
+              Turn 19 still reused 60,000 tokens. Total input grew by just 1,000, yet reads fell by 20,000 and writes rose by 21,000. Compare the beginning of those requests. If reuse had held steady, it would also make sense to look for time spent before the model call, such as waiting for the test process to exit.
             </p>
 
-            <h3>3.1 Large-Output Replacement: Freeze What Was Seen, Replay What Was Swapped</h3>
+            <h2 id="1-placing-the-bookmark-separate-rules-for-system-blocks-and-messages">1. How much of a request can the service reuse?</h2>
+
             <p>
-              When <code>pnpm test</code> produces 50,000 characters of logs, the client writes the full output to disk and puts a short preview into the message.
-              That creates a subtle cache hazard: if turn 5 kept log A intact and replaced log B with a preview, and turn 6 re-ran the budget to replace A as well—or re-read B from disk and rendered a preview with one extra newline—the entire warm prefix would break immediately.
+              A prefix is the continuous stretch of input from the beginning to a particular point. Anthropic builds it in the order <code>tools → system → messages</code>. Change just the final question and the tools, instructions and earlier messages can still match. Change the first tool definition and an old prefix spanning that change will no longer match.
             </p>
 
             <p>
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L789"><code>ContentReplacementState</code></a>
-              enforces one iron rule: every tool result is decided exactly once.
+              A request can mark up to four <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">explicit breakpoints</a> with <code>cache_control</code>. At each one the service looks backward for matching entries that were previously written, checking at most 20 content-block positions including the breakpoint itself. If the last write was at block 100, a single breakpoint at 119 can still find it. Move it to 120 and the search stops at 101. A single message can contain several tool result blocks.
+            </p>
+
+            <p>
+              The prefix must meet the model’s minimum length and the entry must still be available. The default lifetime is five minutes, refreshed on use. A one-hour option is available. When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L358-L374">building a marker</a>, the client normally <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L393-L433">remembers eligibility and the allowlist</a>, then checks the source of each call. Bedrock has a separate opt-in.
+            </p>
+
+            <h3>1.1 Why put the summary instruction after the breakpoint?</h3>
+
+            <p>
+              With caching enabled, the client marks eligible <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237">system prompt blocks</a> according to its <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/api.ts#L321-L404">splitting strategy</a>. For messages, it selects <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109">one target position</a>, usually the last message. A <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L588-L621">user message</a> gets the marker on its last block. For an <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L633-L668">assistant message</a> ending in a thinking block, the marker is skipped.
             </p>
 
             <figure class="shape-example">
-              <pre><code class="language-text">seenIds      = { A, B }
-replacements = { B: "Output saved to /path/..., first 300 chars preview..." }
+              <pre><code class="language-text">Main     [ S ] [ U ] │
+Summary  [ S ] │ [ F ]
 
-When turn 6 rebuilds the request:
-  · A (seen, kept intact) → Frozen as original text across all later turns
-  · B (seen, replaced)    → Replays the exact cached bytes from the map, skipping disk re-reads
-  · C (new this turn)     → Only C enters this turn's budget decision</code></pre>
-              <figcaption>This is why Part 9 writes the replacement ledger to disk and Part 7 clones it on fork: across turns, resumes, and forks, earlier history must emit identical bytes.</figcaption>
-            </figure>
-
-            <h3>3.2 Cache Edits and Summary Forks</h3>
-            <p>
-              The same thinking shapes compaction. Once the cache has cooled, time-based microcompaction clears stale tool outputs directly into placeholder text to cut recompute cost.
-              While the cache is still warm, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L295-L390"><code>cachedMicrocompactPath()</code></a>
-              leaves local messages intact, attaches <code>cache_edits</code> deletion directives to the request, and
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1528-L1533">consumes them once before building <code>paramsFromContext</code></a>
-              so retries inside the same turn send the deletions cleanly once. When full compaction finally runs, the summarization turn defaults to a shared-prefix fork so it gets one last hit off the parent's warm cache.
-            </p>
-
-            <h2>4. Catching Cache Drops Live with Request Fingerprints</h2>
-            <p>
-              Even with every safeguard active, turn 19 can still slow down—did a tool schema shift, did the system prompt change, did a beta header flip, or did the server cache simply expire?
-              Claude Code includes a built-in cache-break detector
-              (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L481"><code>promptCacheBreakDetection.ts</code></a>).
-            </p>
-
-            <figure class="figure">
-              <img
-                src="../assets/prompt-cache-break-detection.png"
-                alt="Cache break detection records hashes of system prompt, active tools, cache markers, and headers before each request, compares cache_read_input_tokens on response, excludes expected cache_edits, and lists changed fields"
-              />
-              <figcaption>Every client field that affects the cache key is fingerprinted before the request, so any sudden cache drop can be diffed immediately when the response lands.</figcaption>
+S  Shared history
+U  New question
+F  Summary instruction</code></pre>
+              <figcaption>The bar marks the message breakpoint. Assume normalization leaves the task in a separate message and the preceding message ends in an eligible block.</figcaption>
             </figure>
 
             <p>
-              Before each request, the client calls <code>recordPromptState()</code> to hash the system prompt, active tool schemas (excluding unsent deferred tools),
-              cache markers, request headers, model, and thinking budget.
-              Once the response arrives, <code>checkResponseForCacheBreak()</code> compares this turn's <code>cache_read_input_tokens</code> against the previous turn.
-              Whenever cache reads fall by more than 5% and at least 2,000 tokens—with zero expected <code>cache_edits</code> deletions queued—it diffs the two fingerprints to list every changed client field for diagnosis.
-              When every client field stays identical, the evidence points directly to server-side TTL expiry, eviction, or backend routing changes.
+              Traditional compaction’s <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L1178-L1214">prefix-sharing path</a> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L522-L556">appends the summary instruction</a> to the parent history as <code>promptMessages</code> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L685-L702">passes <code>skipCacheWrite</code></a>. This moves the target to the penultimate message. With a hit on S, the model still processes F. The saving comes from skipping a separate write for S + F. A miss can still cause a write for S itself.
             </p>
 
-            <h2>5. Zooming Out: Ten Chapters Protecting One System</h2>
             <p>
-              Reading Part 10 makes the first nine chapters snap together as one interlocking runtime:
+              The instruction belongs to the summary task, which normally attempts to record its own transcript. The main conversation continues with the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L588-L625">summary and recovery material</a> from <a href="../context-management/">Part 3</a>. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/extractMemories/extractMemories.ts#L395-L437">memory extractor</a> sets a different option, <code>skipTranscript</code>. That suppresses the fork transcript. Its call site does not set <code>skipCacheWrite</code>.
+            </p>
+
+            <h2 id="2-moving-every-volatile-signal-out-of-the-prefix">2. What changes when a tool connects?</h2>
+
+            <p>
+              Suppose a documentation server offering <code>mcp__docs__search</code> connects mid-session. It can bring both a callable tool definition and instructions for the model. The client has different places for them.
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr>
-                    <th>Earlier Chapters</th>
-                    <th>Surface Problem</th>
-                    <th>Runtime &amp; Prefix Discipline Underneath</th>
-                  </tr>
+                <tr>
+                  <th>Change</th>
+                  <th>How the client handles it</th>
+                </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td>01 Overview &amp; 04 Tools</td>
-                    <td>Running the loop and local actions</td>
-                    <td>Orders queued inputs, contiguous tool batches, and paired receipts into one steady main path.</td>
-                  </tr>
-                  <tr>
-                    <td>02 Memory Layer</td>
-                    <td>Remembering <code>pnpm test</code> across sessions</td>
-                    <td>Memoizes memory reads to keep <code>messages[0]</code> steady across ordinary turns.</td>
-                  </tr>
-                  <tr>
-                    <td>03 Context Management</td>
-                    <td>Keeping long sessions within limits</td>
-                    <td>Relieves pressure step by step, uses reference edits while cache is warm, and rebuilds a prefix only when required.</td>
-                  </tr>
-                  <tr>
-                    <td>05 Permissions &amp; 08 Hooks</td>
-                    <td>Controlling side effects and extensions</td>
-                    <td>Queues hook output and denial reasons cleanly at the tail while keeping earlier prefix history intact.</td>
-                  </tr>
-                  <tr>
-                    <td>06 Capabilities &amp; 07 Subagents</td>
-                    <td>Wiring skills, MCP, and delegated workers</td>
-                    <td>Pins built-in tools ahead of MCP churn; forks copy the parent prefix when workers need full live context.</td>
-                  </tr>
-                  <tr>
-                    <td>09 Transcript &amp; Resume</td>
-                    <td>Closing the terminal and coming back</td>
-                    <td>Persists replacement ledgers alongside JSONL archives so tomorrow's bytes match yesterday's.</td>
-                  </tr>
+                <tr>
+                  <td>New tool schema</td>
+                  <td><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367"><code>assembleToolPool()</code></a> filters denied MCP tools, sorts built-ins and MCP tools separately, then concatenates and deduplicates in that order. The optional <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1374-L1396">advisor tool</a> follows regular schemas.</td>
+                </tr>
+                <tr>
+                  <td>System prompt cache scope</td>
+                  <td>With global caching enabled, an <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1230">MCP tool rendered without deferral</a> causes the client to skip the global system prompt strategy. Other markers can still apply.</td>
+                </tr>
+                <tr>
+                  <td>Deferred tool names</td>
+                  <td>With <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/attachments.ts#L1454-L1475"><code>deferred_tools_delta</code></a> enabled, the client can attach changes to the conversation. The alternate path <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1327-L1345">prepends a list</a>.</td>
+                </tr>
+                <tr>
+                  <td>Browser or server instructions</td>
+                  <td><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/attachments.ts#L1559-L1585"><code>mcp_instructions_delta</code></a> can deliver instructions as attachments. With it off, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/prompts.ts#L579-L604">instructions from connected servers</a> go into the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/prompts.ts#L508-L520">default system prompt</a>. Eligible <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1347-L1369">Chrome search instructions</a> are also appended there.</td>
+                </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <p>
+              Grouping tools keeps built-ins in a stable order. To assess reuse of the system prompt and history that follow, compare the actual schemas sent. A <a href="../memory-layer/">project rule</a> has a different timeline. A disk edit affects the message prefix once <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/context.ts#L152-L189">user context</a> carries the new text.
+            </p>
+
+            <p>
+              Some beta headers, including those for fast mode and cache editing, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1405-L1442">stay enabled once activated</a>. For cache editing, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1650-L1689">request body</a> still depends on the current feature state, model and query source. Clearing the system prompt sections <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/systemPromptSections.ts#L60-L68">resets the header state</a>.
+            </p>
+
+            <h2 id="3-byte-for-byte-discipline-during-large-output-replacement-and-compaction">3. What happens to cache reads as logs shrink?</h2>
+
+            <h3 id="3-1-large-output-replacement-freeze-what-was-seen-replay-what-was-swapped">3.1 Which version of the log goes out next time?</h3>
+
+            <p>
+              A 50,000-character plain-text <code>pnpm test</code> result exceeds <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L419-L429">Bash’s</a> default <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L55-L77">individual limit</a> of 30,000. After a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L302-L333">successful write</a>, the <code>&lt;persisted-output&gt;</code> preview is <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L550-L573">excluded from the aggregate budget</a>. A different group of results illustrates why the client remembers replacement choices across turns.
+            </p>
+
+            <p>
+              Assume the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L447-L462">aggregate budget is on</a>. Eight new eligible results of 28,000 characters each merge into <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L600-L638">one user message</a>. The sum of 224,000 exceeds the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/toolLimits.ts#L13-L49">default 200,000</a>. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L669-L692">selector</a> picks one, leaving 196,000 characters of original text plus the preview. Suppose it picks A and the write succeeds.
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-text">seenIds          A B C D E F G H
+replacements     A → exact preview string including the path
+Next request     A → same preview      B through H → original text</code></pre>
+              <figcaption>Simplified in-memory state. A through H are tool call IDs. Only fresh eligible results can be selected for replacement by this budget.</figcaption>
+            </figure>
+
+            <p>
+              After <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L641-L667">grouping by prior decisions</a>, the client looks up the same string for A. Retained text still counts in the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L796-L832">budget calculation</a> but cannot be selected again by this mechanism. A failed write also <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L853-L875">leaves the original text in place</a>. Queries that support recovery <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L365-L394">save replacement records</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L960-L988">restore previews by ID</a> after a restart. This keeps a revised preview template from changing old input. The lifetime of the server entry is a separate question.
+            </p>
+
+            <h3 id="3-2-cache-edits-and-summary-forks">3.2 Replace a result locally or ask for deletion by reference?</h3>
+
+            <p>
+              Suppose the client now needs to clear B. Substituting a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L422-L492">placeholder</a> or removing B from the request changes the old prefix at B. Removing the entire result block also requires handling the corresponding tool call. Later requests can reuse the shorter prefix once it has been written.
+            </p>
+
+            <p>
+              For the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L291">optional cache editing path</a>, suppose earlier requests already used the same protocol and B appeared in a message before the one carrying the last cache marker. The client gives B a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3164-L3209"><code>cache_reference</code></a> equal to its tool call ID. To clear B, it still sends the old block and includes a deletion instruction in a later user message. Here are the relevant fields.
+            </p>
+
+            <figure class="shape-example">
+              <pre><code class="language-json">{"type":"cache_edits","edits":[{"type":"delete","cache_reference":"B"}]}</code></pre>
+              <figcaption>Keeping the old block in the request can help match the original prefix. The edit asks to remove B from the context available to the model, so cache reads can still fall.</figcaption>
+            </figure>
+
+            <p>
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1650-L1689">API adapter</a> requires feature and model support, the first-party provider and the exact source <code>repl_main_thread</code>. It <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1528-L1539">consumes pending edits once</a> before building retry parameters, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3112-L3162">deduplicates references</a>, inserts new edits in the last user message and remembers their position. The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/contentArray.ts#L21-L51">insertion helper</a> places them after the last tool result or, with no results, before the last block. On response, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L866-L892">query loop</a> subtracts its prior baseline from the cumulative deletion counter to measure this request’s reported deletions.
+            </p>
+
+            <h2 id="4-catching-cache-drops-live-with-request-fingerprints">4. Investigating the 20,000-token drop on turn 19</h2>
+
+            <figure class="figure">
+              <img
+                src="../assets/prompt-cache-break-detection.png"
+                alt="Cache diagnostics compare successive reads for a tracked source, skip expected deletion drops and investigate declines over 5% and at least 2,000 tokens."
+              />
+              <figcaption>Start with deliberate cleanup. The changed request fields can then narrow the investigation.</figcaption>
+            </figure>
+
+            <p>
+              When enabled, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1460-L1486"><code>recordPromptState()</code></a> groups observations by <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L107-L158">query source and agent</a>, excludes <code>defer_loading</code> tools and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L247-L295">hashes system text, tool schemas and system cache markers separately</a>. It also records model, beta settings and effort. The detector does not hash the full message history, so compare project rules and old logs separately.
+            </p>
+
+            <p>
+              First choose comparable requests. The <code>compact</code> source shares a baseline with the default <code>repl_main_thread</code> source. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/promptCategory.ts#L36-L49">Other output styles</a> have separate source names. Tracked subagents use their <code>agentId</code>.
+            </p>
+
+            <p>
+              On <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L2382-L2392">response</a>, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L437-L494">detector</a> skips models whose names contain <code>haiku</code>. The first eligible response sets a baseline. <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L669-L698">Compaction resets it</a>. Both <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L305-L375">scheduled cache deletions</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L511-L529">time-based cleanup</a> can flag an expected drop. Otherwise, a decline must be <strong>greater than 5% and at least 2,000 tokens</strong> to trigger further diagnostics.
+            </p>
+
+            <p>
+              Our example falls from 80,000 to 60,000, a 25% decline. Verify that both calls belong to the same main conversation, then check for expected cleanup. If there was none, compare the new tool schemas, system blocks and earliest changed message. When the recorded fields look identical, count blocks back from the breakpoint and compare the request interval with the lifetime. The counters alone cannot distinguish a routing change from eviction.
+            </p>
+
+            <h2 id="5-zooming-out-ten-chapters-protecting-one-system">5. Where to look next in the session</h2>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                <tr>
+                  <th>Question</th>
+                  <th>Further reading</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr>
+                  <td>Was the client waiting for a command or a reply?</td>
+                  <td><a href="../overview/">01 Query loop</a> · <a href="../tools/">04 Tools</a></td>
+                </tr>
+                <tr>
+                  <td>Did rules reload or history shrink?</td>
+                  <td><a href="../memory-layer/">02 Memory</a> · <a href="../context-management/">03 Context</a></td>
+                </tr>
+                <tr>
+                  <td>Was there a permission wait or another check?</td>
+                  <td><a href="../permissions/">05 Permissions</a> · <a href="../hooks-lifecycle/">08 Hooks</a></td>
+                </tr>
+                <tr>
+                  <td>Did the tools change? Which agent made each call?</td>
+                  <td><a href="../commands-skills-mcp/">06 Tool sources</a> · <a href="../subagents-fork/">07 Subagents</a></td>
+                </tr>
+                <tr>
+                  <td>Which preview came back after a restart?</td>
+                  <td><a href="../transcript-resume/">09 Session recovery</a></td>
+                </tr>
                 </tbody>
               </table>
             </div>
 
             <div class="note key-point">
-              <p>
-                <strong>Closing takeaway for the series:</strong>
-                In a long-running coding agent, the model sets the intelligence ceiling, while client engineering decides whether fifty turns run reliably, safely, and affordably.
-                Separating what the user sees, what persists to disk, and what reaches the API—then guarding side effects with permissions and guarding speed with prefix discipline—is what holds the system together.
-              </p>
+              <p><strong>Turn 19 reused 60,000 tokens, down 20,000 from the prior call.</strong> To connect the slowdown to caching, compare the input changes with time to first output and account for time spent on tests, permission prompts and hooks.</p>
             </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../transcript-resume/">
                 <span class="pager-label">Previous · Part 9</span>
-                <span class="pager-title">← Closing the Terminal and Coming Back: How Claude Code Resumes a Session</span>
+                <span class="pager-title">← Where Does Claude Code Pick Up After a Restart?</span>
               </a>
               <a class="pager-next" href="../">
                 <span class="pager-label">End of Series</span>
@@ -303,17 +319,16 @@ When turn 6 rebuilds the request:
               </a>
             </nav>
 
-            <h2 id="sources">Sources &amp; Docs</h2>
+            <h2 id="sources">Sources and Further Reading</h2>
             <ul class="source-list">
-              <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic Prompt Caching Docs</a></li>
-              <li><a href="https://code.claude.com/docs/en/overview">Claude Code Official Overview</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L360-L430">claude.ts: getCacheControl and 1h TTL eligibility memoization</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1207-L1689">claude.ts: global cache policy, tail deltas, and sticky headers</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3048-L3237">claude.ts: addCacheBreakpoints and system prompt blocks</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/AgentTool/AgentTool.tsx#L483-L633">AgentTool.tsx: Fork copying parent prefix verbatim</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/microCompact.ts#L253-L390">microCompact.ts: time-based clearing and cached microcompact</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L367-L849">toolResultStorage.ts: ContentReplacementState freezing and atomicity</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L28-L698">promptCacheBreakDetection.ts: cache-break fingerprinting and diffing</a></li>
+              <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Anthropic prompt caching and usage fields</a></li>
+              <li><a href="https://code.claude.com/docs/en/overview">Claude Code overview</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L393-L433">Cache lifetime selection</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3062-L3109">message breakpoints</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3213-L3237">System blocks</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367">tool order</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L522-L556">Fork inputs</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L1178-L1214">summary requests</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L389-L412">Replacement state</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L960-L988">session reconstruction</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L3127-L3209">Cache editing</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L866-L892">deletion counts</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L247-L295">Recording request changes</a> and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/promptCacheBreakDetection.ts#L437-L494">detecting a drop</a></li>
             </ul>
           </section>
         </article>
