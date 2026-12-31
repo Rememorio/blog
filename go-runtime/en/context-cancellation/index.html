@@ -9,7 +9,8 @@
     <meta property="og:title" content="Go Source Notes VI: Did the Goroutine Stop After Context Cancellation?" />
     <meta property="og:description" content="Calling cancel() rings a stop bell; cleanup, joining workers, and graceful server shutdown are three separate responsibilities." />
     <meta property="og:type" content="article" />
-    <meta property="og:image" content="../assets/cancellation-is-not-completion.png" />
+    <meta property="og:image" content="https://rememorio.github.io/blog/go-runtime/en/assets/cancellation-is-not-completion.png" />
+    <meta property="og:image:alt" content="The cancel() bell has rung. A worker is putting away a wrench, and the Wait() checkbox is still empty." />
     <link rel="canonical" href="https://rememorio.github.io/blog/go-runtime/en/context-cancellation/" />
     <link rel="alternate" hreflang="zh-CN" href="https://rememorio.github.io/blog/go-runtime/zh/context-cancellation/" />
     <link rel="alternate" hreflang="en" href="https://rememorio.github.io/blog/go-runtime/en/context-cancellation/" />
@@ -55,14 +56,17 @@
           <h1 class="long-title">Did the Goroutine Stop After <code>context</code> Cancellation?</h1>
           <p class="lead">
             Calling <code>cancel()</code> rings a stop bell: workers still have to hear it, put down their work, clean up open resources, and check out with whoever spawned them.
-            This chapter wires those four stages into one complete termination protocol—from <code>cancelCtx</code> all the way to <code>Server.Shutdown</code>.
+            When the <code>fetchd</code> handler receives the last result, how does it know the workers have closed their response bodies?
           </p>
           <div class="meta-line"><span>Source: Go development snapshot</span><span>Route: cancelCtx → timerCtx / AfterFunc → Request.Context → Shutdown</span><span>Lab: context_lab_test.go</span></div>
-          <figure class="hero-image"><img src="../assets/cancellation-is-not-completion.png" alt="Separating cancellation from completion in Go: workers begin cleanup after Done closes, an explicit Wait or join confirms they exited, and Cause preserves the reason" /></figure>
+          <figure class="hero-image figure">
+            <img src="../assets/cancellation-is-not-completion.png" alt="The cancel() bell has rung. A worker is putting away a wrench, and the Wait() checkbox is still empty." />
+            <figcaption>The clipboard represents a <code>WaitGroup</code>. In <code>fetchd</code>, workers use a result channel and close any response body before sending their result.</figcaption>
+          </figure>
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> a four-stage shutdown model—signal, worker exit, cleanup, and join—paired with the exact source of <code>cancelCtx</code>, <code>timerCtx</code>, <code>AfterFunc</code>, <code>WithoutCancel</code>, and <code>Server.Shutdown</code>.</p></div>
+          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> the four steps from cancellation through stopping work, cleaning up and joining workers, with source for <code>cancelCtx</code>, <code>timerCtx</code>, <code>AfterFunc</code>, <code>WithoutCancel</code>, and <code>Server.Shutdown</code>.</p></div>
 
           <div class="evidence-note">
             <p>
@@ -72,18 +76,17 @@
 
           <h2>1. Three Steps Remain After the Cancel Bell Rings</h2>
           <p>
-            Picture <code>fetchd</code> fetching two URLs when its 1.5-second deadline fires. Closing <code>Done()</code> broadcasts the stop signal,
-            while workers may still be waiting on sockets, computing, or sending results. Each worker must detect the signal at a blocking point or <code>select</code>,
-            close its response body and timers in <code>defer</code>, and exit while the handler waits on a <code>WaitGroup</code> or results channel to confirm completion.
+            Suppose <code>fetchd</code> is fetching two URLs when its 1.5-second deadline expires. One worker is still waiting for headers. The other is reading a response body. After <code>Done()</code> closes, the first worker may get an error from <code>client.Do</code> and the second from a body read.
+            Look at the two deferred calls in <a href="https://github.com/Rememorio/blog/blob/7eb888b75c7bea6ba8496de847bbd2a148a3c5ef/go-runtime/examples/fetchd/main.go#L76-L106"><code>h.fetch</code></a>. The worker defers sending the result first. Once it has a response, it defers <code>resp.Body.Close()</code>. Deferred calls run in reverse order, so by the time the result arrives, the worker has called <code>Close</code> on any body it received.
           </p>
           <p>
-            The complete sequence is <strong>signal → stop → cleanup → join</strong>.
+            <strong>Signal → stop → clean up → join.</strong> If workers sent their results before cleanup, the handler could receive the entire batch while response bodies were still open.
           </p>
           <div class="table-wrap"><table>
             <thead><tr><th>Stage</th><th>Owner</th><th>Proof of completion</th><th>Common omission</th></tr></thead>
             <tbody>
               <tr><td>Publish signal</td><td>Parent, deadline, or <code>cancel()</code></td><td><code>Done()</code> closed</td><td>Assuming workers vanished immediately</td></tr>
-              <tr><td>Observe &amp; stop</td><td>Each worker and blocking call</td><td>Function returns</td><td>Checking <code>ctx</code> only once before a loop</td></tr>
+              <tr><td>Observe &amp; stop</td><td>Each worker and blocking call</td><td>Return path entered</td><td>Checking <code>ctx</code> only once before a loop</td></tr>
               <tr><td>Cleanup</td><td>Code holding Body/Conn/Timer</td><td>Resources closed/stopped</td><td>Expecting <code>cancel()</code> to close sockets</td></tr>
               <tr><td>Join</td><td>Goroutine creator</td><td><code>WaitGroup</code>, <code>errgroup</code>, or done channel</td><td>Treating <code>cancel()</code> return as a join</td></tr>
             </tbody>
@@ -114,10 +117,9 @@
           <h2 id="cancelctx">3. How <code>cancelCtx</code> Propagates Across a Tree</h2>
           <pre><code class="language-text">fetchd's 1.5s budget expires:
 context records Err / Cause once and closes Done
-  → workers notice the signal in HTTP calls or select
-  → workers close response bodies and exit
-  → handler collects results or waits on WaitGroup
-  → all workers are now proven done</code></pre>
+  → pending HTTP calls or reads return
+  → workers close any response bodies and send their results
+  → the handler collects all results and tries to write JSON</code></pre>
           <p>
             <code>cancelCtx</code> embeds its parent. <code>done</code> initializes lazily via <code>atomic.Value</code> so contexts whose <code>Done()</code> is never touched avoid allocating a channel. <code>err</code> serves hot atomic reads while <code>mu</code> guards <code>children</code> and <code>cause</code>.
           </p>
