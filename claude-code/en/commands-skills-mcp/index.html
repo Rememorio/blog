@@ -6,13 +6,13 @@
     <title>How Slash Commands, Skills, and MCP Enter the Current Turn | Claude Code Source Notes (Part 6)</title>
     <meta
       name="description"
-      content="Separate the command catalog from the tool pool to see how user slash commands, model-called SkillTool, and external MCP servers enter a Claude Code turn, and why tool ordering protects the prompt cache."
+      content="A review command works, yet the model can’t find the document search tool. Trace both ways to invoke a skill and see how Claude Code registers, filters and calls MCP tools."
     />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="How Slash Commands, Skills, and MCP Enter the Current Turn" />
     <meta
       property="og:description"
-      content="See how slash commands, Skills, and MCP split across entry points, permission boundaries, and per-turn tool assembly."
+      content="A review command works, yet the model can’t find the document search tool. Trace both ways to invoke a skill and see how Claude Code registers, filters and calls MCP tools."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/capability-entry-cover.png" />
@@ -58,249 +58,281 @@
             <p class="eyebrow">Claude Code Source Notes · Part 6</p>
             <h1>How Slash Commands, Skills, and MCP Enter the Current Turn</h1>
             <p class="lead">
-              After fixing the order discount bug in <code>discount.test.ts</code>, you type <code>/cost</code> to check session spend,
-              ask the model to review the diff with your team's code-review Skill, and invoke a Jira-backed MCP tool to update the ticket.
-              All three get work done inside the session, yet under the hood they live in two separate tables and enter the turn through three distinct paths.
+              Orders qualify for a discount at 100 yuan.
+              Your <code>/check-discount</code> skill tells reviewers to look up the policy and check the tests at the threshold.
+              The command runs, yet Claude can’t find the document search tool.
+              Where do you start looking?
             </p>
             <div class="meta-line">
               <span>Series 6 / 10</span>
-              <span>Two tables: Command Catalog &amp; Tool Pool</span>
-              <span>Scope: 2026-03-31 public mirror snapshot</span>
+              <span>From review instructions to document search</span>
+              <span>Public mirror dated March 31, 2026</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/capability-entry-cover.png"
-                alt="Command catalog serves user slash commands and model-invoked SkillTool; built-in tools and MCP tools flow into the tool pool; MCP resources are read separately"
+                alt="Users select slash commands from a catalog. SkillTool can invoke eligible skills. Built-in and MCP tools share a pool, while resources are read separately."
               />
-              <figcaption>Once you split the command catalog from the tool pool, the roles of slash commands, Skills, and MCP fall straight into place.</figcaption>
+              <figcaption>The skill spells out the review steps. The search tool needs its own connection.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              When building your first extension for Claude Code, one question shows up immediately: should a new capability be a <code>/</code> command, a Skill, or an MCP server?
-              In the source code, Claude Code routes extensions into two tables:
-              the <strong>command catalog</strong> holds prompt templates and local shortcuts, while the <strong>tool pool</strong> holds executable actions exposed to the model API.
-            </p>
-
             <div class="reading-contract">
               <p>
-                <strong>What this chapter covers:</strong> What enters the command catalog and what enters the tool pool;
-                why certain slash commands finish locally with zero API calls; how <code>SkillTool</code> lets the model choose a Skill while keeping permission checks enforced;
-                and how connected MCP servers roll into the next turn while keeping the prompt cache prefix stable.
+                <strong>Trace two names.</strong> Look up <code>check-discount</code> in the command catalog to see who can expand the instructions.
+                Then look for <code>mcp__docs__search</code> in the tool pool to see how a search reaches the document server.
               </p>
             </div>
 
             <div class="evidence-note">
               <p>
-                <strong>Source scope:</strong> Product concepts follow the Claude Code
-                <a href="https://code.claude.com/docs/en/commands">commands</a>,
-                <a href="https://code.claude.com/docs/en/skills">skills</a>, and
-                <a href="https://code.claude.com/docs/en/mcp">MCP documentation</a>.
-                Loading, filtering, and merge logic is verified against the
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public mirror snapshot</a>.
+                The Claude Code docs cover <a href="https://code.claude.com/docs/en/commands">commands</a>, <a href="https://code.claude.com/docs/en/skills">skills</a>, and <a href="https://code.claude.com/docs/en/mcp">MCP</a>.
+                The walkthrough follows the interactive client in the <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">March 31, 2026 public mirror</a>.
+                The example server is named <code>docs</code>.
               </p>
             </div>
 
-            <h2>1. Two Tables, Two Jobs: Command Catalog and Tool Pool</h2>
+            <h2 id="1-two-tables-two-jobs-command-catalog-and-tool-pool">1. Where the review instructions live</h2>
+
             <p>
-              Start with the first table: the <strong>command catalog</strong>.
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands.ts#L445-L517"><code>getCommands()</code></a>
-              scans built-in commands (such as <code>/help</code> and <code>/compact</code>), bundled skills, project <code>skills/</code> folders,
-              plugin commands, workflow commands, and skills discovered dynamically at runtime.
+              Suppose the project’s <code>.claude/skills/check-discount/SKILL.md</code> includes this instruction.
+            </p>
+
+            <pre><code class="language-text">Look up the discount policy for orders of 100 yuan.
+Check $ARGUMENTS for cases at 99.99, 100.00, and 100.01 yuan.</code></pre>
+
+            <p>
+              The client loads project skills, plugins, built-in commands, and other entries.
+              It caches that work by directory.
+              Each call to <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands.ts#L445-L517"><code>getCommands()</code></a> rechecks availability and enablement.
+              Skills discovered while reading files go before the built-ins, unless an existing entry already has the same name.
             </p>
 
             <p>
-              Filesystem scans and dynamic imports are expensive, so loaded entries are memoized per working directory.
-              Visibility filtering still runs on every call because login state, model provider, and feature flags can change mid-session.
-              Dynamically discovered project skills are placed ahead of built-in commands so they stay close to the active repository, with name-based deduplication preventing collisions.
+              The interactive client also <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L832-L835">merges in MCP commands</a>.
+              A server can offer both a review prompt and a search tool.
+              The prompt joins the command catalog.
+              The tool joins the tool pool.
+              To make a search call, the client needs the server’s definition of the arguments that search accepts.
             </p>
 
-            <p>
-              Now look at the second table: the <strong>tool pool</strong>.
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367"><code>assembleToolPool()</code></a>
-              combines built-in tools like <code>Read</code>, <code>Edit</code>, and <code>Bash</code> with external MCP tools to produce the action list sent to the model API for the turn.
-              MCP feeds both sides and more: its tools join the tool pool, its prompt templates enter the command catalog, and its readable resources sit in a dedicated resource map.
-            </p>
-
-            <h2>2. Slash Commands: The Path You Type Yourself</h2>
-            <p>
-              When you type <code>/cost</code> or <code>/review</code> at the prompt,
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/slashCommandParsing.ts#L25-L60"><code>parseSlashCommand()</code></a>
-              splits out the command name and arguments and looks up the command catalog. If no entry matches and the input looks like a filesystem path (such as pasting <code>/usr/local/bin</code>),
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L309-L524"><code>processSlashCommand()</code></a>
-              passes it back through as an ordinary user message.
-            </p>
+            <h2 id="2-slash-commands-the-path-you-type-yourself">2. What happens after a slash command</h2>
 
             <p>
-              Once a command matches, execution splits into three branches by command type (<a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L550-L760">dispatch source</a>):
+              Given <code>/check-discount discount.test.ts</code>, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/slashCommandParsing.ts#L25-L60">parser</a> separates the command name from the filename argument.
+              If lookup fails, the client <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L332-L380">checks for an absolute path</a>.
+              A command-like name with no matching path produces an unknown-skill error.
+              An existing path goes through as ordinary input.
+            </p>
+
+            <h3>2.1 Who decides whether the main conversation continues?</h3>
+
+            <p>
+              Once the name resolves, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L525-L730">dispatcher</a> calls the handler for that command type.
+              The returned <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2701-L2745"><code>shouldQuery</code></a> tells the interface whether to ask the model for another reply in the main conversation.
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Command Type</th>
-                    <th>Examples &amp; Execution</th>
-                    <th>Calls the Model?</th>
+                    <th>Type</th>
+                    <th>Example</th>
+                    <th>Main conversation</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
                     <td><code>local-jsx</code></td>
-                    <td>Such as <code>/help</code> or <code>/resume</code>: mounts an interactive terminal view and finishes via callback.</td>
-                    <td>Depends on the callback; typically updates local UI only.</td>
+                    <td><code>/help</code> opens a view</td>
+                    <td>Stops unless the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L550-L612">callback</a> requests a reply</td>
                   </tr>
                   <tr>
                     <td><code>local</code></td>
-                    <td>Such as <code>/cost</code>: runs a local client function and prints output directly to the chat stream.</td>
-                    <td>Skips the model API.</td>
+                    <td><code>/cost</code> shows cost or subscription status</td>
+                    <td><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L657-L722">Stops after handling the result</a></td>
                   </tr>
                   <tr>
                     <td><code>prompt</code></td>
-                    <td>Such as a custom review command: expands into prompt messages, or launches a subagent when declaring <code>context: fork</code>.</td>
-                    <td>Enters the main model loop or a subagent loop.</td>
+                    <td><code>/check-discount</code> expands instructions</td>
+                    <td>Continues inline or hands the task to a subagent</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
             <p>
-              Prompt commands can also attach turn-scoped <code>allowedTools</code>, <code>model</code>, and <code>effort</code> overrides.
-              For example, a code-review Skill declaring <code>allowed-tools: Read</code> auto-approves file reads for that turn while keeping every other tool in the pool intact.
-              When the next ordinary turn begins, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2701-L2726"><code>REPL.tsx</code></a>
-              clears that temporary allowlist so auto-approvals from a Skill stay strictly scoped to its own turn.
+              <strong>To count model calls, look inside the handler.</strong> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands/cost/cost.ts#L6-L23"><code>/cost</code></a> reads existing usage or subscription data.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands/compact/index.ts#L4-L13"><code>/compact</code> also runs as <code>local</code></a>.
+              With no extra instructions it can try session memory first.
+              If it takes the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands/compact/compact.ts#L52-L108">traditional compaction path</a>, it <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L439-L467">asks a model for a summary</a> before returning, with a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L1281-L1326">direct streaming request</a> as one option.
+              The interface still receives <code>shouldQuery: false</code>.
             </p>
 
-            <h2>3. <code>SkillTool</code>: Letting the Model Reach for a Skill</h2>
+            <h3>2.2 How the filename reaches the prompt</h3>
+
             <p>
-              Slash commands depend on explicit user input. If you simply say, "Review the discount changes against our team checklist," how does the model pull in that review Skill on its own?
-              The bridge sits right inside the tool pool: <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L331-L430"><code>SkillTool</code></a>.
+              For an inline review, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/skills/loadSkillsDir.ts#L344-L354">skill loader</a> substitutes <code>discount.test.ts</code> for <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/argumentSubstitution.ts#L123-L143"><code>$ARGUMENTS</code></a>.
+              The client puts the instructions in a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L869-L919">message marked <code>isMeta</code></a> and returns any tool allowances, model choice, and effort setting for this turn.
+              The model now knows which file to check.
             </p>
 
             <p>
-              The model calls it like any other tool, supplying a skill name and optional arguments. The client handles the request in three steps:
+              With <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/skills/loadSkillsDir.ts#L215-L263"><code>allowed-tools: Read</code></a> in the skill’s settings, the interface adds <code>Read</code> to the command’s allow rules for this turn.
+              Other tools retain their own permission checks.
+              The next ordinary turn <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2701-L2745">clears that temporary allowance</a>.
             </p>
 
-            <ol>
-              <li><strong>Filter model-eligible skills:</strong> Merge local commands with MCP prompt commands, then filter out missing entries, commands flagged <code>disableModelInvocation</code>, and non-<code>prompt</code> entries—local actions like <code>/clear</code> and <code>/cost</code> stay out of the model's reach.</li>
-              <li><strong>Run permission checks:</strong> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L432-L578"><code>SkillTool.checkPermissions()</code></a> evaluates deny and allow rules first, auto-approving skills that declare safe properties only and asking the user for anything broader.</li>
-              <li><strong>Execute inline or forked:</strong> Standard skills inject their expanded instructions into the current turn via <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L621-L842">inline expansion</a>. Skills declaring <code>context: fork</code> run through <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L118-L288"><code>executeForkedSkill()</code></a>, running in an isolated subagent and returning its final conclusion as the tool result.</li>
-            </ol>
+            <h2 id="3-skilltool-letting-the-model-reach-for-a-skill">3. How a plain-language request can invoke the skill</h2>
 
-            <h2>4. How Connected MCP Servers Roll Into the Next Tool Pool</h2>
             <p>
-              External MCP servers are live processes—one may finish connecting halfway through your session, reconnect after a drop, or expose newly refreshed tools.
-              Claude Code therefore routes MCP capabilities through a continuously updated state pipeline:
+              If you ask for a review of the discount tests under team guidelines, the model can pick <code>check-discount</code> from its <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands.ts#L541-L581">skill list</a> and call the built-in <code>Skill</code> tool.
+              Here is just the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L291-L298">tool input</a>.
+            </p>
+
+            <pre><code class="language-json">{"skill": "check-discount", "args": "discount.test.ts"}</code></pre>
+
+            <p>
+              Each entry point has a switch.
+              Setting <code>user-invocable: false</code> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L529-L547">blocks direct invocation</a>.
+              Setting <code>disable-model-invocation: true</code> makes <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L398-L430"><code>SkillTool</code> reject model calls</a>, so a team can reserve a command for manual use.
+              A local command such as <code>/cost</code> fails the same handler’s <code>prompt</code> type check.
+            </p>
+
+            <p>
+              An <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L2043-L2073">ordinary MCP prompt</a> can show up among slash commands.
+              When building its lookup list, <code>SkillTool</code> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L77-L94">selects only MCP prompt entries marked <code>loadedFrom === 'mcp'</code></a> and merges them with local commands.
+              Local entries win name collisions.
+            </p>
+
+            <p>
+              For this project skill, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L432-L578">permission check</a> looks for a deny rule first and an allow rule second.
+              Without a match, automatic approval requires all populated properties to be on the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L875-L933">safe list</a>.
+              The earlier <code>allowed-tools: Read</code> setting produces a nonempty <code>allowedTools</code> array. That property is outside the list, so when the model invokes this skill without a matching rule, the tool returns <code>ask</code> for the current permission mode to handle.
+            </p>
+
+            <p>
+              After approval, an inline skill returns its instructions in <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L734-L805"><code>newMessages</code></a>.
+              The current model can then search the docs and read the tests.
+              With <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L621-L652"><code>context: fork</code></a>, the client gives a subagent the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/forkedAgent.ts#L191-L231">expanded text as a task</a> and waits for its <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L205-L282">result text</a>.
+              Include the filename and acceptance criteria so the subagent can check them independently.
+            </p>
+
+            <h2 id="4-how-connected-mcp-servers-roll-into-the-next-tool-pool">4. How the document server registers search</h2>
+
+            <p>
+              Suppose <code>docs</code> connects after the turn starts.
+              The client checks that the server advertises tools, then requests <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L1743-L1818"><code>tools/list</code></a> to fetch the definition of <code>search</code>.
+              It keeps the original server and tool names.
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/mcpStringUtils.ts#L34-L52">default naming rule</a> gives the client a distinct name, <code>mcp__docs__search</code>, even if another server also offers <code>search</code>.
             </p>
 
             <figure class="figure">
               <img
                 src="../assets/mcp-tool-pool.png"
-                alt="MCP servers connect via stdio, SSE, or HTTP, fetch tools, commands, and resources, batch-write into AppState.mcp, and feed fresh tool pool and system prompt assembly before each query"
+                alt="The client records search from docs as mcp__docs__search in MCP state. assembleToolPool filters and sorts tools. Prompts and resources stay separate."
               />
-              <figcaption>MCP servers write refreshed capabilities into AppState.mcp first; the REPL reassembles the tool pool from live state before each turn.</figcaption>
+              <figcaption>Check whether <code>docs</code> advertised <code>search</code>, then look for <code>mcp__docs__search</code> in the tool pool.</figcaption>
             </figure>
 
             <p>
-              Connection lifecycle lives in <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/useManageMCPConnections.ts#L134-L291"><code>useManageMCPConnections()</code></a>.
-              To keep several servers connecting at once from thrashing the UI, <code>flushPendingUpdates()</code> batches burst updates into a single state commit:
-              it removes old tools and commands matching the server's prefix and writes the refreshed set into <code>AppState.mcp</code>.
+              Several connections can finish close together.
+              A <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/useManageMCPConnections.ts#L203-L291">16 ms timer batches updates</a> to separate tool, command, and resource fields in <code>AppState.mcp</code>.
+              When <code>docs</code> supplies a fresh tool list, it replaces tools with that server’s prefix.
+              A new tool becomes available to the next assembly step once the update lands.
+            </p>
+
+            <h2 id="5-rebuilding-the-tool-pool-each-turn-and-protecting-the-cache-prefix">5. Why a tool in the pool can be absent from the request</h2>
+
+            <h3>5.1 Filtering and ordering tools</h3>
+
+            <p>
+              When the interface <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2437">builds the tool context</a>, it reads current MCP state.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367"><code>assembleToolPool()</code></a> selects built-ins for the permission mode and removes MCP tools covered by a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L253-L269">blanket tool or server denial</a>.
+              It sorts each group by name, puts built-ins first, then deduplicates by name.
+              Built-ins win ties at this step.
             </p>
 
             <p>
-              Inside <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L1743-L2000"><code>fetchToolsForClient()</code></a>,
-              every remote MCP tool is wrapped in the standard <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/MCPTool/MCPTool.ts#L27-L77"><code>MCPTool</code></a> adapter:
-              giving it a server-prefixed name, capping description length, and wiring up timeouts and large-output truncation.
-              Once wrapped, downstream permission stacks, hooks, and <code>tool_result</code> pairing handle it identically to built-in <code>Read</code> and <code>Bash</code>.
-            </p>
-
-            <h2>5. Rebuilding the Tool Pool Each Turn—and Protecting the Cache Prefix</h2>
-            <p>
-              Because MCP connections can change between turns,
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2437"><code>getToolUseContext()</code></a>
-              reads the latest MCP tool list straight from the global store before every loop iteration, then hands it to
-              <code>assembleToolPool()</code> and
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolPool.ts#L55-L79"><code>mergeAndFilterTools()</code></a>
-              for three operations: drop MCP tools matching deny rules, keep built-in tools on name collisions, and
-              <strong>pin every built-in tool in a fixed block at the front with MCP tools appended at the back</strong>.
+              Next, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolPool.ts#L55-L79"><code>mergeAndFilterTools()</code></a> merges in tools supplied at startup, giving those entries priority.
+              It sorts the two groups again and applies additional filtering in coordinator mode.
+              The default <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2746-L2772">system prompt</a> also uses the freshly read tools and connections.
             </p>
 
             <p>
-              That ordering protects prompt-cache reuse. If built-in and MCP tools were sorted alphabetically in one flat list, an MCP server named <code>aaa_jira</code> connecting mid-session
-              would jump to the top, shifting the JSON offset of dozens of built-in tool definitions and invalidating the server-side cache from byte zero.
-              Keeping built-in tools in a fixed contiguous head isolates MCP churn to the tail. Right afterward,
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2746-L2772"><code>getSystemPrompt()</code></a>
-              builds the system prompt from the exact same fresh list so the prompt text matches every callable tool one-to-one.
+              Consider just <code>Bash</code>, <code>Read</code>, and <code>mcp__docs__search</code>.
+              A single alphabetical sort could insert search before <code>Read</code>.
+              Sorting by group keeps <code>Bash</code> and <code>Read</code> together at the front when <code>docs</code> connects.
+              That prefix can remain eligible for cache reuse if the definitions and other request conditions stay stable.
+            </p>
+
+            <h3>5.2 Which tools make it into a request?</h3>
+
+            <p>
+              If tool search is active and <code>search</code> is deferred, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1152-L1172">request builder</a> checks the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolSearch.ts#L545-L580">set of discovered names</a>. A name can come from a <code>tool_reference</code> in a tool result or from <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/compact/compact.ts#L600-L614"><code>preCompactDiscoveredTools</code> on the compaction boundary</a>. A discovered tool can remain available after the original search result drops out of the history.
+              The name can appear before discovery.
+              The full definition travels with the request once the tool has been discovered.
+            </p>
+
+            <p>
+              When a call to <code>mcp__docs__search</code> is approved, the client sends <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L1858-L1882">the original name <code>search</code> and its arguments</a> to <code>docs</code> with a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L3081-L3109">timeout</a>.
+              The returned excerpt is paired with the call by <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/MCPTool/MCPTool.ts#L27-L77"><code>tool_use_id</code></a>.
+              If the policy says “at least 100 yuan,” the test at exactly <code>100.00</code> should expect a discount.
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Entry Point</th>
-                    <th>Triggered By</th>
-                    <th>Lookup Table</th>
-                    <th>Where Execution Lands</th>
+                    <th>Symptom</th>
+                    <th>First checks</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td>Slash command</td>
-                    <td>User types <code>/xxx</code></td>
-                    <td>Command catalog (local &amp; skills)</td>
-                    <td>Local UI, local chat output, expanded prompt, or forked subagent</td>
+                    <td>Manual invocation works, model invocation fails</td>
+                    <td>Skill type, invocation settings, and permissions</td>
                   </tr>
                   <tr>
-                    <td><code>SkillTool</code></td>
-                    <td>Model tool call</td>
-                    <td>Local commands + MCP prompt skills</td>
-                    <td>Injects skill body into the turn, or runs an isolated subagent and returns its receipt</td>
+                    <td>Server connected, search missing from pool</td>
+                    <td><code>tools/list</code>, MCP state, and blanket denials</td>
                   </tr>
                   <tr>
-                    <td><code>MCPTool</code></td>
-                    <td>Model tool call</td>
-                    <td>Tool pool (from <code>AppState.mcp.tools</code>)</td>
-                    <td>Calls the external MCP server and returns a wrapped <code>tool_result</code></td>
+                    <td>Tool present, definition absent from request</td>
+                    <td>Tool search settings, prior references and names on the compaction boundary</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
-            <div class="note key-point">
-              <p>
-                <strong>Takeaway:</strong> Placing an extension file on disk is only the beginning—the client still assembles it into the active turn.
-                Slash commands serve the user, <code>SkillTool</code> lets the model pull prompt templates on demand, and <code>MCPTool</code> calls external services.
-                Before each turn runs, all three read fresh state, filter blocked items, partition the tool list to protect the cache prefix, and clear permission checks before anything executes.
-              </p>
-            </div>
-
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../permissions/">
                 <span class="pager-label">Previous · Part 5</span>
-                <span class="pager-title">← How Claude Code Decides Whether to Allow, Deny, or Ask</span>
+                <span class="pager-title">← When Claude Code Allows, Denies, or Asks for Permission</span>
               </a>
               <a class="pager-next" href="../subagents-fork/">
                 <span class="pager-label">Next · Part 7</span>
-                <span class="pager-title">Delegating to a Subagent: Context Isolation and Prefix Reuse →</span>
+                <span class="pager-title">What Can a Subagent See from the Parent Session? →</span>
               </a>
             </nav>
 
             <h2 id="sources">Sources &amp; Docs</h2>
             <ul class="source-list">
-              <li><a href="https://code.claude.com/docs/en/commands">Claude Code Slash Commands Docs</a></li>
-              <li><a href="https://code.claude.com/docs/en/skills">Claude Code Skills Docs</a></li>
-              <li><a href="https://code.claude.com/docs/en/mcp">Claude Code MCP Docs</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands.ts#L353-L607">commands.ts: command and skill loading and filtering</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/slashCommandParsing.ts#L25-L60">slashCommandParsing.ts: slash command parsing</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L309-L760">processSlashCommand.tsx: three-branch command dispatch</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L77-L842">SkillTool.ts: validation, permissions, inline, and fork execution</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/useManageMCPConnections.ts#L134-L291">useManageMCPConnections.ts: batched MCP state sync</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L1743-L2000">mcp/client.ts: fetchToolsForClient</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/MCPTool/MCPTool.ts#L27-L77">MCPTool.ts: uniform MCP tool wrapper</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367">tools.ts: assembleToolPool</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolPool.ts#L55-L79">toolPool.ts: partitioned sorting for prefix stability</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2392-L2772">REPL.tsx: per-turn tool and system-prompt assembly</a></li>
+              <li><a href="https://code.claude.com/docs/en/commands">Claude Code commands</a></li>
+              <li><a href="https://code.claude.com/docs/en/skills">Claude Code skills</a></li>
+              <li><a href="https://code.claude.com/docs/en/mcp">MCP servers in Claude Code</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands.ts#L445-L517">Loading and deduplicating commands</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/processUserInput/processSlashCommand.tsx#L525-L730">How slash commands are dispatched</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/commands/compact/compact.ts#L52-L108">Choosing a manual compaction path</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L2701-L2745">Per-turn tool permissions and the decision to continue</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L77-L94">MCP skills available to the model</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/SkillTool/SkillTool.ts#L432-L578">Skill permission checks</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/client.ts#L1743-L1818">MCP tool names and input schemas</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/mcp/useManageMCPConnections.ts#L203-L291">Batched MCP connection updates</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools.ts#L345-L367">Filtering, sorting, and deduplicating the tool pool</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolPool.ts#L55-L79">Merging tools supplied at startup</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1152-L1172">Deferred tools in a request</a></li>
             </ul>
           </section>
         </article>
