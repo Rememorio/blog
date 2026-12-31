@@ -260,3 +260,81 @@ func TestHTTP2MultiplexesConcurrentRequestsOnOneConnection(t *testing.T) {
 		t.Fatalf("TLS connections = %d, want one multiplexed HTTP/2 connection", got)
 	}
 }
+
+// Compare the same three requests across toolchains. The third request's
+// admission and GotConn timing are observations, not API guarantees.
+func TestHTTP2ThirdRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		max    int
+		strict bool
+	}{
+		{"one", 1, false},
+		{"two", 2, false},
+		{"strict", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arrived := make(chan struct{}, 2)
+			release := make(chan struct{})
+			var thirdArrived atomic.Bool
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/hold":
+					arrived <- struct{}{}
+					<-release
+				case "/third":
+					thirdArrived.Store(true)
+				}
+			}))
+			server.EnableHTTP2 = true
+			server.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 2}
+			server.StartTLS()
+			defer server.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+
+			client := server.Client()
+			tr := client.Transport.(*http.Transport)
+			tr.MaxConnsPerHost = tc.max
+			tr.HTTP2 = &http.HTTP2Config{StrictMaxConcurrentRequests: tc.strict}
+			warm := tracedGet(t, client, server.URL+"/warm", true)
+			if warm.err != nil || warm.proto != 2 {
+				t.Fatalf("HTTP/2 warm-up: %+v", warm)
+			}
+
+			held := make(chan tracedResponse, 2)
+			for range 2 {
+				go func() { held <- tracedGet(t, client, server.URL+"/hold", true) }()
+				select {
+				case <-arrived:
+				case result := <-held:
+					t.Fatalf("request ended before reaching /hold: %+v", result)
+				case <-time.After(2 * time.Second):
+					t.Fatal("request did not reach /hold")
+				}
+			}
+
+			var gotConn atomic.Bool
+			trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, server.URL+"/third", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			} else if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			t.Logf("GotConn=%t handler=%t", gotConn.Load(), thirdArrived.Load())
+			unblock()
+			for range 2 {
+				if result := <-held; result.err != nil || result.conn != warm.conn {
+					t.Fatalf("expected both requests on the warm connection: %+v", result)
+				}
+			}
+		})
+	}
+}

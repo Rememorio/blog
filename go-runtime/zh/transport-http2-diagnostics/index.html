@@ -54,35 +54,31 @@
           <p class="eyebrow">Go 从请求到生产现场 · 第八篇</p>
           <h1 class="long-title">连接复用之后，瓶颈藏在哪里</h1>
           <p class="lead">
-            打开连接复用省掉了重复握手，但请求依然可能卡在三种地方：等一条空闲连接、等上游回字节，或者在 HTTP/2 连接上等一个并发 stream 名额与流控窗口。
-            先把这三种等待拆开，再用 <code>httptrace</code>、指标、pprof、trace 和 race 把线上慢点钉死。
+            同一批三个 GET，前两个都在一条 HTTP/2 连接上等响应。第三个会另建连接，还是一直等到超时？给 <code>fetchd</code> 换一次工具链，连 <code>GotConn</code> 出现的时机会跟着变。
           </p>
           <div class="meta-line"><span>源码：Go 开发快照</span><span>路径：getConn → poolGetConn → persistConn / HTTP/2 clientStream</span><span>实验：transport_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/connection-diagnosis-route.png" alt="网络实验台：fetchd 请求经 Transport.getConn 竞争空闲连接与新拨号；HTTP/1 在真实 EOF 或有界排空成功后回池，HTTP/2 复用多个流，右侧笔记本汇合请求阶段、压力与并发证据" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>这篇帮你搞清什么：</strong>看懂 HTTP/1 连接池的令牌排队与提前 <code>Close</code> 排空规则，摸清 HTTP/2 并发 stream 和两级流控，再配齐一套从请求阶段一路追到 runtime 时间线的线上排障套路。</p></div>
+          <div class="reading-contract"><p>先用服务端收到的请求数和客户端的 <code>httptrace</code> 对照，再看连接池、响应体和流控窗口分别能解释哪段等待。</p></div>
 
           <div class="evidence-note">
             <p>
-              <strong>源码基线：</strong>连接池与 HTTP/1/HTTP/2 核对自 <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b">Go 快照 <code>553df30b</code></a>（<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go">transport.go</a>、<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L37-L99">transport_pool.go</a>、<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/transport.go">internal/http2/transport.go</a>）；<code>httptrace</code> 与 HTTP/2 取消分支核对自 <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e"><code>f043823a</code></a>。文档参照 <a href="https://pkg.go.dev/net/http/httptrace">httptrace</a>、<a href="https://pkg.go.dev/net/http/pprof">pprof</a> 与 <a href="https://go.dev/doc/diagnostics">Diagnostics</a>。
+              实验对比 <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L818-L840">Go 1.27.5</a> 与候选版 <a href="https://github.com/golang/go/tree/adec0c0186b6e1afce883d96c91a82a1b8e61678">Go 1.28rc1</a>。下文沿开发快照 <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a> 的内置 HTTP/1、HTTP/2 共用连接池追踪第三条请求，候选版在这里使用同一套分配规则。
             </p>
           </div>
 
           <h2>一、已经复用了连接，请求还在等什么</h2>
           <p>
-            假设 <code>fetchd</code> 瞬间向同一个域名发出 20 个抓取请求。全进程共享一份 <code>http.Client</code> 和 <code>Transport</code> 确实能省掉重复的 TCP/TLS 握手，
-            但单条 HTTP/1 连接同一时刻只能跑一笔请求；总连接数撞上 <code>MaxConnsPerHost</code>，后面的请求就得排队；换成 HTTP/2，单连接并发数依然受对端 stream 限额和流控窗口约束。
+            让 <code>fetchd</code> 向同一 HTTPS 地址发三条 GET。先预热一条连接，等客户端收到服务端的 <code>SETTINGS_MAX_CONCURRENT_STREAMS = 2</code>。前两条请求进入服务端后都停在一个 channel 上，暂时不回响应。现在发第三条，给它 250 毫秒。
           </p>
-          <pre><code class="language-text">20 个请求打向同一域名：
-先到的请求拿走空闲连接或 stream
-  → 有余量：马上写出请求
-  → 连接总数满：卡在 GetConn → GotConn 之间排队
-  → HTTP/2 stream 满：等 stream 名额或另起连接
-  → 已写出请求：等上游回包或流控窗口放行</code></pre>
+          <pre><code class="language-text">Go 1.28rc1，同一个 Transport，第三条普通 GET
+  MaxConnsPerHost = 1                → 等现有连接腾出名额
+  MaxConnsPerHost = 2                → 可以再拨一条连接
+  MaxConnsPerHost = 2，开启严格模式  → 仍等现有连接</code></pre>
           <p>
-            长期共享一份 <code>Transport</code>，才能按目标条目（<code>clientConnPoolEntry</code>，按协议、地址、代理等组合键区分）统一管住复用池和限额；如果在每次请求里新建 <code>Transport</code>，复用池和域名限流就全白费了。
+            这里刻意把连接上限调小。<code>fetchd</code> 平时用下面的配置，多个批次共用一份 <code>Transport</code>。它按协议、地址、代理等信息划分池条目。每次新建 <code>Transport</code>，就会各用各的连接和限额。
           </p>
 
           <pre><code class="language-go">transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -92,50 +88,43 @@ transport.IdleConnTimeout = 90 * time.Second
 
 client := &amp;http.Client{Transport: transport} // 进程内复用</code></pre>
 
-          <h2>二、HTTP/1：拿连接、读写与归还</h2>
-          <h3>2.1 <code>poolGetConn</code> 怎样用三把令牌协调排队与拨号</h3>
+          <h2>二、从连接池拿到名额，再看 HTTP/1 怎样归还连接</h2>
+          <h3>2.1 一个请求为什么能同时等复用和拨号</h3>
           <p>
-            <code>getConn</code> 触发 <code>httptrace.GetConn</code> 后进入 <code>poolGetConn</code>。
-            每个目标条目用三个容量为 1 的 channel 合体充当互斥锁与状态通知：锁住时三个都为空；解锁时按当前状态只放一枚令牌——有现成连接发 <code>cangetc</code>，没连接但还有拨号额度发 <code>candialc</code>，都满了发维护专用的 <code>lockc</code>。
-            等待中的请求在 <code>select</code> 里同时听空闲连接、拨号额度、自己的拨号结果和 <code>ctx.Done()</code>；哪怕已经开始拨号，别人提前还回一条空闲连接也能立刻截胡用上。
+            第一条请求进来时，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L655-L683"><code>poolGetConn</code></a> 先看同一目标前面有没有人在等。队列为空，就调用 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L716-L769"><code>Reserve</code></a> 尝试预留一个名额。HTTP/1 需要一条空闲连接，HTTP/2 只要还有可分配的 stream 就行。预留成功，另一个 worker 再来就看不到这个名额了。
           </p>
-          <pre><code class="language-go">// clientConnPoolEntry.unlock 发布下一步允许执行的动作
-switch {
-case len(ent.idleConns) &gt; 0 || ent.altConn != nil:
-    ent.cangetc &lt;- struct{}{}
-case tr.MaxConnsPerHost &lt;= 0 || ent.numConns+ent.dials.size &lt; tr.MaxConnsPerHost:
-    ent.candialc &lt;- struct{}{}
-default:
-    ent.lockc &lt;- struct{}{}
-}</code></pre>
-          <span class="source-caption"><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1140-L1164">getConn</a>、<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L115-L134">条件令牌解锁</a>、<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L388-L495">poolGetConn 等待循环</a>。</span>
+          <p>没有现成名额时，请求排进 <code>waiters</code>。池子持锁处理状态有变化的条目，先把可用连接分给等待者，再决定为谁拨号。拨号开始后，请求同时留在 <code>waiters</code> 和 <code>dials</code> 里。假如旧连接先空出来，它就能先接走这条请求。</p>
+          <pre><code class="language-text">请求 C 等连接 → 为 C 发起拨号
+旧连接先可用  → 为 C 预留 → 写入 waiter.pconn → 通知 donec
+新连接后到    → C 已离队 → 按连接状态留给其他请求或关闭</code></pre>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1190-L1206">getConn</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L126-L197">poolEntry / poolWaiter</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L204-L295">poolReconcileEntryLocked</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_dial_test.go#L300-L322">TestTransportPoolConnConnectionBecomesAvailableDuringDial</a></span>
           <p>
-            拿到拨号令牌后，请求最多发起一次 <code>poolDial</code>。拨号上下文经 <code>context.WithoutCancel</code> 脱离当前请求取消：就算原请求先取消或抢到了别人的旧连接，半路上的新连接建完也能直接进空闲池惠及后续请求；原请求则照常立刻返回取消错误。
+            请求取消和连接交付也可能撞在一起。<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L688-L712">取消分支</a>若发现连接已经交付，就用 <code>Release</code> 退还预留名额，再通知池子。拨号有独立的取消函数，原请求离队后，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L841-L866">晚到的连接</a>仍有机会复用。
           </p>
 
           <h3>2.2 四个连接池参数各管什么</h3>
           <div class="table-wrap"><table>
             <thead><tr><th>配置项</th><th>统计对象</th><th>触顶后果</th><th>常见混淆</th></tr></thead>
             <tbody>
-              <tr><td><code>MaxConnsPerHost</code></td><td>拨号中 + 活跃 + 空闲总和</td><td>新拨号原地排队</td><td>误以为只管空闲数</td></tr>
+              <tr><td><code>MaxConnsPerHost</code></td><td>计入池的连接数 + 正在拨号数</td><td>暂停新拨号，已建连接还能接新流</td><td>当成请求并发数</td></tr>
               <tr><td><code>MaxIdleConnsPerHost</code></td><td>单域名保留的空闲数</td><td>多余空闲连接关闭</td><td>误以为能限并发请求</td></tr>
               <tr><td><code>MaxIdleConns</code></td><td>全域名空闲总和</td><td>按 LRU 淘汰最老空闲</td><td>误以为是总连接硬上限</td></tr>
               <tr><td><code>IdleConnTimeout</code></td><td>单条连接空闲时长</td><td>超时关闭</td><td>误以为是请求超时</td></tr>
             </tbody>
           </table></div>
           <p>
-            注意外层池里 <code>altConn</code> 指向的是独立管理连接池的 HTTP/2 Transport，外层 <code>ent.numConns + ent.dials.size</code> 不会逐条统计 HTTP/2 内部新建的 TCP 连接。控 HTTP/2 并发还要配合下文 <code>StrictMaxConcurrentRequests</code>。
+            把上限设为 1，第一条连接上的两个 stream 只占一个连接名额。第三条 GET 需要新连接时，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L298-L335">拨号条件</a>会检查 <code>ent.numConns + ent.dials.size</code>，结果是 1，得等。若旧连接收到 <code>GOAWAY</code>，进入<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L61-L86">收尾状态</a>后就不再计入上限。此时新连接能先建起来，抓包可能同时看见两条 TCP 连接。
           </p>
-          <span class="source-caption">字段定义：<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L196-L216">Transport</a>；HTTP/2 外层计数说明：<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L62-L72">altConn 注释</a>。</span>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L199-L219">Transport</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L519-L577">poolConnStateChangedLocked</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/http.go#L226-L244">HTTP2Config</a></span>
 
           <h3 id="http1">2.3 HTTP/1 <code>persistConn</code> 与响应体排空回池</h3>
           <p>
             建连后，每条 HTTP/1 <code>persistConn</code> 挂着一写（<code>writeLoop</code>）一读（<code>readLoop</code>）两条循环，顺序服务长连接请求。
-            响应带 body 时，<code>readLoop</code> 给它套一层 <code>bodyEOFSignal</code> 并在 <code>waitForBodyRead</code> 上等通知：正常读到真实 <code>io.EOF</code> 直接回池；如果在 EOF 之前提前 <code>Close</code>，就会进入有界排空分支。
+            有响应体时，<code>readLoop</code> 用 <code>bodyEOFSignal</code> 包住它，等 <code>waitForBodyRead</code> 通知。正常读到真实 <code>io.EOF</code> 就可以尝试回池。业务仍要调用 <code>Close</code>。提前关闭时，读循环另作判断。
           </p>
 
-          <pre><code class="language-text">读完响应：读到 resp.Body 真实 EOF → Close → 尝试回池
-提前关闭：LimitReader 归零触发提前 Close → Close 通知 readLoop 后先行返回
+          <pre><code class="language-text">读完响应：底层报告 EOF → 尝试回池 → Read 返回 EOF → 调用方 Close
+提前关闭：LimitReader 先返回 EOF → fetchd 调用 Close → 通知 readLoop 后返回
         → 符合条件（长连接且 ContentLength ≤ 256 KiB 或未知）：后台 50ms 内最多排空 256 KiB+1 字节
         → 真读到 EOF 才回池；超预算、超时或出错则直接关连接</code></pre>
 
@@ -160,35 +149,34 @@ body := &amp;bodyEOFSignal{
     },
 }
 resp.Body = body</code></pre>
-          <span class="source-caption"><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1828-L1858">maybeDrainBody</a>、<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1860-L2075">persistConn.readLoop</a>、<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2671-L2747">bodyEOFSignal</a>。</span>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1830-L1858">maybeDrainBody</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1997-L2066">persistConn.readLoop</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2674-L2746">bodyEOFSignal</a></span>
 
           <p>
-            这直接解释了 <code>fetchd</code> 设 1 MiB <code>LimitReader</code> 的效果：低于 1 MiB 的响应读到了真实 EOF，连接轻松复用；超过 1 MiB 被截断后，<code>LimitReader</code> 自己返回 EOF 而底层 <code>resp.Body</code> 还没到底，触发提前 <code>Close</code>。已知总长度大于 1 MiB（超过 256 KiB 排空门槛）时会直接关闭连接，防止为了省一次握手无底洞地帮上游消耗带宽。
+            同样是 1 MiB 加 8 KiB 的响应，<code>fetchd</code> 读到 1 MiB 时，<code>LimitReader</code> 给出自己的 EOF，随后由 <code>defer resp.Body.Close()</code> 提前关闭响应体。如果上游声明了完整长度，读循环看的是总长度，超过 256 KiB 就放弃排空。换成未知长度的分块响应，<code>ContentLength</code> 为 −1，剩下的 8 KiB 若能在 50 毫秒内排完并读到真实 EOF，健康的长连接还有机会复用。
             想确认连接是否真回了池，看 <code>httptrace.PutIdleConn</code> 或下一笔 <code>GotConn</code>，切勿把 <code>Close()</code> 返回当成已经回池。
           </p>
 
           <details>
-            <summary>展开看 HTTP/1 源码细节：归还令牌、写错等拒绝响应与 <code>QUERY</code> 重试</summary>
+            <summary>连接回池、上传中断与重试</summary>
             <ul>
               <li>
-                <strong>归还连接与条目空闲定时器：</strong><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1071-L1097"><code>tryPutIdleConn</code></a> 把健康连接交进 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L256-L360"><code>poolPutIdleConn</code></a>，更新全局 LRU 并发布 <code>cangetc</code>；每个目标条目自带统一空闲定时器清理过期连接，取用路径见 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L500-L546">HTTP/1 与 altConn 取用</a>。所有 <code>CONNECT</code> 请求在 <code>readLoop</code> 里均禁止回池。
+                连接空闲后进入全池共用的 LRU，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L581-L631">同一个定时器</a>按空闲时间清理到期连接。HTTP/1 发过 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1941-L1954">CONNECT</a> 就不再复用。
               </li>
               <li>
-                <strong>上传写错后多等 50ms 拿拒绝响应：</strong>上传大请求体时服务端可能先回 413 再断开，<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2516-L2616"><code>persistConn.roundTrip</code></a> 遇网络 <code>*net.OpError</code> 写错后会继续等待最多 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2414-L2416">50ms</a>（或更短的 <code>ResponseHeaderTimeout</code>）保留服务端拒绝响应。
+                <strong>上传写错后多等 50ms 拿拒绝响应：</strong>上传大请求体时服务端可能先回 413 再断开，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2516-L2616"><code>persistConn.roundTrip</code></a> 遇网络 <code>*net.OpError</code> 写错后会继续等待最多 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2414-L2416">50ms</a>（或更短的 <code>ResponseHeaderTimeout</code>）保留服务端拒绝响应。
               </li>
               <li>
-                <strong>复用断连重试条件：</strong><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L824-L868"><code>shouldRetryRequest</code></a> 仅在安全重放条件下重试指定网络错误；<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/request.go#L1557-L1572"><code>Request.isReplayable</code></a> 已把 <code>QUERY</code> 与 GET/HEAD/OPTIONS/TRACE 并列为幂等方法，带请求体时需配好 <code>GetBody</code>。HTTP 503 等业务状态码由应用自己决定重试。
+                先问服务端有没有处理过请求。HTTP/2 能确认对端未处理时，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L824-L884">shouldRetryRequest</a> 允许在新连接首次失败后重试。复用连接断开时，还要看是否写过字节、请求能否<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/request.go#L1820-L1837">安全重放</a>，以及已读过的请求体能否用 <code>GetBody</code> 重建。收到 HTTP 503 已经是一次响应，重试策略由应用决定。
               </li>
             </ul>
           </details>
 
           <h2 id="http2">三、HTTP/2：单连接多 stream 与两级流控</h2>
           <p>
-            在 HTTP/2 里，两个 worker 共用同一条 TCP/TLS 通道，各自拿一张奇数编号的 <code>clientStream</code> 票（1、3、5……），响应帧交错传输。
-            每条 stream 有自己的“小水杯”（stream 流控窗口），整条连接还有一个大家共用的“大水箱”（connection 流控窗口）——任何一个水箱空了，对端就得停下来等 <code>WINDOW_UPDATE</code>。
+            让服务端把并发上限放宽到至少 3，三条 GET 就可以共用一条连接。图里用 1、3、5 表示从新连接开始编号的三个客户端 stream。现在三条请求都发出去了，为什么有的响应只回来一半？
           </p>
 
-          <figure class="figure"><img src="../assets/http2-stream-multiplexing.png" alt="HTTP/2 接收流控实验台：三个流共用一条连接，响应 DATA 从服务端流向客户端；每条流有窗口并共享连接窗口，读取响应体后以 WINDOW_UPDATE 返还接收额度；并发名额不足时按配置等待或由 HTTP/2 内层池另建连接" /></figure>
+          <figure class="figure"><img src="../assets/http2-stream-multiplexing.png" alt="服务端在三个 stream 上向客户端发 DATA。各流有独立窗口并共享连接窗口，客户端读取后以 WINDOW_UPDATE 返还额度。并发名额不足时按配置等待或另建连接。" /></figure>
 
           <pre><code class="language-go">type ClientConn struct {
     tconn                net.Conn
@@ -208,28 +196,28 @@ type clientStream struct {
     inflow inflow
     abort  chan struct{}
 }</code></pre>
-          <span class="source-caption">内部字段节选：<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/transport.go#L127-L278">http2.ClientConn 与 clientStream</a>。</span>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L103-L265">http2.ClientConn / clientStream</a></span>
 
           <h3>3.1 stream 上限、两级流控与单流取消</h3>
           <ul>
             <li>
-              <strong>stream 名额满时开新连接还是排队：</strong>活跃流、预留槽和等待确认的 reset 流之和撞上对端 <code>SETTINGS_MAX_CONCURRENT_STREAMS</code> 时，默认 <code>Transport.HTTP2.StrictMaxConcurrentRequests = false</code> 会自动新建第二条 TCP 连接分担压力；设为 <code>true</code> 则跨连接严守并发上限并让请求排队。注意 <code>HTTP2Config.MaxConcurrentStreams</code> 仅作用于服务端。源码见 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L813-L855">availableLocked</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/http.go#L236-L253">StrictMaxConcurrentRequests</a>。
+              <strong>能否开流。</strong> <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L580-L598">可用名额</a>要扣掉在途流、已预留名额、尚在等待的请求和待确认的 reset。先前两条流占满时，默认配置允许在连接上限内再拨号。打开 <code>Transport.HTTP2.StrictMaxConcurrentRequests</code>，只要已有一条共享 HTTP/2 连接，普通请求就等它腾出名额。需要独占连接的请求跳过严格模式和拨号合并，仍受连接总数限制。
             </li>
             <li>
-              <strong>忘读大响应体拖累同连接其他请求：</strong>服务端发来 <code>DATA</code> 同时扣减单流窗口和连接总窗口，业务调用 <code>Read</code> 消费后客户端才发回 <code>WINDOW_UPDATE</code> 补额度。一个挂着不读的大响应如果把整条连接的接收窗口吃光，同连接其他 stream 也会一起卡死。此外底层共用一条 TCP，遇到网络丢包时仍存在 TCP 层队头阻塞。源码见 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/flow.go#L1-L175">flow.go</a> 与 <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L2400-L2495">transportResponseBody.Read</a>。
+              <strong>能否继续发响应体。</strong> 每批 DATA 都要消耗单流和连接两级窗口。单流额度耗尽，其他流仍能收数据。只有共享额度也耗尽，才会因流控一起等。客户端<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L2172-L2239">读取响应体</a>后，按<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/flow.go#L19-L78">累计额度</a>发送 <code>WINDOW_UPDATE</code>。按<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/config.go#L49-L62">客户端默认配置</a>和<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L37-L43">窗口大小</a>计算，每条流 4 MiB，连接 1 GiB。图中三条流即使都停读，合计最多占 12 MiB。要让一条流耗尽剩余共享额度，连接窗口得调得较小，或者还有其他流已经占去大部分额度。多条流一起停顿时也要检查 TCP 丢包。
             </li>
             <li>
-              <strong>取消单流保留整条连接：</strong>某个请求的 <code>ctx</code> 取消时，客户端只对该 stream 发 <code>RST_STREAM</code>（<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L1045-L1171">roundTrip</a>、<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L2958-L2997">writeStreamReset</a>），其他 stream 照常运行；该 reset 槽位会保留到随行 <code>PING</code> 收到对端回包后才释放，防止往死连接狂发请求。收到 <code>GOAWAY</code> 则停止在该连接开新流，老流继续收尾。
+              <strong>取消后何时能再开流。</strong> 取消已发出的请求可以只重置该流。若发出后连接一直没收到新帧、连接还在接新流且允许探测，客户端会把这次重置计入 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L1253-L1285">pendingResets</a>，必要时附带一个 PING。收到<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L2686-L2701">任一 PING ACK</a>就清掉这笔计数，避免在没有回应的连接上不断发送。
             </li>
           </ul>
 
           <details>
             <summary>展开看源码细节：发送窗口延迟计算与快照里的内部 HTTP/3 状态</summary>
             <p>
-              <strong>免遍历的发送窗口计算：</strong>在 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/flow.go#L84-L175"><code>connOutflow</code> 与 <code>outflow</code></a> 里，连接存共享基值 <code>initial</code>，每条 stream 只存相对偏移 <code>delta</code>。收到 <code>SETTINGS_INITIAL_WINDOW_SIZE</code> 时只改一个共享值，真正发数据时才按 <code>min(initial + delta, connAvail)</code> 算可用额度，省去遍历所有活跃流。
+              <strong>免遍历的发送窗口计算：</strong>在 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/flow.go#L81-L161"><code>connOutflow</code> 与 <code>outflow</code></a> 里，连接存共享基值 <code>initial</code>，每条 stream 只存相对偏移 <code>delta</code>。收到 <code>SETTINGS_INITIAL_WINDOW_SIZE</code> 时只改一个共享值，真正发数据时才按 <code>min(initial + delta, connAvail)</code> 算可用额度，省去遍历所有活跃流。
             </p>
             <p>
-              <strong>内部 HTTP/3 位置：</strong>快照 <code>553df30b</code> 已将 HTTP/3 移入 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http3/doc.go#L5-L10">net/http/internal/http3</a>，<code>Protocols.setHTTP3</code> 尚未公开导出，仅由 <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/export_test.go#L241-L244">测试适配器 SetHTTP3</a> 启用；常规服务仍走 HTTP/1 与 HTTP/2。
+              快照中的 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http3/doc.go#L5-L10">net/http/internal/http3</a> 仍在开发。<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/http.go#L56-L62">Protocols.setHTTP3</a> 是内部方法，本例使用标准库公开配置启用 HTTP/2。
             </p>
           </details>
 
@@ -251,20 +239,33 @@ type clientStream struct {
 }</code></pre>
 
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
-go test -run 'Test(Transport|EarlyBody|MaxConns|HTTP2)' -count=20
-go test ./...
+go test -run 'Test(Transport|Early|MaxConns|HTTP2Multiplexes)' -count=20
+GOTOOLCHAIN=go1.27.5 go test -v -run '^TestHTTP2ThirdRequest$' -count=1
+GOTOOLCHAIN=go1.28rc1 go test -v -run '^TestHTTP2ThirdRequest$' -count=1
 go test -race ./...
 go vet ./...</code></pre>
+          <p>单独运行 <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_lab_test.go#L264-L340"><code>TestHTTP2ThirdRequest</code></a>。它先等两条请求进入服务端，再给第三条 250 毫秒。表里每格按顺序记录客户端是否触发 <code>GotConn</code>、服务端是否进入第三个 handler。</p>
+          <div class="table-wrap"><table>
+            <thead><tr><th>连接上限 / 严格模式</th><th>Go 1.27.5</th><th>Go 1.28rc1</th></tr></thead>
+            <tbody>
+              <tr><td>1 / false</td><td>true / true</td><td>false / false</td></tr>
+              <tr><td>2 / false</td><td>true / true</td><td>true / true</td></tr>
+              <tr><td>2 / true</td><td>true / false</td><td>false / false</td></tr>
+            </tbody>
+          </table></div>
+          <p>第一行的连接上限是 1。Go 1.27.5 的 HTTP/2 池找不到可用连接时，外层 <code>Transport</code> 可以<a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/transport.go#L740-L745">移除外层池条目</a>，减掉该目标的连接计数后再拨号。老连接上的两个请求还没结束，第三条已经到了服务端。候选版把两种协议的连接放在同一个池里，这一次第三条在拿到连接前就超时了。</p>
+          <p>最后一行开启了严格模式，两版都只有两个 handler 在运行。Go 1.27.5 先触发 <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L418-L425"><code>GotConn</code></a>，然后才在 HTTP/2 内部<a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L1293-L1301">等待开流</a>。候选版在连接池里等。若仪表盘只量 <code>GetConn → GotConn</code>，升级前后统计到的等待就会不同，还要对照服务端日志和超时请求。</p>
+          <p>本地握手也要花时间。若第二行都没到服务端，先延长实验超时。要隔离握手耗时，可以读<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_dial_test.go#L63-L144">标准库的两组测试</a>，它们用受控拨号验证第三条请求能否开新连接。另看<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_dial_test.go#L180-L215">首次拨号</a>。允许协商 HTTP/2 的 HTTPS 请求可以共用一次未完成的拨号，<a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L775-L829">拨号失败</a>会把错误传给一起等的请求。若协商出 HTTP/1，这个条目就停止合并后续拨号。</p>
 
           <h2 id="diagnosis">五、联合诊断：按五步把慢点锁进具体层级</h2>
           <pre><code class="language-text">一次线上 P99 排查链路：
 httptrace 发现 GetConn → GotConn 拉长
-  → 应用指标确认单域名并发触顶
+  → 对照 DNS、TCP、TLS 事件和服务端并发数
   → goroutine profile 抓到大批协程停在 poolGetConn
   → execution trace 排除 CPU/runnable 排队
   → 调整连接额度或优化上游耗时，用同一指标复验</code></pre>
           <p>
-            按最小证据链推进：<strong>请求阶段（httptrace） → 长期趋势（metrics） → 阻塞调用栈（pprof） → 因果时间线（trace） → 并发安全（-race）</strong>。
+            <code>GetConn → GotConn</code> 也可能包含 DNS、TCP 和 TLS 握手。先把这些事件放回同一条时间线。看 <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/httptrace/trace.go#L285-L304">GotConnInfo</a> 时，<code>Reused=true</code> 且 <code>WasIdle=false</code> 可以表示之前的 stream 还在跑，新请求已经复用这条连接。只有 <code>WasIdle=true</code> 才有空闲时长可记。
           </p>
 
           <figure class="figure"><img src="../assets/joint-diagnosis-evidence.png" alt="联合取证工作台：按请求 ID、版本和同一时间窗口对齐 httptrace、metrics / pprof 与 execution trace；runtime/metrics 不提供连接池指标，race 在测试环境检查执行过的路径；提出假设后用最小实验和同负载复验" /></figure>
@@ -289,7 +290,9 @@ httptrace 发现 GetConn → GotConn 拉长
     GetConn: func(hostPort string) { phase("get_conn", hostPort) },
     GotConn: func(info httptrace.GotConnInfo) {
         gauge("conn_reused", boolToFloat(info.Reused))
-        observe("idle_seconds", info.IdleTime.Seconds())
+        if info.WasIdle {
+            observe("idle_seconds", info.IdleTime.Seconds())
+        }
     },
     GotFirstResponseByte: func() { phase("first_byte", "") },
 }
@@ -324,7 +327,7 @@ trace.WithRegion(ctx, "outbound-fetch", func() {
           <h3>5.3 一次完整故障复盘要交齐的八样材料</h3>
           <ol>
             <li><strong>症状窗口：</strong>P50/P99、超时原因、QPS、发布版本与变更时间。</li>
-            <li><strong>请求分段：</strong>GetConn 排队、复用率、建连/TLS、首字节与读体时长。</li>
+            <li><strong>请求分段。</strong> 获取连接、复用率、建连与 TLS、首字节和读体时长。</li>
             <li><strong>资源趋势：</strong>在途连接/stream、runnable 协程、锁等待与 GC assist CPU。</li>
             <li><strong>调用栈快照：</strong>同一窗口的 goroutine/CPU/heap 或 block/mutex profile。</li>
             <li><strong>时间线：</strong>5–10 秒带 task/region 与请求 ID 的 execution trace。</li>
@@ -342,13 +345,13 @@ trace.WithRegion(ctx, "outbound-fetch", func() {
           <h2 id="sources">参考源码与文档</h2>
           <ul class="source-list">
             <li><a href="https://pkg.go.dev/net/http#Transport">net/http Transport documentation</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L388-L495">poolGetConn and per-target acquisition</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L256-L360">Idle connection pooling and entry timers</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1860-L2075">persistConn.readLoop and body EOF decision</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2671-L2747">bodyEOFSignal</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/transport.go#L127-L278">HTTP/2 client connection and stream state</a></li>
-            <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L1045-L1171">HTTP/2 RoundTrip and cancellation</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/flow.go#L1-L175">HTTP/2 connection and stream flow control</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L640-L769">poolGetConn and reservations</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L581-L631">Pool-wide idle timer</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1997-L2066">persistConn.readLoop and body EOF decision</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2674-L2746">bodyEOFSignal</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L103-L265">HTTP/2 connection and stream state</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L1253-L1285">HTTP/2 stream cancellation</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/flow.go#L19-L161">HTTP/2 connection and stream flow control</a></li>
             <li><a href="https://pkg.go.dev/net/http/httptrace">net/http/httptrace documentation</a></li>
             <li><a href="https://pkg.go.dev/runtime/metrics">runtime/metrics documentation</a></li>
             <li><a href="https://pkg.go.dev/net/http/pprof">net/http/pprof documentation</a></li>

@@ -54,35 +54,31 @@
           <p class="eyebrow">Go from Request to Production · Chapter VIII</p>
           <h1 class="long-title">Where Does the Bottleneck Hide After Connection Reuse?</h1>
           <p class="lead">
-            Reusing connections cuts handshakes, yet requests still stall in three distinct places: waiting for a free socket, waiting on upstream bytes, or waiting for an HTTP/2 stream slot and flow-control credit.
-            Separate those waits first, then pinpoint the real bottleneck with <code>httptrace</code>, metrics, pprof, execution traces, and <code>-race</code>.
+            Three GETs go to the same host. Two are waiting for responses on one HTTP/2 connection. Will the third open a second connection or time out in the queue? Changing the toolchain that builds <code>fetchd</code> can even move the wait across <code>GotConn</code>.
           </p>
           <div class="meta-line"><span>Source: Go development snapshot</span><span>Route: getConn → poolGetConn → persistConn / HTTP/2 clientStream</span><span>Lab: transport_lab_test.go</span></div>
           <figure class="hero-image"><img src="../assets/connection-diagnosis-route.png" alt="A network workbench: fetchd requests race idle connections against new dials through Transport.getConn; HTTP/1 may return to the pool after real EOF or a successful bounded drain, HTTP/2 multiplexes streams, and a notebook brings together request phases, pressure, and concurrency evidence" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="reading-contract"><p><strong>What this chapter gives you:</strong> how Go's HTTP/1 pool coordinates tokens and bounded early-close draining, how HTTP/2 enforces stream caps and two-level flow control, and a five-step joint diagnostic workflow.</p></div>
+          <div class="reading-contract"><p>Compare the server’s request count with the client’s <code>httptrace</code> events, then follow each delay into the pool, the response body, or the flow-control windows.</p></div>
 
           <div class="evidence-note">
             <p>
-              <strong>Source baseline:</strong> pool and HTTP/1/HTTP/2 links are verified against <a href="https://github.com/golang/go/tree/553df30bcdbf85a9aa42c5011b4151295a09135b">Go snapshot <code>553df30b</code></a> (<a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go">transport.go</a>, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L37-L99">transport_pool.go</a>, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/transport.go">internal/http2/transport.go</a>); <code>httptrace</code> and HTTP/2 cancellation paths use <a href="https://github.com/golang/go/tree/f043823a99a4118989a34afec015d23b5d54d01e"><code>f043823a</code></a>. Tooling docs: <a href="https://pkg.go.dev/net/http/httptrace">httptrace</a>, <a href="https://pkg.go.dev/net/http/pprof">pprof</a>, and <a href="https://go.dev/doc/diagnostics">Diagnostics</a>.
+              The lab compares <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L818-L840">Go 1.27.5</a> with the <a href="https://github.com/golang/go/tree/adec0c0186b6e1afce883d96c91a82a1b8e61678">Go 1.28rc1</a> release candidate. We trace the third request through the shared pool for built-in HTTP/1 and HTTP/2 in snapshot <a href="https://github.com/golang/go/tree/371ba8d4f3f1af045923d00f53984f48568b7818"><code>371ba8d4</code></a>. The candidate uses the same allocation rules.
             </p>
           </div>
 
           <h2>1. Why Requests Still Queue When Connections Are Reused</h2>
           <p>
-            Suppose <code>fetchd</code> fires 20 concurrent requests at one host. Sharing one process-wide <code>http.Client</code> and <code>Transport</code> eliminates repeat TCP/TLS handshakes,
-            yet one HTTP/1 connection serves one exchange at a time; hitting <code>MaxConnsPerHost</code> queues new requests; and HTTP/2 connections still cap concurrent streams and flow windows.
+            Send three GETs from <code>fetchd</code> to one HTTPS origin. Warm up one connection so the client has received the server’s <code>SETTINGS_MAX_CONCURRENT_STREAMS = 2</code>. Hold the first two handlers on a channel before they send responses. Give the third GET 250 milliseconds.
           </p>
-          <pre><code class="language-text">20 requests targeting one host:
-early requests grab idle sockets or streams
-  → capacity open: write immediately
-  → host cap reached: queue between GetConn and GotConn
-  → HTTP/2 stream slots full: wait or open another socket
-  → request written: wait on upstream bytes or flow credit</code></pre>
+          <pre><code class="language-text">Go 1.28rc1, one Transport, third ordinary GET
+  MaxConnsPerHost = 1              → wait for a slot
+  MaxConnsPerHost = 2              → may dial again
+  MaxConnsPerHost = 2, strict mode → wait for a slot</code></pre>
           <p>
-            Keep one long-lived <code>Transport</code> shared across the process so each target's <code>clientConnPoolEntry</code> (keyed by scheme, host, proxy, and protocol mode) pools sockets and enforces caps cleanly. Building a fresh <code>Transport</code> per request discards both reuse and per-host limits.
+            We lowered the cap for this experiment. In normal use, <code>fetchd</code> shares the transport below across batches. Its pool keys include the scheme, address and proxy. Creating a transport per request gives each one a separate pool and limit.
           </p>
 
           <pre><code class="language-go">transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -92,50 +88,43 @@ transport.IdleConnTimeout = 90 * time.Second
 
 client := &amp;http.Client{Transport: transport} // shared process-wide</code></pre>
 
-          <h2>2. HTTP/1: Acquire, Read/Write, and Return</h2>
-          <h3>2.1 Three condition tokens in <code>poolGetConn</code></h3>
+          <h2>2. Reserving capacity and returning an HTTP/1 connection</h2>
+          <h3>2.1 How one request can wait for both reuse and a dial</h3>
           <p>
-            After firing <code>httptrace.GetConn</code>, <code>getConn</code> enters <code>poolGetConn</code>.
-            Each pool entry uses three 1-buffered channels as both mutex and condition signal: all three stay empty while locked; unlock sends one token—<code>cangetc</code> when a connection is ready, <code>candialc</code> when dial capacity exists, or maintenance <code>lockc</code> when full.
-            Waiting requests select on idle connections, dial tokens, their own dial result, and <code>ctx.Done()</code>; a request mid-dial can still grab a freshly returned idle socket.
+            When the first request enters <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L655-L683"><code>poolGetConn</code></a>, it checks for earlier waiters on the same pool entry. If the queue is empty, it calls <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L716-L769"><code>Reserve</code></a> to claim a slot on an available connection. HTTP/1 needs an idle connection. HTTP/2 can accept a stream alongside existing ones. The reservation keeps another worker from claiming the same slot.
           </p>
-          <pre><code class="language-go">// Publish the next permitted action in clientConnPoolEntry.unlock.
-switch {
-case len(ent.idleConns) &gt; 0 || ent.altConn != nil:
-    ent.cangetc &lt;- struct{}{}
-case tr.MaxConnsPerHost &lt;= 0 || ent.numConns+ent.dials.size &lt; tr.MaxConnsPerHost:
-    ent.candialc &lt;- struct{}{}
-default:
-    ent.lockc &lt;- struct{}{}
-}</code></pre>
-          <span class="source-caption"><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1140-L1164">getConn</a>, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L115-L134">entry unlock tokens</a>, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L388-L495">poolGetConn wait loop</a>.</span>
+          <p>On a miss, the request joins <code>waiters</code>. Under its lock the pool revisits entries whose state changed, hands out available connections, then decides which dials to start. A request can stay in both <code>waiters</code> and <code>dials</code>. If an existing connection becomes available first, it can take that request.</p>
+          <pre><code class="language-text">C queues         → start a dial for C
+Old socket ready → reserve for C → set waiter.pconn → signal donec
+New socket ready → C already left → offer to others or close</code></pre>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1190-L1206">getConn</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L126-L197">poolEntry / poolWaiter</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L204-L295">poolReconcileEntryLocked</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_dial_test.go#L300-L322">TestTransportPoolConnConnectionBecomesAvailableDuringDial</a></span>
           <p>
-            Each acquisition starts at most one <code>poolDial</code>, wrapping the dial context in <code>context.WithoutCancel</code> so an in-flight handshake can still finish and join the idle pool for other requests even if the original caller cancels and returns immediately.
+            Cancellation can race with delivery. If the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L688-L712">cancellation branch</a> finds a delivered connection, it calls <code>Release</code> and updates the pool. The dial has its own cancellation function, so a <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L841-L866">late connection</a> can still serve another request.
           </p>
 
           <h3>2.2 What the four pool settings actually control</h3>
           <div class="table-wrap"><table>
             <thead><tr><th>Setting</th><th>What it counts</th><th>At the limit</th><th>Common confusion</th></tr></thead>
             <tbody>
-              <tr><td><code>MaxConnsPerHost</code></td><td>Dialing + active + idle</td><td>New dials queue</td><td>Thinking it only caps idle sockets</td></tr>
+              <tr><td><code>MaxConnsPerHost</code></td><td>Counted connections + dials in progress</td><td>No new dial. Existing connections can still accept streams.</td><td>Counting requests</td></tr>
               <tr><td><code>MaxIdleConnsPerHost</code></td><td>Idle sockets retained per host</td><td>Excess idle closes</td><td>Thinking it caps active concurrency</td></tr>
               <tr><td><code>MaxIdleConns</code></td><td>Total idle across all hosts</td><td>LRU eviction</td><td>Thinking it caps total open sockets</td></tr>
               <tr><td><code>IdleConnTimeout</code></td><td>Idle lifetime of a socket</td><td>Connection closes</td><td>Thinking it bounds request duration</td></tr>
             </tbody>
           </table></div>
           <p>
-            Note that the outer entry's <code>altConn</code> points to an HTTP/2 Transport managing its own internal pool, so outer <code>ent.numConns + ent.dials.size</code> excludes individual HTTP/2 TCP sockets. Pair it with <code>StrictMaxConcurrentRequests</code> below when limiting HTTP/2 concurrency.
+            With a cap of one, two streams on one connection consume one connection slot. When the third GET needs a new connection, the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L298-L335">dial rules</a> see <code>ent.numConns + ent.dials.size</code> equal to one and make it wait. After <code>GOAWAY</code>, a <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L61-L86">draining connection</a> stops counting against the cap. A capture can briefly show both the old TCP connection and its replacement.
           </p>
-          <span class="source-caption">Settings: <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L196-L216">Transport</a>; HTTP/2 outer accounting note: <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L62-L72">altConn comment</a>.</span>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L199-L219">Transport</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L519-L577">poolConnStateChangedLocked</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/http.go#L226-L244">HTTP2Config</a></span>
 
           <h3 id="http1">2.3 HTTP/1 <code>persistConn</code> and bounded early-close draining</h3>
           <p>
             Every HTTP/1 <code>persistConn</code> runs one <code>writeLoop</code> and one <code>readLoop</code> serving keep-alive exchanges sequentially.
-            For responses with a body, <code>readLoop</code> wraps <code>resp.Body</code> in <code>bodyEOFSignal</code> and waits on <code>waitForBodyRead</code>: reaching real <code>io.EOF</code> attempts immediate pooling; closing early enters bounded background draining.
+            For a response with a body, <code>readLoop</code> wraps it in <code>bodyEOFSignal</code> and waits on <code>waitForBodyRead</code>. Real <code>io.EOF</code> lets the loop try to return the connection. The caller still closes the body. An early close takes a separate path.
           </p>
 
-          <pre><code class="language-text">Full read:  read underlying resp.Body to EOF → Close → try pooling
-Early close: LimitReader hits cap → Close signals readLoop and returns
+          <pre><code class="language-text">Full read: underlying EOF → try pooling → Read returns EOF → caller closes
+Early close: LimitReader reports EOF → fetchd calls Close → notify readLoop and return
           → eligible (keep-alive + ContentLength ≤ 256 KiB or unknown): drain ≤ 256 KiB+1 within 50 ms
           → real EOF permits pooling; over budget, timeout, or error closes socket</code></pre>
 
@@ -160,35 +149,34 @@ body := &amp;bodyEOFSignal{
     },
 }
 resp.Body = body</code></pre>
-          <span class="source-caption"><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1828-L1858">maybeDrainBody</a>, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1860-L2075">persistConn.readLoop</a>, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2671-L2747">bodyEOFSignal</a>.</span>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1830-L1858">maybeDrainBody</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1997-L2066">persistConn.readLoop</a> · <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2674-L2746">bodyEOFSignal</a></span>
 
           <p>
-            In <code>fetchd</code>, <code>io.LimitReader(resp.Body, 1&lt;&lt;20)</code> reads smaller responses to real EOF so sockets reuse cleanly; responses larger than 1 MiB truncate at the cap, trigger early close, exceed the 256 KiB drain ceiling, and close the socket to prevent unbounded reads from untrusted peers.
+            Take a response of 1 MiB plus 8 KiB. At 1 MiB, <code>LimitReader</code> reports its own EOF and <code>fetchd</code> runs <code>defer resp.Body.Close()</code>. With a declared length the read loop checks the full size, which exceeds 256 KiB, so it skips the drain. With chunked framing and unknown length, <code>ContentLength</code> is −1. Draining the remaining 8 KiB to real EOF within 50 ms can still save a healthy keep-alive connection.
             Confirm pooling via <code>httptrace.PutIdleConn</code> or the next <code>GotConn</code>, since <code>Close()</code> can return while draining is still in progress.
           </p>
 
           <details>
-            <summary>Under the hood: idle return timers, upload write-error grace window, and <code>QUERY</code> retries</summary>
+            <summary>Returning a connection, interrupted uploads and retries</summary>
             <ul>
               <li>
-                <strong>Pool return &amp; per-entry timers:</strong> <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1071-L1097"><code>tryPutIdleConn</code></a> hands live sockets to <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L256-L360"><code>poolPutIdleConn</code></a>, updates LRU, and publishes <code>cangetc</code>; each target entry manages its own idle-expiry timer. Taking HTTP/1 vs. <code>altConn</code> lives in <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L500-L546">transport_pool.go</a>. Every <code>CONNECT</code> disables keep-alive pooling.
+                Idle connections enter a pool-wide LRU. A <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L581-L631">single timer</a> expires them in idle order. HTTP/1 connections leave circulation after <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1941-L1954">CONNECT</a>.
               </li>
               <li>
-                <strong>Preserving server rejections on upload write errors:</strong> if a server rejects an upload and closes the socket mid-write, <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2516-L2616"><code>persistConn.roundTrip</code></a> waits up to <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2414-L2416">50 ms</a> (or shorter <code>ResponseHeaderTimeout</code>) on <code>*net.OpError</code> so the caller can still read the rejection response.
+                <strong>Preserving server rejections on upload write errors:</strong> if a server rejects an upload and closes the socket mid-write, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2516-L2616"><code>persistConn.roundTrip</code></a> waits up to <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2414-L2416">50 ms</a> (or shorter <code>ResponseHeaderTimeout</code>) on <code>*net.OpError</code> so the caller can still read the rejection response.
               </li>
               <li>
-                <strong>Replay checks on reused-socket failures:</strong> <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L824-L868"><code>shouldRetryRequest</code></a> retries selected network failures only when replayable; <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/request.go#L1557-L1572"><code>Request.isReplayable</code></a> recognizes <code>QUERY</code> alongside GET/HEAD/OPTIONS/TRACE (bodies require <code>GetBody</code>). HTTP 503 responses remain up to application retry policy.
+                Did the server process the request? When HTTP/2 can establish that it did not, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L824-L884">shouldRetryRequest</a> may allow a retry even after failure on a fresh connection. For a broken reused connection, check bytes written, <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/request.go#L1820-L1837">replay safety</a> and whether <code>GetBody</code> can recreate a consumed body. A 503 is a response. Application policy decides whether to retry it.
               </li>
             </ul>
           </details>
 
           <h2 id="http2">3. HTTP/2: Concurrent Streams and Two-Level Flow Control</h2>
           <p>
-            Over HTTP/2, concurrent workers share one TCP/TLS socket while holding separate odd-numbered <code>clientStream</code> IDs (1, 3, 5…).
-            Each stream owns its own flow-control cup while all streams share one connection-level tank; exhausting either stalls frames until <code>WINDOW_UPDATE</code> refills credit.
+            Raise the server’s limit to at least three. All three GETs can now share one connection. The figure numbers the client streams 1, 3 and 5 on a fresh connection. All three requests have been sent, yet one response stalls halfway through. What can still block it?
           </p>
 
-          <figure class="figure"><img src="../assets/http2-stream-multiplexing.png" alt="An HTTP/2 receive-flow-control workbench: three streams share one connection; response DATA travels from server to client under per-stream and connection windows, and reading response bodies returns receive credit through WINDOW_UPDATE; exhausted stream slots cause waiting or another connection in the inner HTTP/2 pool according to configuration" /></figure>
+          <figure class="figure"><img src="../assets/http2-stream-multiplexing.png" alt="Three streams carry DATA to the client. Each has its own receive window and shares a connection window. WINDOW_UPDATE returns credit. A request without a slot either waits or opens another connection as limits allow." /></figure>
 
           <pre><code class="language-go">type ClientConn struct {
     tconn                net.Conn
@@ -208,28 +196,28 @@ type clientStream struct {
     inflow inflow
     abort  chan struct{}
 }</code></pre>
-          <span class="source-caption">Internal field excerpt: <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/transport.go#L127-L278">http2.ClientConn and clientStream</a>.</span>
+          <span class="source-caption"><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L103-L265">http2.ClientConn / clientStream</a></span>
 
           <h3>3.1 Stream limits, flow windows, and per-stream cancellation</h3>
           <ul>
             <li>
-              <strong>Stream slots vs. extra sockets:</strong> occupancy counts active streams, reserved slots, and unacknowledged resets against the peer's <code>SETTINGS_MAX_CONCURRENT_STREAMS</code>. With default <code>Transport.HTTP2.StrictMaxConcurrentRequests = false</code>, Go opens additional TCP connections when full; setting it to <code>true</code> enforces the limit globally and queues excess requests. (<code>HTTP2Config.MaxConcurrentStreams</code> applies to servers only.) Source: <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L813-L855">availableLocked</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/http.go#L236-L253">StrictMaxConcurrentRequests</a>.
+              <strong>Opening a stream.</strong> The client subtracts active streams, reservations, pending requests and unacknowledged resets from <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L580-L598">stream capacity</a>. When both slots are full, the default allows another dial within the connection cap. With <code>Transport.HTTP2.StrictMaxConcurrentRequests</code> enabled, ordinary requests wait while a shared HTTP/2 connection exists. Exclusive requests bypass strict mode and dial coalescing but still obey the connection cap.
             </li>
             <li>
-              <strong>Unread bodies stall neighboring streams:</strong> incoming <code>DATA</code> consumes both stream and connection receive windows; reading <code>resp.Body</code> is what emits <code>WINDOW_UPDATE</code>. Leaving a large body unread can drain the shared connection window and stall unrelated streams on that socket. Packet loss also still causes TCP-level head-of-line blocking across streams. Source: <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/flow.go#L1-L175">flow.go</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L2400-L2495">transportResponseBody.Read</a>.
+              <strong>Sending more body bytes.</strong> DATA consumes both stream and connection credit. Exhausting one stream’s window leaves other streams free to receive data. Exhausting the shared window stalls DATA across the connection. As the client <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L2172-L2239">reads the body</a>, it <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/flow.go#L19-L78">batches credit</a> into <code>WINDOW_UPDATE</code> frames. Check the <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/config.go#L49-L62">client defaults</a> and <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L37-L43">window sizes</a>. With 4 MiB per stream and 1 GiB per connection, the three streams in the figure can hold at most 12 MiB even if all three stop reading. A single stream can exhaust the remaining shared credit with a smaller configured connection window or when other streams already occupy most of it. Check TCP loss when streams stall together.
             </li>
             <li>
-              <strong>Canceling one stream spares the socket:</strong> context cancellation sends <code>RST_STREAM</code> for that stream only (<a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L1045-L1171">roundTrip</a>, <a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L2958-L2997">writeStreamReset</a>), keeping its slot reserved until an accompanying <code>PING</code> confirms the peer received it. <code>GOAWAY</code> stops new streams while existing accepted streams finish.
+              <strong>Reclaiming a slot.</strong> Cancellation can reset just the affected stream. If no frame has arrived since the request went out, the connection is not draining and probes are allowed, the client increments <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L1253-L1285">pendingResets</a> and sends a PING if needed. Receiving <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L2686-L2701">any PING ACK</a> clears the count. This limits further traffic on an unresponsive connection.
             </li>
           </ul>
 
           <details>
             <summary>Under the hood: lazy outbound window math and internal HTTP/3 status</summary>
             <p>
-              <strong>Lazy outbound windows:</strong> <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/flow.go#L84-L175"><code>connOutflow</code> and <code>outflow</code></a> store one shared <code>initial</code> value on the connection and a per-stream <code>delta</code>. Receiving <code>SETTINGS_INITIAL_WINDOW_SIZE</code> updates the shared base in O(1), and each stream computes <code>min(initial + delta, connAvail)</code> on send.
+              <strong>Lazy outbound windows:</strong> <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/flow.go#L81-L161"><code>connOutflow</code> and <code>outflow</code></a> store one shared <code>initial</code> value on the connection and a per-stream <code>delta</code>. Receiving <code>SETTINGS_INITIAL_WINDOW_SIZE</code> updates the shared base in O(1), and each stream computes <code>min(initial + delta, connAvail)</code> on send.
             </p>
             <p>
-              <strong>Internal HTTP/3:</strong> snapshot <code>553df30b</code> houses HTTP/3 under <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http3/doc.go#L5-L10">net/http/internal/http3</a>, with <code>Protocols.setHTTP3</code> unexported and wired only via <a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/export_test.go#L241-L244">test adapter SetHTTP3</a>.
+              <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http3/doc.go#L5-L10">net/http/internal/http3</a> remains under development. <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/http.go#L56-L62">Protocols.setHTTP3</a> is internal. This lab enables HTTP/2 through the standard library’s public settings.
             </p>
           </details>
 
@@ -251,20 +239,33 @@ type clientStream struct {
 }</code></pre>
 
           <pre><code class="language-bash">cd go-runtime/examples/fetchd
-go test -run 'Test(Transport|EarlyBody|MaxConns|HTTP2)' -count=20
-go test ./...
+go test -run 'Test(Transport|Early|MaxConns|HTTP2Multiplexes)' -count=20
+GOTOOLCHAIN=go1.27.5 go test -v -run '^TestHTTP2ThirdRequest$' -count=1
+GOTOOLCHAIN=go1.28rc1 go test -v -run '^TestHTTP2ThirdRequest$' -count=1
 go test -race ./...
 go vet ./...</code></pre>
+          <p>Run <a href="https://github.com/Rememorio/blog/blob/main/go-runtime/examples/fetchd/transport_lab_test.go#L264-L340"><code>TestHTTP2ThirdRequest</code></a> separately. It waits for both handlers to start before giving the third request 250 ms. Each cell records two events in order, the client’s <code>GotConn</code> and entry into the third handler.</p>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Cap / strict mode</th><th>Go 1.27.5</th><th>Go 1.28rc1</th></tr></thead>
+            <tbody>
+              <tr><td>1 / false</td><td>true / true</td><td>false / false</td></tr>
+              <tr><td>2 / false</td><td>true / true</td><td>true / true</td></tr>
+              <tr><td>2 / true</td><td>true / false</td><td>false / false</td></tr>
+            </tbody>
+          </table></div>
+          <p>The first row caps connections at one. On Go 1.27.5, when the HTTP/2 pool cannot supply a connection, the outer <code>Transport</code> can <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/transport.go#L740-L745">remove the outer pool entry</a>, decrement the host count and dial again. The third GET reached the server while two requests were still running on the old connection. The candidate counts connections for both protocols in one pool. The third request timed out before acquiring one.</p>
+          <p>The last row enables strict mode. Both versions ran only two handlers. Go 1.27.5 fires <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L418-L425"><code>GotConn</code></a> and then <a href="https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/src/net/http/internal/http2/transport.go#L1293-L1301">waits for a stream slot</a> inside HTTP/2. The candidate waits in the connection pool. A dashboard measuring only <code>GetConn → GotConn</code> covers different waits across the upgrade. Compare server logs and timeouts too.</p>
+          <p>Local handshakes take time too. If even the second row misses the server, increase the timeout. The <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_dial_test.go#L63-L144">two standard library tests</a> control dialing to isolate the decision to open another connection. The <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_dial_test.go#L180-L215">initial dial tests</a> cover a different case. HTTPS requests eligible for HTTP/2 can share a pending dial. A <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L775-L829">dial failure</a> can reach the other waiters as well. Negotiating HTTP/1 disables further coalescing for that entry.</p>
 
           <h2 id="diagnosis">5. Joint Diagnosis: Pinpoint the Slow Layer in Five Steps</h2>
           <pre><code class="language-text">One P99 investigation:
 httptrace shows GetConn → GotConn climbing
-  → app metrics confirm per-host in-flight cap reached
+  → compare DNS, TCP and TLS events with server concurrency
   → goroutine profile shows stacks parked in poolGetConn
   → execution trace rules out CPU / runnable queueing
   → tune cap or fix upstream latency, then recheck the same metric</code></pre>
           <p>
-            Follow the minimal evidence order: <strong>request phases (httptrace) → trends (metrics) → waiting stacks (pprof) → causal timeline (trace) → concurrent safety (-race)</strong>.
+            <code>GetConn → GotConn</code> can include DNS, TCP and TLS work. Align those events on the same timeline. In <a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/httptrace/trace.go#L285-L304">GotConnInfo</a>, <code>Reused=true</code> with <code>WasIdle=false</code> can mean another stream is still running on the same connection. Record idle time only when <code>WasIdle</code> is true.
           </p>
 
           <figure class="figure"><img src="../assets/joint-diagnosis-evidence.png" alt="A joint-evidence desk aligns httptrace, metrics / pprof, and execution trace by request ID, version, and time window; runtime/metrics has no connection-pool metrics, and race checks executed paths in tests; hypotheses lead to minimal experiments and repeats at the same load" /></figure>
@@ -289,7 +290,9 @@ httptrace shows GetConn → GotConn climbing
     GetConn: func(hostPort string) { phase("get_conn", hostPort) },
     GotConn: func(info httptrace.GotConnInfo) {
         gauge("conn_reused", boolToFloat(info.Reused))
-        observe("idle_seconds", info.IdleTime.Seconds())
+        if info.WasIdle {
+            observe("idle_seconds", info.IdleTime.Seconds())
+        }
     },
     GotFirstResponseByte: func() { phase("first_byte", "") },
 }
@@ -324,7 +327,7 @@ trace.WithRegion(ctx, "outbound-fetch", func() {
           <h3>5.3 Eight deliverables for a clean incident postmortem</h3>
           <ol>
             <li><strong>Symptom window:</strong> P50/P99, timeout causes, QPS, build version, and deploy timestamp.</li>
-            <li><strong>Request phases:</strong> GetConn wait, reuse rate, connect/TLS, first byte, and body duration.</li>
+            <li><strong>Request phases.</strong> Connection acquisition, reuse rate, connect/TLS, first byte and body duration.</li>
             <li><strong>Resource trends:</strong> in-flight sockets/streams, runnable Gs, mutex waits, and GC assist CPU.</li>
             <li><strong>Stack snapshots:</strong> goroutine, CPU, heap, or delta block/mutex profiles from the same window.</li>
             <li><strong>Timeline:</strong> a 5–10 second execution trace tagged with tasks, regions, and request IDs.</li>
@@ -342,13 +345,13 @@ trace.WithRegion(ctx, "outbound-fetch", func() {
           <h2 id="sources">Source and Documentation Map</h2>
           <ul class="source-list">
             <li><a href="https://pkg.go.dev/net/http#Transport">net/http Transport documentation</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L388-L495">poolGetConn and per-target acquisition</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport_pool.go#L256-L360">Idle connection pooling and entry timers</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L1860-L2075">persistConn.readLoop and body EOF decision</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/transport.go#L2671-L2747">bodyEOFSignal</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/transport.go#L127-L278">HTTP/2 client connection and stream state</a></li>
-            <li><a href="https://github.com/golang/go/blob/f043823a99a4118989a34afec015d23b5d54d01e/src/net/http/internal/http2/transport.go#L1045-L1171">HTTP/2 RoundTrip and cancellation</a></li>
-            <li><a href="https://github.com/golang/go/blob/553df30bcdbf85a9aa42c5011b4151295a09135b/src/net/http/internal/http2/flow.go#L1-L175">HTTP/2 connection and stream flow control</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L640-L769">poolGetConn and reservations</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport_pool.go#L581-L631">Pool-wide idle timer</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L1997-L2066">persistConn.readLoop and body EOF decision</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/transport.go#L2674-L2746">bodyEOFSignal</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L103-L265">HTTP/2 connection and stream state</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/transport.go#L1253-L1285">HTTP/2 stream cancellation</a></li>
+            <li><a href="https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/net/http/internal/http2/flow.go#L19-L161">HTTP/2 connection and stream flow control</a></li>
             <li><a href="https://pkg.go.dev/net/http/httptrace">net/http/httptrace documentation</a></li>
             <li><a href="https://pkg.go.dev/runtime/metrics">runtime/metrics documentation</a></li>
             <li><a href="https://pkg.go.dev/net/http/pprof">net/http/pprof documentation</a></li>
