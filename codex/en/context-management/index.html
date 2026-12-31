@@ -207,9 +207,8 @@
             <p class="eyebrow">Codex Source Notes · Part II</p>
             <h1>Building the Next Model Request from Session History</h1>
             <p class="lead">
-              During a long bug fix, Codex loads workspace rules, runs tests, reads logs, accepts mid-turn steering,
-              compacts near the window limit, and resumes the next morning. This chapter traces the three conversions
-              that turn durable history into each valid model request.
+              While fixing a bug across several files, Codex reads <code>AGENTS.md</code>, searches the code, and runs tests. You switch to read-only access and add “leave generated files alone.”
+              A long log triggers automatic compaction. When you resume the next morning, which instructions and test results can the model still see?
             </p>
             <div class="meta-line">
               <span>Series 2 / 13</span>
@@ -221,29 +220,15 @@
                 src="../assets/context-ledger-cover.png"
                 alt="Overview of Codex context management from durable history to model request and compaction recovery"
               />
-              <figcaption>Codex keeps a recoverable history ledger on disk, derives each model request via filtering, and writes replacement checkpoints when compacting.</figcaption>
+              <figcaption>Before each model call, Codex filters session history to build the input. After compaction, a checkpoint in the rollout supports recovery.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
             <p>
-              Follow a realistic multi-step task: you ask Codex to fix a bug across several files. It reads <code>AGENTS.md</code>,
-              searches code, runs tests, inspects stack traces, adapts when you switch permissions to read-only and add "leave generated files untouched,"
-              auto-compacts as the context window fills, and resumes cleanly the next day.
+              Codex records changes to the working directory and permissions. It can truncate tool output as it writes history and filter images or audio that the current model cannot process.
+              To see what reaches the model, compare session history with the outgoing request.
             </p>
-            <p>
-              That workflow mixes very different artifacts: workspace policy, active directory, skill metadata, tool outputs,
-              images and audio, encrypted reasoning blocks, mid-turn steers, compaction summaries, and recovery baselines.
-              Some must persist on disk, some enter only one model request, some get truncated by byte budget, and some trigger full reinjection whenever a baseline is lost.
-            </p>
-
-            <div class="reading-contract">
-              <p>
-                <strong>What this chapter covers:</strong> separating stored state from model-visible input.
-                You will trace how <code>WorldState</code> emits incremental environment diffs, what <code>for_prompt()</code> repairs before sending,
-                how local, remote v2, and background compaction install checkpoints, and why legacy rollback replay, resume, and fresh windows reset baselines.
-              </p>
-            </div>
 
             <div class="evidence-note">
               <p>
@@ -299,9 +284,8 @@
             </div>
 
             <p>
-              Pay special attention to two baselines inside <code>ContextManager</code>: <code>reference_context_item</code> tracks the durable turn-settings baseline,
-              and <code>world_state_baseline</code> tracks the last environment state shown to the model. When both are valid, the next step sends only deltas;
-              when either is missing, Codex re-injects full context cleanly.
+              <code>ContextManager</code> keeps the last recorded turn settings in <code>reference_context_item</code>.
+              The environment snapshot in <code>world_state_baseline</code> lets the next step detect changes to the working directory, permissions, and other settings. This snapshot can advance independently within a turn.
             </p>
             <p>
               After each tool call finishes, the next inference appends the previous reasoning, <code>function_call</code>, and local <code>function_call_output</code>
@@ -341,14 +325,15 @@
             </p>
             <p>
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L6430-L6567"><code>record_step_context</code></a>
-              coordinates publication:
+              checks the turn settings baseline before deciding how to record the step’s environment.
             </p>
             <ul>
-              <li><strong>Missing baseline:</strong> <code>try_publish_initial_context</code> renders full initial context concurrently before acquiring the publication permit, then writes the prefix, full <code>WorldState</code>, and <code>TurnContextItem</code> together.</li>
-              <li><strong>Existing baseline:</strong> Core diffs the step's <code>WorldState</code> and appends only changed visible fragments, plus turn-context contributions if turn settings changed.</li>
-              <li><strong>Pre-sampling check:</strong> before every model call,
+              <li><strong>Missing turn settings baseline.</strong> Only a missing <code>reference_context_item</code> triggers <code>try_publish_initial_context</code>. Callers can prepare the full initial context concurrently. Each checks again after acquiring the publication permit. The first publisher records the prefix, full <code>WorldState</code>, and <code>TurnContextItem</code>. Other callers use the baseline it established.</li>
+              <li><strong>Existing turn settings baseline.</strong> Core calls <code>render_step_world_state</code> to generate model-visible environment updates. It appends any changes to turn settings separately.</li>
+              <li><strong>Environment records in the rollout.</strong> If the turn settings baseline exists and only <code>world_state_baseline</code> is missing, <code>world_state_item</code> produces a full environment snapshot. The existing initial instructions stay in place. With an environment baseline, Core records a merge patch only when the snapshot changes.</li>
+              <li><strong>Pre-sampling check.</strong> Before every model call,
                 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4830-L4868"><code>record_step_world_state_if_changed</code></a>
-                records model-visible fragments first, advances the baseline second, and persists the patch third.
+                checks the environment against the current <code>StepContext</code>. It records any model-visible updates in history first, then advances the in-memory environment baseline and submits a snapshot or patch to the rollout if needed.
               </li>
             </ul>
 
@@ -479,7 +464,7 @@ Four records submitted to Rollout in one batch
 
             <h2>5. Recovery, Legacy Rollbacks, and Fresh Windows Protect Baselines</h2>
             <p>
-              Incremental diffs stay safe as long as history grows strictly forward. Three non-linear paths explicitly guard against stale baselines:
+              Replaying a rollback shortens history. Resuming a session or opening a fresh window also changes the starting point for the next request. Each path must establish a valid baseline.
             </p>
             <ul>
               <li>
@@ -487,7 +472,7 @@ Four records submitted to Rollout in one batch
                 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/context_manager/history.rs#L1214-L1243"><code>drop_last_n_user_turns</code></a>
                 replays rollback markers found in historical rollouts. Its helper
                 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/context_manager/history.rs#L1478-L1515"><code>trim_pre_turn_context_updates</code></a>
-                strips adjacent pre-turn context fragments and clears <code>reference_context_item</code> whenever trimming breaks a mixed initial-context developer bundle, forcing full reinjection next turn.
+                strips adjacent pre-turn context fragments. If trimming breaks a mixed initial-context developer message, the helper clears <code>reference_context_item</code> so the next step can publish the full initial context again.
               </li>
               <li>
                 <strong>Session resume:</strong>
@@ -497,20 +482,10 @@ Four records submitted to Rollout in one batch
               <li>
                 <strong>Explicit new context window:</strong>
                 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L6371-L6420"><code>start_new_context_window</code></a>
-                advances the window number, rebuilds initial context from the current step and <code>WorldState</code>, retains eligible client-marked items when configured,
-                and installs an empty-message <code>CompactedItem</code> to start a clean prefix.
+                advances the window number, rebuilds initial context from the current step and <code>WorldState</code>, and installs a <code>CompactedItem</code> with an empty summary.
+                When configured, it retains client developer messages and explicitly marked standalone tool outputs within the budget.
               </li>
             </ul>
-
-            <div class="note key-point">
-              <p>
-                <strong>Four invariants to carry forward:</strong>
-                first, durable history supports recovery while <code>for_prompt()</code> derives a protocol-valid request;
-                second, valid baselines allow incremental diffs while missing or damaged baselines trigger full reinjection;
-                third, compaction replaces history and writes checkpoints only after <code>response.completed</code>;
-                fourth, token budgeting combines server usage with local estimates so large local outputs surface early.
-              </p>
-            </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../overview/">

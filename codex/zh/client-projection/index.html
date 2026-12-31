@@ -6,7 +6,7 @@
     <title>从运行时事件到终端输出与历史回放 | Codex 源码阅读（六）</title>
     <meta
       name="description"
-      content="拆解 openai/codex 从 Core 事件到终端和桌面界面的完整投影链路：parse_turn_item 窄化、app-server 通知去重与时间戳、TUI 流式合并与重放、Rollout 64 KiB 截断、item 锚点分页与多端已读修订号。"
+      content="终端重连后，Codex 从历史条目恢复命令卡片。分页历史中的命令汇总输出超过 64 KiB 时，写入器保留头尾。客户端按条目锚点翻页，用修订号同步已读状态。"
     />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="从运行时事件到终端输出与历史回放" />
@@ -207,8 +207,8 @@
             <p class="eyebrow">Codex 源码阅读 · 第六篇</p>
             <h1>从运行时事件到终端输出与历史回放</h1>
             <p class="lead">
-              屏幕上跳动的流式文字、不断刷新的命令输出卡片、弹出来的审批确认、底部的运行状态条，以及重开会话后重新浮现的历史记录，
-              全部源自同一条核心事件流。这一篇沿 Core、<code>app-server</code>、TUI 和 Rollout，拆清每一次数据结构转换。
+              终端里，测试命令的输出一行行刷出来。断线重连后，<code>turn/completed</code> 通知里可能只有最后一条答复。
+              客户端从哪里找回测试命令和输出？
             </p>
             <div class="meta-line">
               <span>系列 6 / 13</span>
@@ -220,24 +220,11 @@
                 src="../assets/client-projection-fanout.png"
                 alt="Core 事件经 app-server 投影为 TUI 与其他客户端通知，持久化 Rollout 单独用于历史重建"
               />
-              <figcaption>实线代表实时推送与筛选落盘，虚线代表后续历史重建；客户端视图只消费事实，从不直接改写 Rollout。</figcaption>
+              <figcaption>沿实线看两条路径。app-server 把实时通知发给客户端，Core 把筛选后的记录写入 Rollout。虚线表示重连后从记录重建历史。</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              当 Codex 正在修 bug 时，你会看到四个同时推进的界面元素：流式打出的解释文字、正在跑测试的命令块、偶尔弹出的审批确认、
-              以及回合结束后的完成提示和历史记录。在源码里，这些全部由四层依次投影生成：
-              <strong>Core 产出并持久化事实 → <code>app-server</code> 整理成带时间戳的通知与请求 → TUI 渲染成临时流与稳定单元格 → Rollout 供重启恢复、分页读取与多端已读同步。</strong>
-            </p>
-
-            <div class="reading-contract">
-              <p>
-                <strong>阅读主线</strong>　分辨 <code>EventMsg</code>、<code>TurnItem</code>、<code>ThreadItem</code>、TUI history cell 和 Rollout 记录五种形态的分工；
-                看清流式增量如何最终合并成稳定条目、命令输出为何在 64 KiB 处做中间截断、如何用 item 锚点翻页，以及多端已读状态怎样用修订号防覆盖。
-              </p>
-            </div>
-
             <div class="evidence-note">
               <p>
                 <strong>源码版本</strong>
@@ -258,7 +245,6 @@
               里：先补齐缺失 ID，调用
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4571-L4628"><code>record_conversation_items</code></a>
               写入内存历史、排入 Rollout 并发出 <code>RawResponseItem</code>，然后再调 <code>parse_turn_item</code> 发出 <code>ItemStarted</code> 和 <code>ItemCompleted</code>。
-              先记账、再推送展示条目，下游所有客户端拿到的都是同一套收窄后的干净事实。
             </p>
 
             <h2>二、<code>app-server</code> 补全回合状态、去重并携带精确时间戳</h2>
@@ -304,7 +290,6 @@
               按线程分拣收到的通知和请求，活动线程通过
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tui/src/app/thread_routing.rs#L2383-L2428"><code>handle_thread_event_now</code></a>
               转交 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tui/src/chatwidget/protocol.rs#L50-L132"><code>ChatWidget::handle_server_notification</code></a>。
-              为了兼顾即时响应和窗口缩放后的清晰重排，TUI 把渲染拆成两步：
             </p>
             <ul>
               <li>
@@ -331,19 +316,19 @@
 
             <h2>四、Rollout 落盘筛选、锚点分页与多端已读状态</h2>
             <p>
-              持久层只保留重建所需的事实。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L142-L262"><code>persisted_event_msg</code></a>
+              <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L142-L262"><code>persisted_event_msg</code></a>
               在分页历史模式下重点落盘 <code>ItemCompleted</code> 与回合生命周期、用量及设置事件，过滤掉中间打字增量、审批弹窗和 <code>ItemStarted</code>。
-              对于体积容易失控的命令与 MCP 输出，
+              在分页历史中，
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L265-L368"><code>persisted_item_completed_event</code></a>
-              按字段分别处理。命令输出超过 64 KiB 时保留头尾，MCP 结果与错误消息各有 64 KiB 上限。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L20-L29">分页存储的限制</a>也适用于调用参数。若没有要求完整保存，普通 MCP 调用的参数序列化后超过 256 KiB 就会被替换成 <code>null</code>。回放时看到空参数，原始调用仍可能带着很长的输入。
+              按条目类型处理输出。命令卡片的 <code>CommandExecution.aggregated_output</code> 超过 64 KiB 时，写入器保留头尾，用截断标记替换中间部分。MCP 结果与错误消息各有 64 KiB 上限。<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L20-L29">分页存储的限制</a>也适用于调用参数。若没有要求完整保存，普通 MCP 调用的参数序列化后超过 256 KiB 就会被替换成 <code>null</code>。回放时看到空参数，原始调用仍可能带着很长的输入。
             </p>
             <p>
-              写入端由 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207"><code>RolloutRecorder</code></a>
-              区分三步操作：<code>record_canonical_items</code> 只排入写队列，<code>persist</code> 把延迟创建的文件真正落成实体，<code>flush</code> 等待前面的写入完成——
-              因此客户端收到 <code>turn/completed</code> 与磁盘刷盘完成属于两件独立操作。
+              写入端的 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207"><code>RolloutRecorder</code></a>
+              把排队、建文件和等待写入分开处理。<code>record_canonical_items</code> 把记录排入队列，<code>persist</code> 负责延迟建档，<code>flush</code> 等待先前的写入完成。
+              客户端收到 <code>turn/completed</code> 时，回合已经结束，写入队列里仍可能有待处理的记录。
               重启恢复时，<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/model_context.rs#L26-L67"><code>ModelContextScan</code></a>
               与 <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L100"><code>select_input_compaction</code></a>
-              倒序找到满足边界条件的最新压缩检查点，再正序重放尾部，完整复原模型历史与状态基线。
+              倒序找到满足边界条件的最新压缩检查点，再正序重放尾部，重建模型历史与状态基线。
             </p>
 
             <details>

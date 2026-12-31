@@ -6,7 +6,7 @@
     <title>From Runtime Events to Live Terminal Output and History Replay | Codex Source Notes VI</title>
     <meta
       name="description"
-      content="Walk through openai/codex client UI projection: parse_turn_item narrowing, app-server deduplication and timestamps, TUI streaming consolidation and replay, 64 KiB persisted truncation, item-anchor pagination, and read-state revisions."
+      content="Codex restores terminal command cards from saved items on reconnect. Paginated history keeps the beginning and end of aggregated command output over 64 KiB. Clients page by item anchor and synchronize read state by revision."
     />
     <meta name="theme-color" content="#f5f1e8" />
     <meta property="og:title" content="From Runtime Events to Live Terminal Output and History Replay" />
@@ -207,9 +207,8 @@
             <p class="eyebrow">Codex Source Notes · Part VI</p>
             <h1>From Runtime Events to Live Terminal Output and History Replay</h1>
             <p class="lead">
-              Streaming prose, live command output cards, approval prompts, status footers, and reloadable transcripts
-              all derive from one Core event stream. This chapter traces each projection step across Core,
-              <code>app-server</code>, TUI, and rollout persistence.
+              Test output streams into your terminal line by line. You reconnect and find that the <code>turn/completed</code> notification contains only the final reply.
+              Where can the client recover the test command and its output?
             </p>
             <div class="meta-line">
               <span>Series 6 / 13</span>
@@ -221,25 +220,11 @@
                 src="../assets/client-projection-fanout.png"
                 alt="Core events pass through app-server to TUI and other clients, while selected rollout records separately rebuild turns and items"
               />
-              <figcaption>Solid arrows show live projection and filtered persistence; dashed arrows show later history reconstruction. Clients consume facts without writing back to rollout.</figcaption>
+              <figcaption>The solid arrows show app-server sending live notifications to clients and Core writing selected records to the rollout. The dashed arrows show history reconstruction on reconnect.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              During one bug-fix turn, four UI elements advance in parallel: streamed assistant prose, an active command block,
-              a conditional approval prompt, and final completion plus durable history. Codex keeps them consistent through four ordered stages:
-              <strong>Core emits and persists facts &rarr; <code>app-server</code> projects timestamped notifications and requests &rarr; TUI builds temporary streams and stable cells &rarr; rollout supports resume, item pagination, and cross-client read state.</strong>
-            </p>
-
-            <div class="reading-contract">
-              <p>
-                <strong>What this chapter covers:</strong> distinguishing <code>EventMsg</code>, <code>TurnItem</code>,
-                <code>ThreadItem</code>, TUI history cells, and rollout records; tracing stream consolidation, 64 KiB persisted output truncation,
-                item-anchor pagination, and revision-checked read state across clients.
-              </p>
-            </div>
-
             <div class="evidence-note">
               <p>
                 <strong>Source version</strong>
@@ -260,7 +245,7 @@
               fixes the exact order: assign any missing response id, call
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/mod.rs#L4571-L4628"><code>record_conversation_items</code></a>
               to update memory history, queue rollout writes, and emit <code>RawResponseItem</code>, then call <code>parse_turn_item</code> to emit
-              <code>ItemStarted</code> and <code>ItemCompleted</code>. Downstream UIs always read narrowed Core facts.
+              <code>ItemStarted</code> and <code>ItemCompleted</code>.
             </p>
 
             <h2>2. How <code>app-server</code> Deduplicates Events and Attaches Timestamps</h2>
@@ -277,7 +262,7 @@
                 (<a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs#L403-L458"><code>Turn</code> / <code>TurnItemsView</code></a>).
                 At completion, <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server/src/bespoke_event_handling.rs#L1603-L1639"><code>handle_turn_complete</code></a>
                 checks <code>last_error</code> to choose <code>Completed</code> or <code>Failed</code> and builds the notification with
-                <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server/src/bespoke_event_handling.rs#L1429-L1455"><code>turn_completed_notification</code></a>. A successful turn includes only the <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server/src/thread_state.rs#L318-L326">last qualifying assistant message</a>. It needs nonblank text and either <code>FinalAnswer</code> or no phase. A turn with only <code>Commentary</code> has no summary. With a summary, <code>itemsView</code> is <code>summary</code>. Otherwise it is <code>notLoaded</code>. Keep the tool cards the client has already collected.
+                <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server/src/bespoke_event_handling.rs#L1429-L1455"><code>turn_completed_notification</code></a>. The summary of a successful turn includes only the <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server/src/thread_state.rs#L318-L326">last qualifying assistant message</a>. It needs nonblank text and either <code>FinalAnswer</code> or no phase. A turn with only <code>Commentary</code> has no summary. With a summary, <code>itemsView</code> is <code>summary</code>. Otherwise it is <code>notLoaded</code>. Keep the tool cards the client has already collected.
               </li>
               <li>
                 <strong>Deduplication and approval requests:</strong> direct 1-to-1 item and delta mappings use
@@ -331,18 +316,17 @@
 
             <h2>4. Bounded Rollout Writes, Anchor Pagination, and Read State</h2>
             <p>
-              Persistence keeps only replay-worthy facts.
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L142-L262"><code>persisted_event_msg</code></a>
               retains turn lifecycle, usage, settings, and—in paginated mode—<code>ItemCompleted</code> entries while dropping transient deltas, approval requests, and <code>ItemStarted</code>.
-              To keep files bounded,
+              In paginated history,
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L265-L368"><code>persisted_item_completed_event</code></a>
-              applies separate <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L20-L29">persistence limits</a>. Command output above 64 KiB keeps its beginning and end. MCP results and error messages each have a 64 KiB limit. For an ordinary MCP call without a full-argument retention override, serialized arguments above 256 KiB become <code>null</code>. A replay showing null arguments can therefore correspond to a call with substantial input.
+              applies per-item <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/policy.rs#L20-L29">persistence limits</a>. When a command card’s <code>CommandExecution.aggregated_output</code> exceeds 64 KiB, the writer keeps the beginning and end and replaces the middle with a truncation marker. MCP results and error messages each have a 64 KiB limit. For an ordinary MCP call without a full-argument retention override, serialized arguments above 256 KiB become <code>null</code>. A replay showing null arguments can therefore correspond to a call with substantial input.
             </p>
             <p>
               On the write path,
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/recorder.rs#L1153-L1207"><code>RolloutRecorder</code></a>
-              separates queueing (<code>record_canonical_items</code>), materializing deferred files (<code>persist</code>), and draining writes (<code>flush</code>):
-              receiving <code>turn/completed</code> and confirming disk flush are separate steps. On reload,
+              queues records with <code>record_canonical_items</code>, creates deferred files with <code>persist</code>, and waits for earlier writes with <code>flush</code>.
+              When a client receives <code>turn/completed</code>, the turn has ended but the writer may still have pending records. On reload,
               <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/rollout/src/model_context.rs#L26-L67"><code>ModelContextScan</code></a>
               and <a href="https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/session/rollout_reconstruction.rs#L66-L100"><code>select_input_compaction</code></a>
               scan backward to the latest complete compaction checkpoint and replay the suffix forward.
