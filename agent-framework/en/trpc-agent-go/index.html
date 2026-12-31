@@ -349,31 +349,29 @@ return true, nil</code></pre>
               (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1924-L1989"><code>maybeCompactContextBeforeLLM</code></a>,
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1990-L2190"><code>runContextCompaction</code></a>,
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L2191-L2219"><code>rebuildRequestForContextCompaction</code></a>).
-              Failures degrade gracefully so the live turn still completes: unchanged boundaries or unsafe tail processors keep the original request,
-              and an in-memory advance with a storage error still relieves pressure while logging a warning.
+              If summarization fails, the boundary stays put, or downstream processors cannot replay, the framework keeps the original request. If only persistence fails, the updated in-memory summary can still shorten this request and the framework logs a warning.
             </p>
 
             <p>
-              What can the model see if a huge log crowds out the entire history? With the root LLMAgent and the built-in MiddleOut strategy for OpenAI Chat Completions, only the system prompt and the latest question may fit.
-              With <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/docs/mkdocs/en/session/summary.md#L1520-L1552">asynchronous branch summaries</a> enabled on MySQL or Redis, a worker can summarize history selected before trimming, leaving the latest turn intact. The request goes out immediately. A full queue skips this job.
-              Each job gets two summary model calls at most, including retries. Each segment and its cursor are saved together. Set <code>llmagent.WithAddSessionSummary(true)</code> to include the saved summary in later requests.
+              Suppose yesterday’s certificate check produced a long log. If the request is still over budget, the built-in MiddleOut strategy for OpenAI Chat Completions on the root LLMAgent may trim the history down to just the system prompt and the latest question.
+              With <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/docs/mkdocs/en/session/summary.md#L1520-L1552">asynchronous branch summaries</a> enabled on MySQL or Redis, a worker can summarize history selected before trimming and leave the latest turn intact. The current request proceeds without waiting. A full queue skips the job.
+              Each <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/session/internal/summary/pre_tailoring_async.go#L98-L149">background job</a> gets at most two summary model calls, including retries. Each segment and its cursor are saved together. If the second segment fails, later requests can still use the first. Set <code>llmagent.WithAddSessionSummary(true)</code> to include it.
             </p>
 
             <h2>7. Session Recall: recover exact facts from the raw ledger</h2>
             <p>
-              When the user asks for yesterday's exact certificate serial number, Session Recall lets the agent search first and fetch
-              only a narrow slice of original events:
+              The user asks for yesterday’s certificate serial number. The summary kept the verdict but omitted the number. The DNS and certificate checks ran in parallel and both results live in <code>event-37</code>. Search the current session’s summarized events with <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/search.go#L201-L237"><code>current_hidden</code></a>, then read just the certificate result by call ID.
             </p>
             <pre><code class="language-text">Step 1: session_search(query="certificate serial", scope="current_hidden")
-  -&gt; finds hidden event event-37 with a snippet of the certificate check
+  -&gt; event-37: the certificate preview in context has tool_call_id=cert-2 but ends before the serial number
 
-Step 2: session_load(event_id="event-37", tool_call_id="cert-2", before=1, after=1, content_offset=0, content_limit=2048)
-  -&gt; reads the cert-2 result with one event on either side to verify the serial number</code></pre>
+Step 2: session_load(event_id="event-37", tool_call_id="cert-2", before=1, after=1, content_offset=0, content_limit=8192)
+  -&gt; the first 8,192 bytes of cert-2 reveal the serial number 3A:7F:09</code></pre>
             <p>
-              <code>current_hidden</code> restricts lookup to events hidden behind the current Summary boundary
-              (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/session/tool/recall/search.go#L198-L235"><code>searchCurrentHidden</code></a>).
-              Suppose <code>event-37</code> holds both DNS and certificate checks from a parallel batch. Pass <code>cert-2</code> from the compaction placeholder alongside the event ID to <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/load.go#L27-L30"><code>session_load</code></a> to select the certificate result.
-              The call ID must <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/load.go#L96-L117">match exactly one result</a> in that event or the tool returns an error. A call ID alone supports lookup in the current session. Large results can be paged by offset, and loaded history is marked as reference material.
+              <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/tool_test.go#L1277-L1314">Parallel results</a> in this batch share an event ID, so the search hit has no top-level <code>tool_call_id</code>. If the hit lacks <code>context</code>, use <code>session_load(event_id="event-37")</code> to inspect the individual call IDs. A compaction placeholder that already lists both IDs lets you skip straight to step 2.
+              With a call ID specified, <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/load.go#L96-L117"><code>session_load</code></a> requires exactly one matching result in the resolved event or returns an error. A call ID alone supports lookup in the current session. Page long results by byte offset and treat the loaded text as historical reference.
+            </p>
+            <p>
               For questions referencing earlier tickets, a separate cross-session preload path injects a small candidate set before the first
               model turn (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/processor/content.go#L4599-L4652"><code>getPreloadSessionRecallMessage</code></a>).
             </p>

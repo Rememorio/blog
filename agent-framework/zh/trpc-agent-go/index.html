@@ -340,30 +340,29 @@ return true, nil</code></pre>
               （<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1924-L1989"><code>maybeCompactContextBeforeLLM</code></a>、
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1990-L2190"><code>runContextCompaction</code></a>、
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L2191-L2219"><code>rebuildRequestForContextCompaction</code></a>）。
-              同步压缩以保障当前请求完成为优先：若 Summary 报错、边界未前进或尾部 processor 不支持重放，就沿用原请求继续发给模型；
-              若内存摘要已推进而持久化报错，仍可借新摘要减压本次调用并记 warning 供监控收敛。
+              摘要生成失败、边界没前进，或后续处理器无法重放时，框架沿用原请求。若只有持久化失败，已推进的内存摘要仍能缩短本次请求，框架同时记下警告。
             </p>
 
             <p>
-              如果一份超长日志挤掉了全部历史，本轮模型还能看到什么？根 LLMAgent 使用 OpenAI Chat Completions 内置的 MiddleOut 裁剪时，请求可能只剩系统提示和最新问题。
-              在 MySQL 或 Redis 上启用<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/docs/mkdocs/zh/session/summary.md#L1433-L1446">异步分支摘要</a>后，后台可以拿裁剪前已选入请求的历史补写摘要，保留最新一轮原文。当前请求照常发出，队列满时直接跳过这次回补。
-              每个任务最多调用两次摘要模型（含重试），每段摘要和游标一起保存。后续请求要带上已保存的摘要，还需设置 <code>llmagent.WithAddSessionSummary(true)</code>。
+              假设昨天的证书检查留下了一大段日志。请求仍然超出预算时，根 LLMAgent 使用的 OpenAI Chat Completions 内置 MiddleOut 策略可能把历史裁到只剩系统提示和最新问题。
+              如果 MySQL 或 Redis 已开启<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/docs/mkdocs/zh/session/summary.md#L1433-L1446">异步分支摘要</a>，后台可以从裁剪前已选入请求的历史中回补摘要，保留最新一轮原文。本轮无需等待，队列满就跳过这次回补。
+              <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/session/internal/summary/pre_tailoring_async.go#L98-L149">后台任务</a>最多调用两次摘要模型（含重试），每段摘要和游标一起保存。第二段失败时，第一段仍可供后续请求使用。要让模型读到它，需设置 <code>llmagent.WithAddSessionSummary(true)</code>。
             </p>
 
             <h2>七、Session Recall：从原始账本精准找回被压掉的细节</h2>
             <p>
-              用户突然追问“昨天日志里那张证书的序列号是什么”，摘要里多半没抄这串十六进制数字。
-              Session Recall 给模型配了两把取证工具，先定位再按需翻原文：
+              用户接着问“昨天那张证书的序列号是什么？”摘要保留了检查结论，漏掉了序列号。昨天的 DNS 和证书检查并行执行，结果都在 <code>event-37</code> 里。先用 <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/search.go#L201-L237"><code>current_hidden</code></a> 搜索当前会话里被摘要遮住的事件，再按调用编号读出证书那一项。
             </p>
             <pre><code class="language-text">第一步：session_search(query="certificate serial", scope="current_hidden")
-  -&gt; 命中隐藏事件 event-37，摘录里有证书检查结果
+  -&gt; 命中 event-37，context 中的证书预览标着 tool_call_id=cert-2，序列号在截断处之后
 
-第二步：session_load(event_id="event-37", tool_call_id="cert-2", before=1, after=1, content_offset=0, content_limit=2048)
-  -&gt; 取出 cert-2 的结果及前后各一条事件，核对证书序列号</code></pre>
+第二步：session_load(event_id="event-37", tool_call_id="cert-2", before=1, after=1, content_offset=0, content_limit=8192)
+  -&gt; 读取 cert-2 的前 8,192 字节，在第 5 KB 处找到序列号 3A:7F:09</code></pre>
             <p>
-              <code>current_hidden</code> 精准锁定被当前摘要遮住的事件（<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/session/tool/recall/search.go#L198-L235"><code>searchCurrentHidden</code></a>）；
-              假设 <code>event-37</code> 同时记录了 DNS 和证书两项并行检查。把压缩占位符里的 <code>cert-2</code> 和事件编号一起传给 <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/load.go#L27-L30"><code>session_load</code></a>，就能指定证书那一条。
-              指定的调用在该事件里<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/load.go#L96-L117">找不到或匹配多条</a>都会报错。手头只有调用编号时，可以在当前会话里反查。长结果按偏移量分页，加载的历史文本仅作参考。
+              <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/tool_test.go#L1277-L1314">并行结果</a>在这里共用一个事件编号，搜索命中的顶层 <code>tool_call_id</code> 为空。若没有返回 <code>context</code>，可以先用 <code>session_load(event_id="event-37")</code> 查看各条结果的编号。若压缩占位符已经给出两个编号，就能直接从第二步开始。
+              指定调用编号后，<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/session/tool/recall/load.go#L96-L117"><code>session_load</code></a> 要求在定位到的事件中恰好匹配一条结果，否则报错。只有调用编号时可以在当前会话反查。长结果按字节偏移量分页，加载的历史文本仅作参考。
+            </p>
+            <p>
               另外还有一条跨会话预载路径 <code>getPreloadSessionRecallMessage</code>，在首轮回答前检索其他历史会话的少量候选事件，适合“上周那张工单怎么解决的”这类跨工单追问
               （<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/processor/content.go#L4599-L4652"><code>getPreloadSessionRecallMessage</code></a>）。
             </p>
