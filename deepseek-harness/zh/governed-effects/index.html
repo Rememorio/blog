@@ -63,10 +63,6 @@
             <p>两种情况留下的记录可能完全一样。调度器接手调用就记下 <code>tool/call</code>，之后才检查权限。默认检查点策略会在工具开始执行前等日志落盘。写文件和保存返回值又是两次独立操作，进程可能在它们之间退出。</p>
             <p>因此，恢复程序把这次调用标成 <code>TOOL_OUTCOME_UNKNOWN</code>。先检查文件里的断言。补丁已经生效，就可以继续跑测试，避免重复修改。</p>
 
-            <div class="reading-contract">
-              <p>回到写文件之前，先安排两次并发读取。看看调度器什么时候提交结果，审批和沙箱各限制什么，以及哪些记录必须在执行前写进存储。</p>
-            </div>
-
             <div class="evidence-note">
               <p><strong>资料基线：</strong>本文核对自提交 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/c66d0951286d8351e85186dc50d660ae2703ba4c"><code>c66d095</code></a>（<code>0.4.1-alpha.1</code>），追踪工具执行管线（<code>dsh-tools</code>）、第一方 JSONL 存储与检查点策略组合路径。</p>
             </div>
@@ -75,17 +71,17 @@
             <h3>1.1 两个读取可以并行，写入要等谁</h3>
             <p>模型想读测试日志、读断言文件，最后写补丁。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L553-L572"><code>ctx.tools.execute()</code></a> 从当前作用域选出根注册表。原生模式下这可以是三次直接调用。PTC 模式下模型提交 <code>run_code</code>，程序通过 SDK 调用内层工具，外层程序输出作为工具结果返回。没有可用的根注册表时，查询和执行都会报 <code>TOOL_REGISTRY_UNAVAILABLE</code>。</p>
             <p>在原生批次中，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/batch.ts#L130-L213">调度器</a>为每次调用先记 <code>tool/call</code>，按模型给出的顺序做前置检查。若两个读取都声明了并发安全，工具体可以重叠运行。第二个先返回，要等第一个结果才能按序提交。第一个先返回，则可以先写它的 <code>tool/result</code>，即使第二个还在跑。独占的写补丁操作要等前一组结束。每个结果用 <code>sourceEventSeqs</code> 指回自己的调用。</p>
-            <p>助手消息记录的是“模型提议”，<code>tool/call</code> 记录的是“调度器正式接手”。工具体只能在刷盘成功后执行，而后台批处理也可能更早把日志写进磁盘，因此<strong>磁盘上出现 <code>tool/call</code> 说明调度器已受理意图</strong>，恢复端必须保守地假定外部动作可能已经触发。</p>
+            <p>助手消息记录模型提出的调用。调度器接手后，后台就可能把 <code>tool/call</code> 写入磁盘，早于权限检查结束。因此，这条记录落盘后，工具可能还在等审批，也可能已经写完了文件。</p>
             <figure class="hero-image">
               <img src="../assets/checkpoint-three-barriers.png" alt="三道独立落盘检查点：agent/pre-step、每次 llm/stream 首次消费前、最外层 tools/execute，各自调用 session/flush；嵌套工具复用外层检查点，刷盘失败阻止下游派发" />
-              <figcaption>三道刷盘屏障：推理步开始前、模型流发包前、最外层工具正文执行前，各自等待日志落盘。</figcaption>
+              <figcaption>检查点分别设在推理步开始前、首次消费会话的模型流时，以及带 Agent 的最外层工具执行前。</figcaption>
             </figure>
 
             <h3>1.2 共享管线保证一道不可绕过的顺序</h3>
             <p>假如断言文件在远程工作区，审批人还需要知道这次写入会落到哪台机器。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/pipeline.ts#L218-L293">执行管线</a>在策略运行前解析目标。跟随会话的工具通过 <code>exec.host</code> 取得远程目标，嵌套调用沿用父调用的目标。需要跟随远程目标却缺少支持的工具以 <code>HOST_UNSUPPORTED</code> 失败，避免改到同路径的本地文件。随后原生调用和 PTC 内层调用都经过以下阶段。</p>
             <ol>
               <li><strong>准备（<code>prepare</code>）</strong>。运行时把参数复制为不可变的 JSON 快照，按调用顺序执行 <code>tools/pre-execute</code>。策略可以允许、拒绝、请求审批或取消。获得许可后，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L585-L598"><code>checkGuards()</code></a> 依次检查全局和当前作用域继承的限制。第一项拒绝就能终止派发。</li>
-              <li><strong>派发阶段（<code>dispatch</code>）：</strong>穿过 <code>tools/execute</code> 环绕链（落盘检查点就插在这里），然后把融合后的取消信号交给真正的工具正文。</li>
+              <li><strong>派发（<code>dispatch</code>）</strong>。运行时经过包含检查点的 <code>tools/execute</code> 环绕链，把合并后的取消信号传给工具。</li>
               <li><strong>收尾阶段（<code>complete</code>）：</strong>运行 <code>tools/post-execute</code> 后置钩子与定义自带的内容整理函数，冻结结果并通知 <code>tools/result</code> 观察者。</li>
             </ol>
             <figure class="hero-image">
@@ -108,10 +104,10 @@
             <h3>2.2 三道屏障守住三种不可逆前进</h3>
             <ol>
               <li><code>agent/pre-step</code>：新一轮推理开始前，把上一阶段已经发生的事实先落盘。</li>
-              <li>绑定有效会话的每次 <code>llm/stream</code>：返回的流首次被消费、真正发网络请求前懒触发刷盘，没发请求就不白花同步成本。</li>
-              <li>最外层 <code>tools/execute</code>：工具正文获得控制权之前，把包含 <code>tool/call</code> 的前缀稳稳刷进磁盘。</li>
+              <li>绑定有效会话的 <code>llm/stream</code> 在首次消费流、即将发出网络请求时才触发刷盘。</li>
+              <li>带 Agent 的最外层 <code>tools/execute</code> 在工具执行前等待包含 <code>tool/call</code> 的日志前缀落盘。</li>
             </ol>
-            <p>只要刷盘报错，检查点直接阻断下游派发，遵循失败即停原则。如果在等待刷盘时收到取消信号，策略返回 <code>ABORTED_BEFORE_DISPATCH</code>，明确告诉后续步骤工具正文从未启动。</p>
+            <p>刷盘失败会阻止派发。如果在等待刷盘时收到取消信号，策略返回 <code>ABORTED_BEFORE_DISPATCH</code>。这两种情况下，工具都还没开始执行。</p>
 
             <h2>三、人工审批和沙箱各自守一道关</h2>
             <h3>3.1 人工审批决定“这一次能不能放行”</h3>
@@ -136,7 +132,8 @@
 
             <h3>4.2 首次建文件、写盘失败与半截尾帧</h3>
             <p><code>create(header)</code> 先返回写句柄、暂不建空文件；首次追加时把头部与事件一起写进临时文件并 <code>fsync</code>（对空会话显式调用 <code>flush</code> 也会发布仅含头部的合法文件）。POSIX 平台靠不覆盖目标的硬链接发布并同步父目录，Windows 走直写重命名；后续每批追加各自 <code>fsync</code>，一旦写入或同步报错立刻截断回原长度。</p>
-            <p>如果崩溃恰好把最后一帧截成半截，读取端会抢救出这帧里已经完整解码的前几条记录；下次以写模式打开并在新批次落盘前，存储层先截掉残缺字节、把抢救出的记录重新稳妥写盘，再由恢复流程补齐缺失的结束事件。但如果完整帧本身校验和出错、解压失败或结构损坏，恢复直接拒绝。写入权在进程内独占，跨进程则靠内核锁保护：POSIX 在 <code>session.lock</code> 上加 <code>flock</code>，Windows 用命名信号量；锁随进程退出自动释放，卡死的活进程则会挡住第二个写者。</p>
+            <p>崩溃截断最后一帧时，读取端保留其中已完整解码的记录。下次追加新批次前，存储层截去残缺的尾部，重新写入并同步这些记录。恢复流程再补齐缺失的结束事件。如果完整帧校验失败、无法解压或结构损坏，恢复就会停止。</p>
+            <p>同一进程对每个会话只能打开一个写句柄。跨进程时，POSIX 在 <code>session.lock</code> 上加 <code>flock</code>，Windows 使用命名信号量。进程退出时锁自动释放，卡住的活进程仍会挡住其他写者。</p>
 
             <h3>4.3 只读旧日志与正式发布新代文件分开处理</h3>
             <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/src/generation.ts">迁移发布路径</a>从后端挑出的最高规范版本开始。<code>open(id, 'read')</code> 在内存中把旧日志解码、迁移并校验成当前逻辑事件，不改磁盘上的旧文件；<code>open(id, 'write')</code> 才会把迁移结果编码到同目录临时文件，交由独立 Worker 线程二次核验，确认源版本和相关子会话都没漂移后，无覆盖地发布出当前 v4 文件。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/src/migration-verifier.ts">验证器</a>要求同时收到成功回执且 Worker 进程以退出码 0 自然结束才算过关，原旧代文件始终保留原字节。</p>
@@ -146,7 +143,7 @@
             <h3>5.1 磁盘前缀决定恢复提示</h3>
             <figure class="hero-image">
               <img src="../assets/crash-outcome-matrix.png" alt="崩溃结果矩阵：助手提出调用但无落盘 tool/call 记为 TOOL_NOT_STARTED；已有 tool/call 无 tool/result 记为 TOOL_OUTCOME_UNKNOWN，须先核实外部状态；修复从不自动重放工具" />
-              <figcaption>崩溃矩阵：修复器只按磁盘证据补齐合成结果并写明核实要求，从不擅自重跑工具。</figcaption>
+              <figcaption>恢复时，修复器把缺失的结果补成错误记录，留给下一步判断是否重试。</figcaption>
             </figure>
             <div class="table-wrap"><table><thead><tr><th>崩溃前已落盘的前缀</th><th>修复补上的结果</th><th>下一步安全做法</th></tr></thead><tbody>
               <tr><td>助手消息含工具调用，没有 <code>tool/call</code></td><td><code>TOOL_NOT_STARTED</code></td><td>确认任务仍需要后可重新派发</td></tr>
@@ -154,20 +151,20 @@
               <tr><td><code>tool/call</code> 与 <code>tool/result</code> 都齐全</td><td>前缀完整</td><td>直接从下一步继续</td></tr>
             </tbody></table></div>
             <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/session/src/repair.ts#L105-L198"><code>ToolCallRecovery</code></a> 按助手提出调用的原顺序补齐缺失结果：只有同一回合、同一步骤且 <code>surfaceOp: 'append'</code> 的匹配结果才算把挂起调用结清，压缩裁剪产生的替换事件不会误结另一项调用。崩溃恢复紧接着补齐 <code>step/end</code> 和带中断原因的 <code>turn/end</code>。<a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/agent-loop/src/agent.ts#L355-L405">实时步骤出错路径</a>在关闭步骤前也会走同一套恢复器补齐保守结果，再把原错继续往外抛。</p>
-            <p>会话分叉也共用这个恢复器，只是把回合结束原因写成 <code>forked</code>。由于父会话可能在分叉点之后继续跑完那项工具，分叉分支里哪怕看到 <code>TOOL_NOT_STARTED</code>，涉及外部副作用的重试依然要核对外部现状。</p>
+            <p>分叉时，恢复器把回合结束原因记为 <code>forked</code>。子会话里的 <code>TOOL_NOT_STARTED</code> 只描述分叉点之前的历史。父会话之后仍可能写完文件，所以子会话重试写入或其他外部操作前，要先核对实际状态。</p>
 
             <h3>5.2 用 <code>callId</code> 对接外部幂等键</h3>
-            <p>对会改动外部系统的自定义工具，DeepSeek Harness 建议把 <code>exec.callId</code> 透传成外部接口的幂等键。这样撞上 <code>TOOL_OUTCOME_UNKNOWN</code> 时，就能靠外部查询或带相同幂等键重试安全收敛。如果目标系统既没幂等键又查不到状态，本地日志自己无法证明动作恰好执行了一次，付款、发信、删库这类动作必须保守停下来确认。</p>
+            <p>付款服务可能已经扣款，本地进程却在 <code>tool/result</code> 落盘前退出。遇到 <code>TOOL_OUTCOME_UNKNOWN</code>，能查订单就先查。如果已经扣款，就不再提交付款请求。</p>
+            <p>如果接口支持幂等键，DeepSeek Harness 建议自定义工具从首次请求起就把 <code>exec.callId</code> 作为幂等键传给接口。需要重试时，按接口约定用原键重发同一请求。既查不到结果、又无法用原键去重时，先暂停付款、发信或删除数据等操作，请用户核实后再决定。</p>
 
             <h2>六、这条治理链留下的五条工程经验</h2>
             <ol>
-              <li><strong>持久化后端和检查点策略缺一不可。</strong>只有后端没检查点，副作用会跑到落盘前面；只有策略没真正同步的后端，同样守不住崩溃边界。</li>
-              <li><strong>审批管授权，沙箱管隔离。</strong>前者问“这次让不让干”，后者限死“就算干了也只能动哪些文件”。</li>
-              <li><strong>失败即停是刻意选择的可用性取舍。</strong>审批通道断线、沙箱缺失或刷盘失败时宁可报错中断，也不偷偷放宽权限。</li>
-              <li><strong>按工具语义处理未知结果。</strong>本地缺结果时外部事实处于未知态，只读幂等可重试，不可逆动作先核实。</li>
-              <li><strong>写自定义副作用工具时透传 <code>callId</code>。</strong>把本地调用编号接到外部幂等键上，才能把“至少一次”风险收口成可验证结果。</li>
+              <li><strong>同时配置持久化后端和检查点。</strong>检查点决定何时等，后端负责把日志同步到磁盘。</li>
+              <li><strong>分别检查审批和沙箱。</strong>前者决定调用能否获准，后者限制子进程能访问的资源。</li>
+              <li><strong>执行前检查失败就停止派发。</strong>需要审批却没有在线审批端、受限模式缺少沙箱后端或刷盘失败，都会阻止工具执行。</li>
+              <li><strong>按操作类型决定是否重试。</strong>只读或幂等操作可以重试。写补丁后缺少结果，先看文件差异。</li>
+              <li><strong>保留首次调用的 <code>callId</code>。</strong>外部接口支持幂等键时，重试沿用同一个键。</li>
             </ol>
-            <p>下一篇进入上下文压缩：对话越来越长、窗口快顶满时，DeepSeek Harness 怎样在不删原始日志的前提下算预算、裁大输出、卸图片、生成摘要并重建请求。</p>
 
             <h2 id="sources">参考源码</h2>
             <ul>

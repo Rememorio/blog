@@ -63,10 +63,6 @@
             <p>Both cases can leave the same trace. The scheduler records <code>tool/call</code> when it accepts the call, before checking permissions. The default checkpoint policy waits for the log to reach disk before the tool runs. Writing the file and saving the result are separate operations, and the process can exit between them.</p>
             <p>Recovery therefore marks the call <code>TOOL_OUTCOME_UNKNOWN</code>. Check the assertion in the file. If the patch is already there, continue with the test run and avoid a duplicate edit.</p>
 
-            <div class="reading-contract">
-              <p>Start with two concurrent reads before the edit. Follow when the scheduler commits their results, what approval and sandboxing each control and which records must reach storage before execution.</p>
-            </div>
-
             <div class="evidence-note">
               <p><strong>Source baseline:</strong> Verified against commit <a href="https://github.com/deepseek-ai/deepseek-harness/commit/c66d0951286d8351e85186dc50d660ae2703ba4c"><code>c66d095</code></a> (<code>0.4.1-alpha.1</code>), tracing <code>dsh-tools</code>, first-party JSONL persistence, and checkpoint policy.</p>
             </div>
@@ -75,17 +71,17 @@
             <h3>1.1 Two reads can overlap. When can the edit start?</h3>
             <p>The model wants to read a test log, read an assertion file, then apply a patch. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L553-L572"><code>ctx.tools.execute()</code></a> selects the scope’s root registry. A native root can expose three direct calls. With PTC the model submits <code>run_code</code>, the program calls inner tools through the SDK, and the outer result carries the program output. Lookup and execution both fail with <code>TOOL_REGISTRY_UNAVAILABLE</code> if no root is available.</p>
             <p>In a native batch the <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/batch.ts#L130-L213">scheduler</a> records <code>tool/call</code> for each call and runs preflight checks in model order. If both reads declare concurrency safety, their bodies can overlap. A faster second read waits for the first result to commit. A faster first read can commit its <code>tool/result</code> while the second is still running. The exclusive patch waits for the group to finish. Each result points back to its call through <code>sourceEventSeqs</code>.</p>
-            <p>The assistant message records the model proposal; <code>tool/call</code> records scheduler admission. Tool bodies run only after a successful flush, and background batching may persist <code>tool/call</code> even earlier. A durable <code>tool/call</code> therefore establishes processed intent, so recovery assumes the external side effect may have occurred.</p>
+            <p>The assistant message records the model’s proposal. Once the scheduler accepts it, a background write can persist <code>tool/call</code> even before permission checks finish. If that is the last record on disk, the call could still be awaiting approval or the file could already have changed.</p>
             <figure class="hero-image">
               <img src="../assets/checkpoint-three-barriers.png" alt="Three independent Agent Session durability checkpoints: agent/pre-step, before first consuming each llm/stream, and outermost tools/execute each call session/flush; nested tools reuse the outer checkpoint and flush failure blocks downstream dispatch" />
-              <figcaption>Three durability checkpoints: before each step, before first consuming an LLM stream, and before any outermost tool body.</figcaption>
+              <figcaption>Checkpoints run before a reasoning step, on first use of a session’s model stream and before an outermost tool runs with an Agent.</figcaption>
             </figure>
 
             <h3>1.2 One shared pipeline enforces non-bypassable ordering</h3>
             <p>If the assertion file lives in a remote workspace, the reviewer also needs to know which machine will receive the edit. The <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/pipeline.ts#L218-L293">pipeline</a> resolves the target before policy runs. Host-bound tools receive the remote target as <code>exec.host</code>, inherited from the parent for nested calls. A tool that must follow the remote target but lacks support fails with <code>HOST_UNSUPPORTED</code>, protecting a local file at the same path. Native and nested PTC calls then share these stages.</p>
             <ol>
               <li><strong>Prepare (<code>prepare</code>).</strong> The runtime freezes a lossless JSON snapshot of the arguments and runs <code>tools/pre-execute</code> in call order. Policy can allow, deny, request approval or cancel. Once allowed, <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/index.ts#L585-L598"><code>checkGuards()</code></a> checks global restrictions followed by inherited ones. The first denial stops dispatch.</li>
-              <li><strong>Dispatch (<code>dispatch</code>):</strong> run the <code>tools/execute</code> waterfall (where the durability checkpoint hooks in) and execute the registered body with a fused cancellation signal.</li>
+              <li><strong>Dispatch (<code>dispatch</code>).</strong> The runtime passes through the <code>tools/execute</code> middleware, including the checkpoint, and supplies the tool with a combined cancellation signal.</li>
               <li><strong>Complete (<code>complete</code>):</strong> run <code>tools/post-execute</code> and tool-owned content finalizers, freeze the result, and notify <code>tools/result</code> observers.</li>
             </ol>
             <figure class="hero-image">
@@ -108,10 +104,10 @@
             <h3>2.2 Three barriers guard three irreversible steps</h3>
             <ol>
               <li><code>agent/pre-step</code>: prior step facts reach storage before the next reasoning step begins.</li>
-              <li>Session-backed <code>llm/stream</code>: first consumption of the returned stream triggers a lazy flush immediately before the outbound network request.</li>
-              <li>Outermost <code>tools/execute</code>: the prefix containing <code>tool/call</code> reaches storage before the tool body gains control.</li>
+              <li>For a session-backed <code>llm/stream</code>, the first read triggers a flush just before the outbound network request.</li>
+              <li>The outermost <code>tools/execute</code> with an Agent waits for the prefix containing <code>tool/call</code> to reach storage before the tool runs.</li>
             </ol>
-            <p>Any flush failure stops dispatch fail-closed. Cancellation while awaiting flush returns <code>ABORTED_BEFORE_DISPATCH</code>, establishing cleanly that the tool body never ran.</p>
+            <p>A failed flush blocks dispatch. Cancellation during the flush returns <code>ABORTED_BEFORE_DISPATCH</code>. In both cases the tool has yet to run.</p>
 
             <h2>3. Approval and sandboxing guard separate boundaries</h2>
             <h3>3.1 Approval decides whether this specific call is allowed</h3>
@@ -135,8 +131,9 @@
             <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-format-catalog/src/generated.ts">The format catalog</a> writes v4 as <code>session.v4.jsonl.zstd</code> (or raw JSONL by configuration). Each file holds an independently verified header frame plus durable batch frames. A 200ms internal window batches live writes; calling <code>session/flush</code> bypasses that window to drain and sync immediately.</p>
 
             <h3>4.2 Atomic publication, append rollback, and torn tails</h3>
-            <p><code>create(header)</code> returns a write handle lazily without creating an empty file. The first append writes and fsyncs the header and batch in a temp file (explicitly flushing an empty session publishes a header-only file). POSIX publishes via no-overwrite hard link plus parent-directory fsync; Windows uses write-through rename. Subsequent batches fsync independently and truncate back to the prior length if writing fails.</p>
-            <p>Reads recover fully decoded records from a torn final frame. Before appending a new batch, a write handle truncates torn trailing bytes and rewrites those recovered records durably; resume then appends any required synthetic closers. Corruption inside a complete frame fails recovery cleanly. Write handles are exclusive in-process and guarded across processes by kernel locks (<code>flock</code> on <code>session.lock</code> for POSIX; named semaphore on Windows).</p>
+            <p><code>create(header)</code> returns a write handle lazily without creating an empty file. The first append writes and fsyncs the header and batch in a temp file (explicitly flushing an empty session publishes a header-only file). POSIX publishes via no-overwrite hard link plus parent-directory fsync; Windows uses write-through rename. Subsequent batches fsync independently and truncate back to the prior length if the write or sync fails.</p>
+            <p>If a crash cuts the last frame short, the reader salvages fully decoded records from it. Before appending another batch, the writer truncates the torn tail, rewrites the recovered records and syncs them to disk. Recovery then adds any missing closing events. A checksum error, decompression failure or structural error in a complete frame stops recovery.</p>
+            <p>A process can hold only one write handle per session. Across processes, POSIX uses <code>flock</code> on <code>session.lock</code> and Windows uses a named semaphore. The lock is released on process exit. A hung process can still block other writers.</p>
 
             <h3>4.3 Reading old formats vs. publishing a new generation</h3>
             <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/src/generation.ts">Migration publication</a> starts from the highest canonical generation on disk. <code>open(id, 'read')</code> decodes, migrates, and validates historical data in memory without touching disk. <code>open(id, 'write')</code> encodes the migrated output into a temp file, verifies it inside a dedicated Worker thread, checks source revisions and child sessions, and publishes the v4 file without overwriting old bytes. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/session/session-persistence-jsonl/src/migration-verifier.ts">The verifier</a> accepts success only after both a valid response and clean exit code 0.</p>
@@ -146,7 +143,7 @@
             <h3>5.1 Durable prefixes supply recovery evidence</h3>
             <figure class="hero-image">
               <img src="../assets/crash-outcome-matrix.png" alt="DeepSeek Harness crash outcome matrix: an assistant call without durable tool call becomes TOOL_NOT_STARTED and may be retried; a durable tool call without result becomes TOOL_OUTCOME_UNKNOWN; read-only or idempotent operations may be retried, otherwise verify external state first; repair never replays tools automatically; a durable result resumes normally" />
-              <figcaption>Outcome matrix: repair never replays tools automatically; it synthesizes explicit error evidence for the next step.</figcaption>
+              <figcaption>Repair fills missing results with synthetic errors and leaves the decision to retry to the next step.</figcaption>
             </figure>
             <div class="table-wrap"><table><thead><tr><th>Durable prefix before crash</th><th>Repair outcome</th><th>Safe next action</th></tr></thead><tbody>
               <tr><td>Assistant call present; no <code>tool/call</code></td><td><code>TOOL_NOT_STARTED</code></td><td>Re-dispatch if the action is still needed</td></tr>
@@ -154,20 +151,20 @@
               <tr><td>Both <code>tool/call</code> and <code>tool/result</code> present</td><td>Complete prefix</td><td>Resume from the next step</td></tr>
             </tbody></table></div>
             <p><a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/session/src/repair.ts#L105-L198"><code>ToolCallRecovery</code></a> synthesizes missing results in assistant order. Only a matching append-origin result in the same turn and step clears a pending call; pruning replacements never settle another call. Crash recovery follows with <code>step/end</code> and an interrupted <code>turn/end</code>. <a href="https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/agent-loop/src/agent.ts#L355-L405">Live step failure handling</a> uses the exact same tracker before closing the step and rethrowing.</p>
-            <p>Fork seeds share this tracker with a <code>forked</code> ending. Because the parent can execute a call after the fork cut, side-effecting retries in a fork still check external state even after <code>TOOL_NOT_STARTED</code>.</p>
+            <p>When seeding a fork, the same recovery code closes the turn with <code>forked</code>. In the child, <code>TOOL_NOT_STARTED</code> describes only the history up to the cut. The parent can still finish writing the file afterward. Check the actual state before retrying the write or any other external action in the child.</p>
 
             <h3>5.2 Forward <code>callId</code> as an external idempotency key</h3>
-            <p>Custom side-effecting tools should forward <code>exec.callId</code> to any external API that accepts idempotency keys, turning <code>TOOL_OUTCOME_UNKNOWN</code> into a verifiable lookup or safe same-key retry. When an external target lacks idempotency or state queries, local logs alone cannot prove exactly-once execution, so irreversible actions must stay conservative.</p>
+            <p>The payment service may have charged the customer just before the local process exited without saving <code>tool/result</code>. On <code>TOOL_OUTCOME_UNKNOWN</code>, look up the order if possible. If the charge went through, do not submit it again.</p>
+            <p>For APIs that accept idempotency keys, DeepSeek Harness recommends sending <code>exec.callId</code> as the key from the first request. If a retry is needed, resend the same request with the original key under the API’s retry rules. If you can neither verify the outcome nor deduplicate the request with that key, pause and ask the user to check before charging, sending mail or deleting data again.</p>
 
             <h2>6. Five engineering takeaways</h2>
             <ol>
-              <li><strong>Mount both persistence and checkpoint policy.</strong> Persistence without checkpoints lets effects race ahead of disk; checkpoints without real syncing protect nothing.</li>
-              <li><strong>Keep approval and sandboxing distinct.</strong> Approval checks human consent; sandboxing constrains OS resource access.</li>
-              <li><strong>Fail-closed protects authority.</strong> Missing responders, sandboxes, or flush errors abort the call safely while keeping permission boundaries intact.</li>
-              <li><strong>Match retry behavior to tool semantics.</strong> Read-only and idempotent tools recover cleanly; mutations verify external state first.</li>
-              <li><strong>Propagate <code>callId</code> on custom tools.</strong> Linking local call identity to external idempotency keys closes the at-least-once gap.</li>
+              <li><strong>Configure both persistence and checkpoints.</strong> The policy decides when to wait. The backend syncs the log to disk.</li>
+              <li><strong>Check approval and sandboxing separately.</strong> Approval authorizes the call. The sandbox limits which resources the child process can access.</li>
+              <li><strong>Stop dispatch if a required check fails.</strong> A missing approval responder, an unavailable sandbox in restricted mode or a failed flush blocks execution.</li>
+              <li><strong>Base retries on the operation.</strong> Read-only or idempotent calls can be retried. If a patch result is missing, inspect the file diff first.</li>
+              <li><strong>Keep the original <code>callId</code>.</strong> Reuse it on retries when the external API supports idempotency keys.</li>
             </ol>
-            <p>Part V moves to context compaction: how DeepSeek Harness computes budgets, handles model switches, prunes bulk results, offloads images, commits summaries, and reconstructs later requests.</p>
 
             <h2 id="sources">Source references</h2>
             <ul>
