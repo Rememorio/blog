@@ -28,10 +28,10 @@ description: 为 Rememorio 博客创作、修订和验收手绘技术插图。�
 | 参考图 | 负责的细节 |
 | --- | --- |
 | `Eyjafjalla.png` | 核对卷角、发色、五官与衣装 |
-| `ai-engineering/zh/assets/agent-decisions-cover.png` | 全站人物比例。小羊全身约占画高 44%，站在证据和拨杆之间 |
+| `ai-engineering/zh/assets/agent-decisions-cover.png` | 封面人物比例。小羊全身约占画高 44%，站在证据和拨杆之间 |
 | `ai-engineering/zh/assets/personal-agents-cloud-cover.png` | 场景。让人物和道具落在同一台面，用前后层次分清两个空间 |
 | `hermes-agent/zh/self-evolution/assets/self-evolution-cover.png` | 简洁封面。对照纸色、笔触和横幅，人物大小以这张为上限 |
-| `ai-engineering/zh/assets/personal-agents-wake.png` | 机制图。沿时钟、任务记录和运行结果读出唤醒与执行的顺序 |
+| `ai-engineering/zh/assets/agent-decisions-workflow.png` | 篇内机制图。小羊约占画高 36%，站在分支下方，给判断条件和连线留出空间 |
 | `agent-memory/zh/assets/agent-memory-series-cover.png` | 目录图。用打开的手册组织阅读顺序 |
 
 同系列旧图可补充道具和场景。每一批都回到上面的固定样图校准，避免逐张传递偏色或人物变化。翻译时只编辑验收过的原文图。
