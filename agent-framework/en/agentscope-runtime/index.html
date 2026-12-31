@@ -231,8 +231,7 @@
             <div class="note">
               <p>
                 <strong>Scope &amp; sources:</strong>
-                The permission checks and service example use the revisions linked below. The event trace follows AgentScope commit
-                <code>7167d2a2d4167fde92f83f410be09d89eb208446</code> (2026-11-26). OpenAI wire semantics follow the official
+                The event trace follows AgentScope commit <code>7167d2a2d4167fde92f83f410be09d89eb208446</code> (2026-11-26). Confirmation cards and permission checks use <code>818e574b50</code>. OpenAI wire semantics follow the official
                 <a href="https://developers.openai.com/api/docs/guides/migrate-to-responses">Responses migration guide</a>.
               </p>
             </div>
@@ -243,7 +242,7 @@
               <li><strong>Typed events:</strong> structured progress notifications covering start, content blocks, approval waits, external execution, and completion.</li>
               <li><strong><code>Msg</code> ledger:</strong> block-typed records keeping text, thinking, tool calls, tool results, and binary data cleanly separated.</li>
               <li><strong>Model adapters:</strong> dedicated classes and formatters translating internal <code>Msg</code> lists to Responses API or Chat Completions payloads and normalizing streamed chunks back.</li>
-              <li><strong><code>PermissionEngine</code>:</strong> schema validation plus policy evaluation returning allow, ask, deny, or external execution.</li>
+              <li><strong><code>PermissionEngine</code></strong> returns allow, ask, or deny after the runtime repairs and validates arguments. On allow, the runtime checks <code>tool.is_external_tool</code> to choose local or external execution.</li>
             </ul>
 
             <p>In execution order, the config-reading turn runs six steps:</p>
@@ -316,18 +315,26 @@
               </table>
             </div>
 
-            <pre><code class="language-text">reply_id: "reply_42"  |  iteration: 1
-context += user Msg("Read config.toml and tell me the database address")
+            <p>
+              The user asks to read <code>config.toml</code>. In reply <code>reply_42</code>, the <code>read_file</code> call <code>call_7</code> matches a rule requiring confirmation for sensitive files. The runtime marks the call <code>asking</code> and emits a <a href="https://github.com/agentscope-ai/agentscope/blob/818e574b50e29e6336da88c00e70a3e049cb0e19/src/agentscope/event/_event.py#L485-L503"><code>RequireUserConfirmEvent</code> card</a>. Given that event as <code>card</code>, the frontend can return an approval as follows.
+            </p>
+            <pre><code class="language-python">from agentscope.event import ConfirmResult, UserConfirmResultEvent
 
-model output → ToolCallBlock(id="call_7", name="read_file", arguments={"path": "config.toml"}, state="pending")
-permission decision → "ask"
-pending_tool_call.state = "asking"
-yield RequireUserConfirmEvent(reply_id="reply_42", call_id="call_7")
-
-user confirms → resume reply_stream(UserConfirmResultEvent)
-pending_tool_call.state = "allowed"
-local run → ToolResultBlock(id="call_7", output="database.address = ...")
-context += assistant Msg([ToolCallBlock, ToolResultBlock])</code></pre>
+decision = UserConfirmResultEvent(
+    reply_id=card.reply_id,
+    confirm_results=[
+        ConfirmResult(
+            request_id=card.id,
+            confirmed=True,
+            tool_call=card.tool_calls[0],
+        )
+    ],
+)
+async for event in agent.reply_stream(inputs=decision):
+    print(event.type)</code></pre>
+            <p>
+              This card has one call. <code>card.reply_id</code> identifies the reply, <code>card.tool_calls[0].id</code> identifies <code>call_7</code>, and <code>card.id</code> identifies this specific prompt. Omitting <code>request_id</code> for a numbered card raises <a href="https://github.com/agentscope-ai/agentscope/blob/818e574b50e29e6336da88c00e70a3e049cb0e19/src/agentscope/event/_event.py#L533-L621"><code>MissingConfirmationIdError</code></a>. A stale card ID cannot approve a new request.
+            </p>
 
             <h3>3.1 Three outcomes for the same <code>call_7</code></h3>
             <div class="table-wrap">
@@ -343,12 +350,12 @@ context += assistant Msg([ToolCallBlock, ToolResultBlock])</code></pre>
                   <tr>
                     <td>Allow</td>
                     <td>Transitions to <code>allowed</code>; runs locally or becomes <code>submitted</code> for external execution.</td>
-                    <td>Paired <code>ToolResultBlock(call_7, output)</code>.</td>
+                    <td>A <code>ToolResultBlock</code> paired with the call via <code>call_7</code>.</td>
                   </tr>
                   <tr>
                     <td>Ask → confirm</td>
-                    <td>Pauses in <code>asking</code>; resumes by matching <code>reply_42 / call_7</code>.</td>
-                    <td>After approval, policy is checked again. If allowed, the tool runs and reports under <code>call_7</code>.</td>
+                    <td>Matches reply, call, and confirmation card IDs, then checks current policy.</td>
+                    <td>If the check passes, the file contents appear under <code>call_7</code>.</td>
                   </tr>
                   <tr>
                     <td>Deny or invalid args</td>
@@ -368,7 +375,7 @@ context += assistant Msg([ToolCallBlock, ToolResultBlock])</code></pre>
               AgentScope stores conversation history in
               <a href="https://github.com/agentscope-ai/agentscope/blob/7167d2a2d4167fde92f83f410be09d89eb208446/src/agentscope/message/_base.py#L70-L154"><code>Msg</code></a>
               objects carrying sender name, role, content blocks, IDs, metadata, timestamps, and usage.
-              Splitting content into five block types preserves the exact structure each downstream component needs:
+              Block types tell the adapter what to replay and which results to pair with calls.
             </p>
 
             <div class="table-wrap">
@@ -390,6 +397,11 @@ context += assistant Msg([ToolCallBlock, ToolResultBlock])</code></pre>
                     <td><code>ThinkingBlock</code></td>
                     <td>Reasoning text and raw item metadata</td>
                     <td>Responses replay needs <code>reasoning_item_id</code>; Chat history skips it.</td>
+                  </tr>
+                  <tr>
+                    <td><a href="https://github.com/agentscope-ai/agentscope/blob/818e574b50e29e6336da88c00e70a3e049cb0e19/src/agentscope/message/_block.py#L117-L129"><code>HintBlock</code></a></td>
+                    <td>Hints during reasoning, such as a background tool’s text and image</td>
+                    <td>Sent to the model as a user message.</td>
                   </tr>
                   <tr>
                     <td><code>ToolCallBlock</code></td>
@@ -655,7 +667,7 @@ context += assistant Msg([ToolCallBlock, ToolResultBlock])</code></pre>
                   </tr>
                   <tr>
                     <td>Block-typed message ledger</td>
-                    <td><code>Msg.content</code> separates five block types</td>
+                    <td><code>Msg.content</code> keeps content in typed blocks</td>
                     <td>Text, thinking, calls, results, and media stay clean across turns.</td>
                   </tr>
                   <tr>
