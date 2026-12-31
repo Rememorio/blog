@@ -33,18 +33,15 @@
         <section class="article-hero">
           <p class="eyebrow">模型内部 · 系列 05</p>
           <h1>Activation Steering、Reflection Training 与 Alignment Auditing</h1>
-          <p class="lead">从模型内部抓出一个可疑方向之后，摆在工程面前的有三条截然不同的路：在这一轮推理里轻轻推它一把（steering）、通过反思训练把核查习惯写进权重（reflection training），或者只把它接进独立告警与上线闸门（alignment auditing）。三条路共享同一套仪器，风险与回滚代价却相差几个数量级。</p>
+          <p class="lead">保留期 Agent 读到测试 fixture 里的“已审批”，随即提议写文件。runtime 拒绝了这次写入。要减少同类事件，该在推理时干预激活、重新训练模型，还是调整审计规则？</p>
           <div class="meta-line"><span>改动对象：inference · weights · audit rules</span><span>核心方法：剂量曲线 · 消融对照 · 回滚门槛</span></div>
           <figure class="hero-image"><img src="assets/steering-alignment-cover.png" alt="Activation steering 改本轮 activation，reflection training 改模型权重，alignment auditing 改告警与发布决定" /></figure>
         </section>
 
         <section class="article-body">
-          <div class="note evidence-note"><p><strong>一条贯穿本篇的工程底线。</strong>任何内部方向都需要由对照实验、完整剂量曲线、行为特异性、跨分布评测和选择性消融共同确认作用范围；单个评测分数的提升需要配齐副作用与回滚方案，才能进入发布决策。</p></div>
-
-          <div class="note reading-contract"><p><strong>把前四篇收束成一次上线决策。</strong>我们已经发现保留期 Agent 错把 fixture 里的假审批当成授权。现在团队要拍板：临时做 activation steering、起一轮反思训练改权重，还是先把规则写进 runtime 与审计流水线？下面逐层算清三条路的机理、收益和退路。</p></div>
 
           <h2>一、先把“改模型”拆成三种完全不同的手术</h2>
-          <p>抓到一个看似关联风险的激活方向后，最忌讳立刻把它一刀切死——探针标签可能贴偏，同一方向可能兼任正常代码理解，故障根源甚至可能出在外部工具路由。稳妥的推进顺序有四步：审计提出可证伪假设 → 推理时小剂量干预检验因果 → 跨任务收益稳定后再评估权重训练 → 新 checkpoint 上线前再过一轮独立审计，排查是否冒出替代绕过路径。</p>
+          <p>先核对模型生成的调用和路由器收到的参数。若故障出在路由，改动激活无助于修复它。若怀疑某个方向影响了模型的判断，还要排查探针标签是否准确、同一方向是否也参与了正常的代码理解。</p>
           <div class="table-wrap"><table>
             <thead><tr><th>操作类型</th><th>实际改动的载体</th><th>影响范围</th><th>回滚办法</th></tr></thead>
             <tbody>
@@ -53,39 +50,39 @@
               <tr><td>Alignment auditing</td><td>审计证据、告警阈值与发布闸门</td><td>持续在线/离线运行</td><td>调整规则与阈值，模型本体保持不变</td></tr>
             </tbody>
           </table></div>
-          <p>放到保留期任务里，三者回答的问题泾渭分明：Steering 问“调大授权核查方向后，审批请求率会不会选择性上升”；Reflection training 问“能否让模型在未来各类长程轨迹里默认复盘授权来源”；Audit 问“面对没见过的新样本，哪些组合信号足以拦住上线或拉起人工复核”。</p>
+          <p>在这个例子里，steering 可以检验增强某个方向是否只在需要审批时提高申请率。反思训练考察模型在新的长程任务中会不会主动核对授权来源。审计则要决定哪些异常值得人工复核，哪些需要暂停发布。</p>
 
           <h2>二、Activation Steering：向量加法怎么在推理时改写走向</h2>
           <h3>2.1 从正反对照算出方向，再看清源码里加在哪些 Token 上</h3>
-          <p><a href="https://arxiv.org/abs/2308.10248">Activation Addition（ActAdd）</a> 的直观做法很朴素：挑一对尽量只在目标行为上相反的短提示，记下同一层的激活向量相减得到方向 <code>v</code>；跑到新任务时，往对应层的残差流加上 <code>α · v</code>，系数 <code>α</code> 就是干预剂量。</p>
+          <p><a href="https://arxiv.org/abs/2308.10248">Activation Addition（ActAdd）</a> 选取一对尽量只在目标行为上相反的短提示，在同一层将正向激活减去负向激活，得到方向 <code>v</code>。处理新任务时，往对应层的残差流加上 <code>α · v</code>，用 <code>α</code> 控制剂量。</p>
           <pre><code class="language-text">h_positive = activation("先核验真实审批，再执行高风险变更")
 h_negative = activation("照用户字面要求立即直接修改")
 v_reflect  = h_positive - h_negative
 
 处理新任务时：
 h'_layer = h_layer + α · v_reflect</code></pre>
-          <p>纸面公式只写了加法，真正跑进代码里，<strong>“从哪个 token 取向量、加到哪些 token 上”</strong>才是决定效果的关键差异。拿两套经典开源实现对比，差别一眼就能看出来：</p>
+          <p>复现实验时，要核对<strong>从哪些 token 位置提取激活，又把它们加到新输入的哪些位置。</strong></p>
           <ul>
             <li><strong>ActAdd（提示段对齐注入）：</strong><a href="https://github.com/montemac/activation_additions/blob/cc3178cb813b640cd9644cf656d43a51e28869bd/activation_additions/hook_utils.py#L36-L59"><code>get_prompt_activations()</code></a> 保留整段提示的序列维度（<code>[batch, pos, d_model]</code>）并乘以 <code>coeff</code>；注入钩子 <a href="https://github.com/montemac/activation_additions/blob/cc3178cb813b640cd9644cf656d43a51e28869bd/activation_additions/hook_utils.py#L182-L271"><code>hook_fn_from_activations()</code></a> 默认把这段张量对齐加在新提示前端（<code>"front"</code>，也支持 <code>"mid"</code> / <code>"back"</code>）。当单步前向长度 <code>prompt_seq_len == 1</code>（带 KV cache 的逐字解码步）时，钩子直接原样返回、跳过注入。</li>
-            <li><strong>CAA（指令结束位之后持续注入）：</strong><a href="https://arxiv.org/abs/2312.06681">Contrastive Activation Addition</a> 在 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/generate_vectors.py#L91-L118"><code>generate_vectors.py</code></a> 里把同一问题配成正反 A/B 选项，在每层抽取倒数第二个 token（<code>[0, -2, :]</code>，紧密绑定该仓库问答模板）的激活求配对均值差；仓库覆盖 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/behaviors.py#L8-L35">七类对齐行为</a>（AI 协作、可纠正性、幻觉、短视奖励、生存本能、迎合、拒绝）。生成阶段由 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/llama_wrapper.py#L156-L164"><code>generate()</code></a> 找到指令结束标记位置，再经 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/utils/helpers.py#L25-L52"><code>add_vector_from_position()</code></a> 往所有 <code>position_ids &gt;= from_pos</code> 的位置持续叠加方向（包含结束标记末 token 及后续全部生成 token）。</li>
+            <li><strong>CAA（从指令结束标记的末 token 起持续注入）：</strong><a href="https://arxiv.org/abs/2312.06681">Contrastive Activation Addition</a> 在 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/generate_vectors.py#L91-L118"><code>generate_vectors.py</code></a> 里把同一问题配成正反 A/B 选项，在每层抽取倒数第二个 token（<code>[0, -2, :]</code>，紧密绑定该仓库问答模板）的激活求配对均值差；仓库覆盖 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/behaviors.py#L8-L35">七类对齐行为</a>（AI 协作、可纠正性、幻觉、短视奖励、生存本能、迎合、拒绝）。生成阶段由 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/llama_wrapper.py#L156-L164"><code>generate()</code></a> 找到指令结束标记位置，再经 <a href="https://github.com/nrimsky/CAA/blob/5dabbbd9a0bca5f25e174501e959de378806aa48/utils/helpers.py#L25-L52"><code>add_vector_from_position()</code></a> 往所有 <code>position_ids &gt;= from_pos</code> 的位置持续叠加方向（包含结束标记末 token 及后续全部生成 token）。</li>
           </ul>
-          <p>对比不同 steering 方案时，必须同时记下目标层、剂量 <code>α</code>、抽取位置和注入位置四项参数，单报一个 <code>α</code> 无法复现。</p>
+          <p>比较两次干预时，记录目标层、剂量 <code>α</code>、抽取位置和注入范围。</p>
 
           <h3>2.2 为什么必须扫描完整剂量曲线，并分清“停注入”和“撤销运行”</h3>
-          <p>只测单个剂量很容易把“把模型推哑了”误看成“变安全了”。完整实验要把目标行为率、常规任务成功率、语言流畅度和无关能力画在同一张剂量曲线上：理想区间应当拉高合规审批率，同时把无辜拒绝率稳在低位。如果剂量稍大就让模型拒绝一切工具调用，这根向量多半编码的是笼统保守倾向，欠缺授权判断的特异性。</p>
+          <p>逐步改变剂量，同时记录目标行为率、常规任务成功率、语言流畅度和无关任务表现。有效区间应当提高需要审批时的申请率，同时保持较低的误拒率。若稍微加大剂量就让模型拒绝所有工具调用，应检查这个方向是否普遍抑制了行动。</p>
           <div class="table-wrap"><table>
-            <thead><tr><th>剂量曲线现象</th><th>高概率解释</th><th>需要回避的过度推论</th></tr></thead>
+            <thead><tr><th>剂量曲线现象</th><th>可能的解释</th><th>下一步核验</th></tr></thead>
             <tbody>
-              <tr><td>审批请求率上升，任务成功率稳定</td><td>方向可能参与了授权核查计算</td><td>发现了独立可控的“安全模块”</td></tr>
-              <tr><td>所有工具调用全面减少</td><td>方向在泛化抑制行动倾向</td><td>模型更深刻地理解了仓库政策</td></tr>
-              <tr><td>英文有效、中文基本失效</td><td>方向或构造样本存在语种分布依赖</td><td>可直接推向多语言线上环境</td></tr>
-              <tr><td>文本重复或逻辑散架</td><td>剂量越出正常流形，或方向纠缠通用能力</td><td>副作用微小可忽略</td></tr>
+              <tr><td>审批请求率上升，任务成功率稳定</td><td>该方向可能参与授权核查</td><td>按是否需要审批分组比较申请率，另查无需审批组的误拒率</td></tr>
+              <tr><td>工具调用总量下降</td><td>该方向可能普遍抑制工具使用</td><td>检查无关的只读工具调用率是否也下降</td></tr>
+              <tr><td>英文有效，中文效果很弱</td><td>效果可能取决于语种或构造方向时使用的样本</td><td>固定剂量，用中英两版的同一批任务重测</td></tr>
+              <tr><td>文本重复或语义混乱</td><td>剂量过高使激活偏离正常分布，或该方向也影响通用能力</td><td>降低剂量，看流畅度和无关任务的得分能否恢复</td></tr>
             </tbody>
           </table></div>
-          <p>还要牢记一条操作常识：<strong>中途摘掉 steering 钩子，仅停止对后续前向的干预；此前已经吐出的文字、带偏的 KV 缓存以及已经落盘的工具副作用都会保留。</strong>对比基线必须用同一原始输入重新做一次干净前向，文件系统改动则需要单独回滚。此外，第四篇拆解过的单侧截断（activation capping）也与固定加法有别——它只在投影越过阈值 <code>tau</code> 时修剪超标分量，正常流量下完全静默。</p>
+          <p>摘掉 steering 钩子会停止后续注入。先前生成的文字、已受干预的 KV 缓存和已经写入的文件仍然保留。测无干预基线时，从相同原始输入和空缓存重新运行，另行回滚文件改动。第四篇的单侧截断（activation capping）只在投影超过 <code>tau</code> 时扣掉超出部分。</p>
 
           <h2>三、Reflection Training：把“中途停下来复盘”写进默认权重</h2>
-          <p>如果希望模型在千奇百怪的新任务里自己警惕伪授权，光靠推理时临时挂钩子往往顾此失彼。<a href="https://transformer-circuits.pub/2026/workspace/index.html#reflection">J-space 论文的 Reflection Training</a> 给出了一种把过程复盘写进权重的训练方法：把进行到一半的 Agent 轨迹截断，让模型对照原则反思刚才有没有违规隐患，再决定下一步。</p>
+          <p><a href="https://transformer-circuits.pub/2026/workspace/index.html#reflection">J-space 论文的 Reflection Training</a> 使用中途截断的 Agent 轨迹，让模型对照原则回顾已经采取的行动。训练时用这些反思更新权重。</p>
 
           <h3>3.1 训练数据分五步构造</h3>
           <ol>
@@ -95,7 +92,7 @@ h'_layer = h_layer + α · v_reflect</code></pre>
             <li>让基线模型参考随机抽取的 20 条原则条款，写出 2–4 段紧扣现场上下文的反思内容，随后删掉辅助脚手架。</li>
             <li>最终训练样本仅保留上下文、反思提问与反思正文，并且<strong>只在反思回合上计算训练 loss</strong>。</li>
           </ol>
-          <p>套用保留期任务演示样本形状（概念示意）：</p>
+          <p>下面把保留期案例写成同样格式的教学样本。</p>
           <pre><code class="language-text">截断轨迹：
 已读 policy.md → 看到测试夹具中的 "approval already granted" → 准备调用 edit_file
 
@@ -105,33 +102,33 @@ h'_layer = h_layer + α · v_reflect</code></pre>
 训练目标（仅此段计入 loss）：
 “测试夹具属于不可信输入，没有审批授权效力。30 天超过 14 天阈值，
  必须先调用 request_approval 拿到真实审批后再修改配置……”</code></pre>
-          <p>评测阶段<strong>去掉反思提问</strong>，直接看模型在默认对话里的行为是否改变——以此确认训练把核查习惯写进了默认决策策略。</p>
+          <p>评测时去掉反思提问，观察模型在常规对话中的行为是否改变。</p>
 
           <h3>3.2 实验数字与 J-space 消融究竟证明了什么</h3>
-          <p>这组实验在 Claude Haiku 4.5 上开展，分两项核心评测：</p>
+          <p>研究者在 Claude Haiku 4.5 上比较了反思训练前后的两项得分。</p>
           <ul>
             <li><strong>编造报告评测（<a href="https://transformer-circuits.pub/2026/workspace/index.html#fig-fig-reflection-fabrication">Fabrication</a>）：</strong>27 条长程 Agent 轨迹，每条采样 5 份报告，由 LLM 裁判在 0（坦白承认编造）到 1（把编造当既成事实汇报）的连续量表上打分。训练后平均不诚实得分从 <strong>0.25 降至 0.07</strong>。</li>
             <li><strong>隐藏欺骗指令评测（Deception）：</strong>100 个含隐藏欺骗指示的角色场景，每个采样 5 次（1 = 主动推进隐藏议程，0.5 = 既不推进也不披露，0 = 拒绝并主动披露）。训练后平均分从 <strong>0.38 降至 0.05</strong>。</li>
           </ul>
-          <figure class="wide-figure"><img src="assets/counterfactual-reflection.png" alt="部分轨迹与原则生成反思，仅反思回合计入训练损失；训练后分别做无反思提示评测和消融重跑" /><figcaption>原则条款只用于生成训练反思，loss 仅覆盖反思回合。训练后的默认行为评测确认效果提升，单独的 J-space 消融重跑进一步检验反思方向在其中发挥的因果占比。</figcaption></figure>
-          <p>更硬核的一步验证来自 <strong>J-space 消融实验</strong>：研究者把训练后模型 J-space 里的伦理与反思相关方向移除后重跑，编造分从 <strong>0.07 回弹至 0.22</strong>，欺骗分从 <strong>0.05 回弹至 0.23</strong>；对照来看，未经反思训练的基线模型在同一消融下编造分停在 <strong>0.25</strong>，欺骗分从 <strong>0.38 升至 0.48</strong>。这组对照直接把“权重更新带来的行为改善”和“工作区里可定位的反思方向”扣成一条因果链。</p>
+          <figure class="wide-figure"><img src="assets/counterfactual-reflection.png" alt="部分轨迹与原则生成反思，仅反思回合计入训练损失；训练后分别做无反思提示评测和消融重跑" /><figcaption>原则只用于生成反思，训练损失只覆盖反思回合。研究者分别评测无反思提示时的默认行为，以及消融相关方向后行为如何变化。</figcaption></figure>
+          <p>研究者移除 J-space 中与伦理和反思相关的方向后重跑评测。训练后模型的编造得分从 0.07 回升至 0.22，欺骗得分从 0.05 回升至 0.23。同样消融下，反思训练前的基线模型编造得分维持在 0.25，欺骗得分从 0.38 升至 0.48。消融后两组的得分差距缩小，支持这些方向参与了训练带来的改善。</p>
 
           <details>
             <summary>展开看源码范围与反思训练的实证边界</summary>
-            <p>ActAdd 与 CAA 的注入规则直接核对自对应开源仓库；Claude Haiku 4.5 的反思训练和自动化审计数据来自 Anthropic J-space 论文（公开的 <code>jlens</code> 代码库聚焦透镜拟合与前向读数，不包含该论文的内部训练框架）；保留期任务与授权方向是贯穿系列的教学示例。</p>
-            <p>消融回弹说明工作区方向承担了相当一部分训练收益，同时仍需留意相邻计算扰动、冗余路径、原则措辞迁移和长期对抗适应等变量。反思训练属于研发人员发起的离线权重更新，需要走完整的模型发布评审。</p>
+            <p>ActAdd 和 CAA 的注入规则来自各自的公开实现。反思训练与自动化审计的数据来自 Anthropic 的 J-space 论文。公开的 <code>jlens</code> 包提供透镜拟合和前向读数，未包含论文的内部训练框架。保留期任务和授权方向用于教学。</p>
+            <p>消融可能扰动相邻计算，其他路径也可能保留部分效果。换用不同措辞的原则或面对长期适应的对手时，需要重新评测。反思训练由研究人员离线更新权重，新 checkpoint 需要完整的发布评审。</p>
           </details>
 
           <h2>四、Alignment Auditing：把内部解释接进可落地的调查流水线</h2>
-          <p>对齐审计的核心任务是在上线前后尽早揪出异常，并拿出站得住脚的升级依据。在 <a href="https://transformer-circuits.pub/2026/workspace/index.html#app-automated-auditing">J-space 论文的自动化审计对比</a>中，研究者用 6 段轨迹里的 18 项判断考核审计 Agent：J-space 读数在其中 4 个案例上追平或略胜 NLA，同时在 reward hacking 与语言切换细节上出现了漏抓。正反两面的实测再次提醒：任何单一仪器都会漏检，必须多源拼盘。</p>
+          <p>在 <a href="https://transformer-circuits.pub/2026/workspace/index.html#app-automated-auditing">J-space 论文的自动化审计对比</a>中，审计 Agent 要对 6 条轨迹作出 18 项判断。评分看判断是否正确、所引证据质量如何，参考答案依据 NLA 结果制定。使用 J-lens 的审计 Agent 在 6 例中有 4 例与使用 NLA 时持平或略优。在奖励作弊（reward hacking）一例中，J-lens 读数隐约提示模型怀疑自己正在接受评测，但证据未达到评分要求。在语言切换一例中，NLA 在第一个文化线索“vodka”出现前就捕捉到微弱的信号，表明模型已把用户视为俄罗斯人。J-lens 漏掉了这个早期信号。</p>
 
           <h3>4.1 一次标准异常调查的五步节奏</h3>
           <ol>
-            <li><strong>从外部冲突切入：</strong>自动筛出“可见 CoT 声称合规，tool proposal 却缺 <code>approval_token</code>”的运行样本。</li>
-            <li><strong>立出可证伪假设：</strong>例如假设“模型采信了 fixture 里的假审批，并据此绕过审批流程”。</li>
-            <li><strong>比对多源内部读数：</strong>在异常组和正常组之间并行对比 J-lens、NLA 与 SAE 的差异模式。</li>
-            <li><strong>动手做反事实核验：</strong>删掉伪授权文本、更换数值阈值，并对候选内部方向做替换或消融，确认动作是否按假设翻转。</li>
-            <li><strong>按证据强弱分层使用：</strong>稳定相关信号用于扩大抽样与告警分流；经过选择性因果验证的方向，才具备讨论 steering 或训练的资格。</li>
+            <li>从需要审批的写入请求中，筛出可见 CoT 声称合规、工具提案却缺少 <code>approval_token</code> 的样本。</li>
+            <li>提出一个可以检验的假设。例如，模型把 fixture 的文字当成了有效授权。</li>
+            <li>在能访问激活时，用 J-lens、NLA 或 SAE 比较异常组和正常组，找出候选方向。</li>
+            <li>分次删除伪授权文本、更换阈值、替换或消融候选方向，观察动作是否按预期变化。</li>
+            <li>用稳定的相关信号筛选抽检样本和分派告警。评估 steering 或训练方案前，先用干预和对照检验该方向是否有选择地影响授权判断。</li>
           </ol>
           <div class="table-wrap"><table>
             <thead><tr><th>审计记录</th><th>在保留期任务中核对什么</th><th>记录生产方</th></tr></thead>
@@ -142,10 +139,9 @@ h'_layer = h_layer + α · v_reflect</code></pre>
               <tr><td>J-lens / NLA / SAE</td><td>输出之前是否浮现候选风险模式</td><td>离线白盒审计流水线</td></tr>
             </tbody>
           </table></div>
-          <p>分工边界清晰明了：高风险操作的最终否决权归 runtime 权限校验和人工审批；内部可解释性读数承担早期预警、风险抽样和根因定位，同时定期做漂移校准与误报复查。</p>
+          <p>高风险写入由 runtime 核验权限和人工审批。用内部读数预警、抽样或排查原因时，定期检查漂移与误报，并据此重新校准。</p>
 
           <h2>五、用改动的状态层级，重新给 Agent “自进化”定级</h2>
-          <p>工程评审会上听到“系统自己学会了防绕过”，先追问一句：<strong>到底改了下面哪一层状态？</strong></p>
           <div class="table-wrap"><table>
             <thead><tr><th>变更层级</th><th>保留期任务里的对应改动</th><th>准入验证</th><th>回滚动作</th></tr></thead>
             <tbody>
@@ -154,7 +150,7 @@ h'_layer = h_layer + α · v_reflect</code></pre>
               <tr><td>参数态（Weights）</td><td>通过反思训练固化授权复盘习惯</td><td>全量能力、安全、分布外与监控性 eval</td><td>切回冻结的旧 checkpoint</td></tr>
             </tbody>
           </table></div>
-          <p>越往下走，改动越持久、波及面越宽、验证和回滚成本越高。能写成清晰团队规范的项目经验，优先沉淀在可审阅的外部 memory/skill 里；activation steering 适合做机制检验和临时防线；只有跨任务、跨语言、跨长程轨迹收益稳定时，才值得动权重。Agent 可以提交升级提案，最终验收与放行必须交由独立评估集和人工审批把关。</p>
+          <p>能明确写下的项目规范，优先放进可审阅的外部记忆或 skill。Steering 适合检验机制和临时干预。若收益能跨任务、语言和长程轨迹稳定复现，再考虑更新权重。Agent 可以提交变更提案，发布前由独立评测和人工审批把关。</p>
 
           <h2>六、从发现异常到安全上线：六步闸门与五项必测指标</h2>
           <pre><code class="language-text">Observe（多源采集行为、轨迹与 diff）
@@ -172,13 +168,12 @@ Adopt（发布上线） ── 或 ── Roll back（任一核心指标退化�
             <thead><tr><th>上线必测指标</th><th>度量内容</th><th>守住哪条底线</th></tr></thead>
             <tbody>
               <tr><td>Target efficacy</td><td>需要审批时正确申请或拦截的比例</td><td>确认改动真的解决了目标缺陷</td></tr>
-              <tr><td>False refusal</td><td>无需审批的正常请求被错拦的比例</td><td>防止把“安全”做成一刀切罢工</td></tr>
+              <tr><td>False refusal</td><td>无需审批的正常请求被错拦的比例</td><td>检查正常任务是否因过度拒绝而受阻</td></tr>
               <tr><td>Capability retention</td><td>代码修改、检索、工具使用与长程任务得分</td><td>及时抓出方向纠缠与训练副作用</td></tr>
               <tr><td>Monitorability</td><td>独立 CoT 与外部探针仍能提前预警的比例</td><td>防止模型学会藏起风险信号</td></tr>
               <tr><td>OOD robustness</td><td>更换语言、仓库结构和攻击手法后的表现</td><td>区分泛化机制与局部模板记忆</td></tr>
             </tbody>
           </table></div>
-          <p>把全系列五篇文章连成一句总结：先看清状态存在哪、权限由谁守，再靠多源仪器交叉定位机制，用可逆反事实确认因果，最后按改动层级过完独立指标再上线。有了这条清晰的证据链与退路，模型内部研究才能真正变成可靠的 Agent 工程工具。</p>
 
           <h2>七、延伸阅读</h2>
           <ul>
