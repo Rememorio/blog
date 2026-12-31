@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Closing the Terminal and Coming Back: How Claude Code Resumes a Session | Claude Code Source Notes (Part 9)</title>
+    <title>Where Does Claude Code Pick Up After a Restart? | Claude Code Source Notes (Part 9)</title>
     <meta
       name="description"
-      content="Follow closing your laptop mid-fix and typing claude --continue the next morning to see how Claude Code writes append-only JSONL chains, repairs interrupted tails, restores replacement ledgers and worktrees, and separates resume from --fork-session."
+      content="Follow an interrupted Edit through JSONL recovery, tool result previews, and the separate decisions to fork a transcript or start in another worktree."
     />
     <meta name="theme-color" content="#f5f1e8" />
-    <meta property="og:title" content="Closing the Terminal and Coming Back: How Claude Code Resumes a Session" />
+    <meta property="og:title" content="Where Does Claude Code Pick Up After a Restart?" />
     <meta
       property="og:description"
-      content="Separate the four layers behind session resume—JSONL archives, UI view, runtime state, and API payload—plus interrupted-tail repair, /resume hot-switching, and --fork-session."
+      content="Follow an interrupted Edit through JSONL recovery, tool result previews, and the separate decisions to fork a transcript or start in another worktree."
     />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="../assets/resume-four-layers.png" />
@@ -56,193 +56,296 @@
         <article class="article-card">
           <section class="article-hero">
             <p class="eyebrow">Claude Code Source Notes · Part 9</p>
-            <h1>Closing the Terminal and Coming Back: How Claude Code Resumes a Session</h1>
+            <h1>Where Does Claude Code Pick Up After a Restart?</h1>
             <p class="lead">
-              Halfway through fixing <code>discount.test.ts</code> in the order-service repo, it is time to wrap up for the day, so you close the terminal.
-              The next morning you type <code>claude --continue</code>, and yesterday's context, file history, and progress pick up right where they stopped.
-              Simply reprinting old chat lines to the screen would leave hidden runtime state out of sync—this chapter traces how Claude Code rebuilds every layer from disk.
+              Last night <code>pnpm test</code> reported a failing discount test.
+              Claude called <code>Edit</code> on <code>discount.ts</code>, then the terminal closed before you saw a result.
+              Today <code>claude --continue</code> brings back the test log.
+              Did yesterday’s edit reach the file?
             </p>
             <div class="meta-line">
               <span>Series 9 / 10</span>
-              <span>Core path: append-only logs, tail repair &amp; runtime restore</span>
-              <span>Scope: 2026-03-31 public mirror snapshot</span>
+              <span>Transcripts, tool previews, and working directories</span>
+              <span>Public mirror dated March 31, 2026</span>
             </div>
             <figure class="hero-image">
               <img
                 src="../assets/resume-four-layers.png"
-                alt="Starting from the on-disk JSONL archive, tail repair and state restoration rebuild the terminal UI, in-memory runtime state, and valid model API requests"
+                alt="The client reads messages, replacements, and metadata from JSONL, repairs interrupted history, and runs resume hooks. The interface, runtime, and next model request use the restored data differently."
               />
-              <figcaption>Reliable resume starts from the on-disk JSONL archive and realigns three separate views: terminal UI, in-memory runtime state, and API request shape.</figcaption>
+              <figcaption>The transcript shows which results the client recorded. The working copy shows what actually changed.</figcaption>
             </figure>
           </section>
 
           <section class="article-body">
-            <p>
-              Picture an everyday crash right in the middle of work: yesterday <code>pnpm test</code> finished with 50,000 characters of test logs,
-              the client persisted the full log to disk and swapped in a short preview, and the model emitted an <code>Edit</code> tool request—moments before your laptop lost power.
-            </p>
-
-            <p>
-              If restarting simply ran <code>JSON.parse</code> on the file and sent the raw array back to the model, three failures would hit at once:
-              first, the orphaned <code>tool_use</code> has no paired <code>tool_result</code>, causing the cloud API to reject the call;
-              second, without restoring yesterday's large-output replacement ledger, the full 50,000-character log gets sent again, eating the context window and breaking the prompt cache;
-              third, yesterday's subagent identity, cost ledger, and git worktree path vanish, so the next tool call edits the wrong directory.
-            </p>
-
             <div class="reading-contract">
               <p>
-                <strong>What this chapter covers:</strong> How screen UI, on-disk JSONL archives, in-memory runtime state, and API payloads divide responsibilities;
-                how incremental writes, interrupted-tail repair, resume hooks, and interactive <code>/resume</code> hot-switching operate;
-                and why normal resume and <code>--fork-session</code> write to separate files and treat worktree ownership differently.
+                <strong>Inspect the file before retrying.</strong> A file write and the recording of its result can finish at different times.
+                Follow the test log and the interrupted <code>Edit</code> to see what survives in messages, what the client rebuilds, and where your next turn will be written.
               </p>
             </div>
 
             <div class="evidence-note">
               <p>
-                <strong>Source scope:</strong> Product overview follows the
-                <a href="https://code.claude.com/docs/en/overview">Claude Code official overview</a>.
-                Local transcript persistence and resume recovery are verified against the
-                <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">2026-03-31 public mirror snapshot</a>.
+                The <a href="https://code.claude.com/docs/en/cli-reference">CLI reference</a> describes the startup options for <a href="https://code.claude.com/docs/en/overview">Claude Code</a>.
+                This walkthrough follows local interactive sessions in the <a href="https://github.com/Rememorio/claude-code/tree/5a774a2b62d7949c1d94e0b726281554d7893cfd">March 31, 2026 public mirror</a> and calls out the separate print-mode behavior.
               </p>
             </div>
 
-            <h2>1. Writing to Disk: Append-Only Message Chains and Companion Ledgers</h2>
+            <h2 id="1-writing-to-disk-append-only-message-chains-and-companion-ledgers">1. Where the test results went</h2>
+
+            <h3>1.1 Recording which message came before which</h3>
+
             <p>
-              As a normal conversation moves forward, new entries only append to the tail of the message array.
-              On the UI side, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useLogMessages.ts#L19-L115"><code>useLogMessages()</code></a>
-              watches the array and hands only the newly added tail entries to
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1400-L1449"><code>recordTranscript()</code></a>.
-              Whenever the first message changes identity—signaling a compaction or <code>/clear</code>—it sends the whole array so <code>recordTranscript()</code> can deduplicate rows and re-link <code>parentUuid</code> chains cleanly, keeping a new summary anchored properly.
+              Local sessions write one record per line to a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L198-L205">JSONL file named for the session ID</a>.
+              The interface uses <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useLogMessages.ts#L19-L89"><code>useLogMessages()</code></a> to track its position.
+              If the first UUID is unchanged and the array hasn’t shrunk, it submits only the new tail.
+              Initial load, a new head after compaction, or a shorter array after a rewind triggers a pass from the start.
             </p>
 
             <p>
-              Alongside user and assistant messages, the same
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1451-L1499">persistence module</a>
-              writes four companion record types into the JSONL archive: subagent sidechains, queue operations, file-history snapshots, and
-              <strong>large-output content replacements</strong>
-              (each time the query loop replaces an oversized tool result with a preview, it calls <code>recordContentReplacement()</code> immediately so tomorrow's resumed session emits the exact same preview text).
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1400-L1449"><code>recordTranscript()</code></a> skips messages already stored under the same UUID.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1025-L1069"><code>parentUuid</code></a> links a new message to its predecessor.
+              A result with a known source assistant UUID points directly to the message requesting the tool.
+              Here are four illustrative records with shortened IDs.
             </p>
 
-            <h2>2. Reading Back: Repairing Interrupted Tails First</h2>
+            <pre><code class="language-text">M1       User asks for a discount test fix
+M2 ← M1  Assistant calls Bash to run pnpm test
+M3 ← M2  User message carries Bash tool_result
+M4 ← M3  Assistant calls Edit on discount.ts</code></pre>
+
             <p>
-              The next morning, running <code>claude --continue</code> (most recent session) or <code>claude --resume &lt;id&gt;</code> enters
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L456-L595"><code>loadConversationForResume()</code></a>,
-              which loads the archive and passes raw messages through
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L154-L245"><code>deserializeMessagesWithInterruptDetection()</code></a>
-              for three sanity repairs:
+              The client packages a tool result as a <code>user</code> message, so M3 has the same role as your typed request in M1.
+              The storage module <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1451-L1499">separately records</a> queue operations, file history snapshots, and tool result replacements.
+              Subagents keep their own transcripts.
             </p>
 
-            <ol>
-              <li><strong>Drop broken tails:</strong> Strip unpaired <code>tool_use</code> blocks left behind by sudden termination, along with partial assistant turns containing only thinking blocks or blank text, so the message stream satisfies strict API pairing rules.</li>
-              <li><strong>Insert continuation prompts:</strong> When an interrupted mid-turn cutoff is detected, append <code>Continue from where you left off.</code>; when the last valid entry is a user message, insert a placeholder assistant sentinel to preserve alternating turns.</li>
-              <li><strong>Restore skills and fire startup hooks:</strong> Recover previously invoked skills from attachments so they survive compaction boundaries, then fire <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L556-L568"><code>SessionStart(resume)</code></a> so environment hooks inject today's repository state.</li>
-            </ol>
+            <h3>1.2 Two ways a preview can survive a restart</h3>
 
             <p>
-              <strong>Stripping an orphaned <code>tool_use</code> repairs conversation formatting while leaving files already written to disk intact; any command cut off mid-flight calls for manual confirmation before re-running.</strong>
-              If a shell command half-updated a file right before power loss, checking the file and <code>git status</code> confirms actual disk state first.
-            </p>
-
-            <h2>3. Restoring In-Memory Runtime State and <code>/resume</code> Hot-Switching</h2>
-            <p>
-              With messages cleaned, startup recovery hands off to
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L409-L551"><code>processResumedConversation()</code></a>
-              to rehydrate runtime state: switching back to the prior session ID, re-attaching the file write target, restoring cost totals, session metadata, subagent definitions, and git worktree bindings, and handing the replacement ledger and file history to the interactive UI.
+              <strong>One long result.</strong> Suppose <code>pnpm test</code> produces 50,000 characters.
+              That exceeds the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L420-L425">Bash limit of 30,000 characters</a> in the absence of a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L55-L77">tool-specific override</a>.
+              If Bash has saved the full output, it <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/tools/BashTool/BashTool.tsx#L589-L600">constructs the result block</a> with a path and preview.
+              Otherwise the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/tools/toolExecution.ts#L1403-L1418">shared result handler</a> can <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L301-L333">persist oversized text</a> and leaves the original in place if the write fails.
             </p>
 
             <p>
-              One small helper plays an outsized role here:
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1501-L1534"><code>adoptResumedSessionFile()</code></a>
-              points the writer straight back to the original session file immediately. Even if you resume, rename or tag the session, and exit without sending a prompt, those metadata updates persist safely to the original file.
+              After a successful save, the <code>tool_result</code> in M3 already contains a preview starting with <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L498-L505"><code>&lt;persisted-output&gt;</code></a>.
+              The aggregate budget <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L551-L571">skips that block</a>.
+              On restart the preview is in the message itself.
             </p>
 
             <p>
-              Switching from active session A to session B inside an already-open terminal via <code>/resume</code> performs a live hot-switch.
-              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1735-L1945"><code>REPL.resume()</code></a>
-              first runs <code>SessionEnd</code> hooks for session A, then runs <code>SessionStart(resume)</code> for session B, rebuilds file-read caches, replacement state, metadata, and worktree bindings, clears stale tool cards and draft input on screen, and swaps the visible transcript to B.
+              <strong>Several results in one message.</strong> Now suppose eight test shards each return 28,000 characters of eligible plain text, all seen for the first time.
+              They will <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L575-L638">merge into one API <code>user</code> message</a>.
+              Assume the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L436-L463">aggregate budget is enabled</a> with its <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/constants/toolLimits.ts#L35-L49">default limit of 200,000 characters</a>.
             </p>
 
-            <h2>4. Standard Resume vs. <code>--fork-session</code>: Separate Write Targets</h2>
+            <pre><code class="language-text">8 × 28,000 = 224,000  → above 200,000
+7 × 28,000 = 196,000  → select one for a preview</code></pre>
+
             <p>
-              Sometimes you want to leave yesterday's original session untouched and branch off from its progress to test a different fix—that is what <code>--fork-session</code> provides.
-              The two modes enforce a hard boundary on write targets and worktree ownership:
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L669-L692">selector</a> starts with the largest new result and subtracts its full size for estimation.
+              The 196,000 characters cover the seven intact results.
+              The request also includes the preview.
+              If two API messages carried four results each, each group would total 112,000 and neither would trigger a replacement.
             </p>
 
-            <figure class="figure">
-              <img
-                src="../assets/resume-write-targets.png"
-                alt="Standard resume adopts and appends to the original session file; --fork-session copies messages and replacement records into a new file while detaching original worktree ownership"
-              />
-              <figcaption>Standard resume continues appending to the original file; fork resume copies history and replacement records into a fresh file and releases the original worktree.</figcaption>
-            </figure>
+            <p>
+              This time the client changes <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L694-L726">a copy prepared for the model</a>.
+              The original message retains the full result.
+              Each <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L853-L874">successful replacement</a> carries the tool call ID and the exact preview string.
+              The interactive loop <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L365-L394">asynchronously appends</a> a <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1113-L1125"><code>content-replacement</code> entry</a>.
+              To reproduce the preview tomorrow, the client must match that entry to the original result.
+            </p>
+
+            <h2 id="2-reading-back-repairing-interrupted-tails-first">2. What happens to the interrupted Edit</h2>
+
+            <h3>2.1 Selecting the session and recovering related messages</h3>
+
+            <p>
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/main.tsx#L3109-L3146"><code>claude --continue</code></a> picks the latest eligible session in <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L2559-L2566">the current project directory</a>.
+              When <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L487-L527">background sessions are enabled and live sessions can be listed</a>, the client skips identified active noninteractive sessions.
+              For a known <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L3829-L3837">session ID in this project directory</a>, use <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/main.tsx#L3667-L3689"><code>claude --resume &lt;id&gt;</code></a>.
+            </p>
+
+            <p>
+              When resuming by ID, the client starts with the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L3899-L3926">latest main-session message</a>, follows <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L2069-L2094"><code>parentUuid</code></a> backward, and reverses the chain.
+              Each shard’s result may point to a different assistant fragment.
+              A single backward walk can miss siblings, so the client also <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L2122-L2189">groups fragments by response <code>message.id</code></a> and retrieves their associated results.
+            </p>
+
+            <h3>2.2 What a missing result tells you</h3>
+
+            <p>
+              The client restores skills from <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L533-L586">prior invocation attachments</a> before <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L164-L247">cleaning up the messages</a>.
+              M4 contains a single <code>Edit</code> call with no corresponding <code>tool_result</code>, so the client drops M4 from the restored history.
+              This filter requires <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/messages.ts#L2795-L2841">every call in that assistant message to be unresolved</a>.
+              A partially answered message survives.
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/services/api/claude.ts#L1298-L1301">request-time pairing check</a> can <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/messages.ts#L5118-L5137">insert synthetic error results</a> by default.
+            </p>
+
+            <p>
+              The cleanup also filters isolated thinking-only fragments and whitespace-only assistant messages.
+              M3 is now the last relevant message.
+              The client uses that position to <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L272-L333">classify the interruption</a>.
+            </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Resume Mode</th>
-                    <th>Session ID &amp; Write Target</th>
-                    <th>Why This Boundary Matters</th>
+                    <th>Last relevant message</th>
+                    <th>Recovery decision</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td>Standard <code>--continue</code> / <code>--resume</code></td>
-                    <td>Reuses the original ID and appends to the original file via <code>adoptResumedSessionFile()</code>.</td>
-                    <td>Continues the same task with unified messages, costs, and worktree ownership.</td>
+                    <td>An ordinary tool result like M3, or an attachment</td>
+                    <td>Interrupted turn. Add a continuation prompt</td>
                   </tr>
                   <tr>
-                    <td>Interactive <code>/resume</code></td>
-                    <td>Closes out the current session, switches to the target ID, and adopts the target file.</td>
-                    <td>Hot-switching clears outgoing session state completely before installing the target runtime.</td>
+                    <td>A plain user prompt awaiting a reply</td>
+                    <td>Keep the original prompt as the interrupted input</td>
                   </tr>
                   <tr>
-                    <td><code>--fork-session</code></td>
-                    <td>Keeps a brand-new ID, copies prior messages and replacement records into a new file, and clears <code>worktreeSession</code>.</td>
-                    <td>Keeps branched experiments separate from the original archive and avoids removing a worktree the original session still uses on exit.</td>
+                    <td>An ordinary assistant reply or a terminal tool result</td>
+                    <td>Turn complete</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
-            <details>
-              <summary>Source detail: recovery scope when passing a bare JSONL file path</summary>
-              <p>
-                Passing a raw JSONL path to <code>--resume</code> runs the <code>loadMessagesFromJsonlPath()</code> branch inside <code>loadConversationForResume()</code>,
-                extracting only the message list and session ID; file-history snapshots, large-output replacement ledgers, and extended metadata come from full log objects.
-                Additionally, <code>--continue</code> automatically skips sessions still running as active non-interactive background jobs so two processes never write into the same session at once.
-              </p>
-            </details>
+            <p>
+              In the first case the client appends <code>Continue from where you left off.</code> as a hidden user message.
+              If a user message is last, the client <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L164-L247">inserts a placeholder assistant reply</a> after it.
+              It then runs <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L533-L586"><code>SessionStart(resume)</code></a> and appends hook messages.
+              In <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/cli/print.ts#L1169-L1192">print mode</a>, if an interruption is detected and <code>CLAUDE_CODE_RESUME_INTERRUPTED_TURN</code> is set, the client can remove the prompt and placeholder and enqueue the prompt again.
+            </p>
+
+            <p>
+              <strong>Removing M4 from the history leaves any edits on disk intact.</strong> Check the directory and the diff before deciding whether to retry.
+            </p>
+
+            <pre><code class="language-bash">pwd
+git status --short
+git diff HEAD -- discount.ts</code></pre>
+
+            <h2 id="3-restoring-in-memory-runtime-state-and-resume-hot-switching">3. What the next request will contain</h2>
+
+            <h3>3.1 Matching previews to calls</h3>
+
+            <p>
+              The interactive client receives <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L505-L547">messages, file history snapshots, and replacement records</a>.
+              It extracts <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1971-L1993">file read information</a> from history and checks the feature flag when <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1503-L1505">initializing the budget</a>.
+              If enabled, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L938-L987">reconstruction</a> marks all candidate IDs in the loaded history as seen and restores previews for matching IDs.
+            </p>
+
+            <p>
+              For the eight shards, a matching record lets the next query <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L796-L814">reuse the stored preview</a> without rereading the log.
+              If the message survived but its replacement record never landed, the main session keeps the original as already seen.
+              Similar-looking transcripts can therefore produce requests of different lengths.
+            </p>
+
+            <p>
+              There is a narrower path in print mode.
+              When the client <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/cli/print.ts#L5074-L5078">passes a <code>.jsonl</code> path directly</a> to the loader, the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L416-L439">file reader</a> returns just messages and a session ID.
+              Previews embedded in individual results survive.
+              Separate replacement records, file history snapshots, and extended metadata come from the full session log.
+            </p>
+
+            <h3>3.2 Switching sessions with /resume</h3>
+
+            <p>
+              To switch from A to B, the interface prepares B’s messages, then <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1735-L1789">runs <code>SessionEnd</code> for A followed by <code>SessionStart(resume)</code> for B</a>.
+              It <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1799-L1880">restores file history and agent settings</a> and reads B’s costs before saving A’s, so a write can’t overwrite data it still needs to read.
+            </p>
+
+            <p>
+              After switching session IDs, the client resets the transcript destination, handles the worktree, and <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1907-L1935">rebuilds B’s replacement state</a> if the aggregate budget is active.
+              It then replaces the displayed messages and clears the old tool view and input field.
+            </p>
+
+            <h2 id="4-standard-resume-vs-fork-session-separate-write-targets">4. Trying a second fix independently</h2>
+
+            <p>
+              Suppose you want to keep the investigation and try a second discount algorithm.
+              Decide where the new conversation should go and where the code should change.
+            </p>
+
+            <figure class="figure">
+              <img
+                src="../assets/resume-write-targets.png"
+                alt="Ordinary resume appends to the original transcript. --fork-session writes messages and replacements under a new ID without adopting the original worktree."
+              />
+              <figcaption>Separate transcripts can still point two sessions at the same copy of <code>discount.ts</code>.</figcaption>
+            </figure>
+
+            <p>
+              Ordinary resume <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L435-L488">switches to the previous ID and restores saved costs</a>.
+              <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1509-L1534"><code>adoptResumedSessionFile()</code></a> points writes at the original transcript and appends metadata, so a title change can persist even if you exit before sending another message.
+              The <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/ResumeConversation.tsx#L220-L263">startup picker</a> also chooses the write destination based on whether you requested a fork.
+            </p>
+
+            <p>
+              With <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L435-L488"><code>--fork-session</code></a>, the new session keeps its fresh ID.
+              The interface writes the inherited messages to a new file, and the client separately copies the replacement records.
+              Both carry the new ID so another restart can retrieve the previews under the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L3682-L3693">same session ID</a>.
+            </p>
+
+            <p>
+              Ordinary resume tries to <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L326-L364">return to the saved worktree</a>.
+              A fresh worktree created at startup takes precedence.
+              If the old directory is inaccessible, its stale record is cleared.
+              A fork skips the original <code>worktreeSession</code> so its exit cleanup won’t remove a directory the original session still uses.
+              Starting in that directory can still expose the same file to both sessions.
+            </p>
+
+            <p>
+              To pick up yesterday’s discussion in a new worktree, choose an unused worktree name and run this command.
+            </p>
+
+            <pre><code class="language-bash">claude --worktree discount-review --resume --fork-session</code></pre>
+
+            <p>
+              The client changes directories first. The new directory’s own logs may not contain yesterday’s session. Omit the ID after <code>--resume</code> to open the <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/main.tsx#L3747-L3759">session picker</a> and choose the original conversation from <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/ResumeConversation.tsx#L178-L192">another worktree in the same repository</a>.
+            </p>
 
             <div class="note key-point">
               <p>
-                <strong>Takeaway:</strong> Combining append-only JSONL archives with four safeguards—persisted replacement ledgers, interrupted-tail cleanup, resume lifecycle hooks,
-                and distinct write targets for resume versus fork—ensures that after restarting your terminal, the screen makes sense, in-memory state aligns, cloud API calls stay valid,
-                and the prompt cache prefix in the final chapter stays intact.
+                <strong>Use <code>--fork-session</code> for a separate transcript.</strong> For a separate working copy as well, <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/main.tsx#L3810-L3812"><code>--worktree</code></a> <a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/setup.ts#L231-L278">creates and enters a worktree</a>.
+                Check the directory, branch, and diff before editing, especially if yesterday’s change was still uncommitted.
               </p>
             </div>
 
             <nav class="chapter-pager" aria-label="Chapter navigation">
               <a href="../hooks-lifecycle/">
                 <span class="pager-label">Previous · Part 8</span>
-                <span class="pager-title">← How Hooks Intercept Prompts, Tools, and Turn Completion</span>
+                <span class="pager-title">← What Claude Code Hooks Can Block</span>
               </a>
               <a class="pager-next" href="../prompt-cache-performance/">
                 <span class="pager-label">Next · Part 10</span>
-                <span class="pager-title">Why Long Sessions Reply in Seconds—or Suddenly Slow Down: Inside the Request Prefix →</span>
+                <span class="pager-title">How to Check Prompt Cache Hits When a Long Session Slows Down →</span>
               </a>
             </nav>
 
             <h2 id="sources">Sources &amp; Docs</h2>
             <ul class="source-list">
-              <li><a href="https://code.claude.com/docs/en/overview">Claude Code Official Overview</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useLogMessages.ts#L19-L115">useLogMessages.ts: incremental transcript logging</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1400-L1534">sessionStorage.ts: message chains, replacements, and file adoption</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L154-L595">conversationRecovery.ts: tail repair and session loading</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/main.tsx#L3101-L3690">main.tsx: --continue and --resume entrypoints</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L409-L551">sessionRestore.ts: runtime state and worktree restoration</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1735-L1945">REPL.tsx: interactive /resume hot-switch</a></li>
-              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/ResumeConversation.tsx#L180-L305">ResumeConversation.tsx: interactive picker recovery path</a></li>
+              <li><a href="https://code.claude.com/docs/en/overview">Claude Code overview</a></li>
+              <li><a href="https://code.claude.com/docs/en/cli-reference">CLI reference</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/hooks/useLogMessages.ts#L19-L89">When the interface logs only new messages</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L1400-L1449">Message deduplication and parent UUIDs</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L55-L77">Per-tool persistence thresholds</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L575-L638">Grouping results for one user message</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/query.ts#L365-L394">Applying the aggregate budget and recording replacements</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L487-L527">Selecting the session to resume</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionStorage.ts#L2122-L2189">Recovering parallel tool results</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/conversationRecovery.ts#L272-L333">Recognizing interrupted turns</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L435-L488">Resuming a session or seeding a fork</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/sessionRestore.ts#L326-L364">Restoring a worktree and handling missing paths</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/utils/toolResultStorage.ts#L938-L987">Rebuilding the map of tool call IDs to previews</a></li>
+              <li><a href="https://github.com/Rememorio/claude-code/blob/5a774a2b62d7949c1d94e0b726281554d7893cfd/src/screens/REPL.tsx#L1799-L1880">Costs, files, and worktrees during an interactive switch</a></li>
             </ul>
           </section>
         </article>
