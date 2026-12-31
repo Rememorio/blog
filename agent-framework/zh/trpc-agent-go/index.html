@@ -315,15 +315,14 @@ return true, nil</code></pre>
               </ul>
             </details>
 
-            <h2 id="context-compaction">六、Context Compaction：先瘦身工具载荷，顶不住再同步总结重建</h2>
+            <h2 id="context-compaction">六、Context Compaction：哪次请求能读到新摘要？</h2>
             <p>
-              当本次请求已经逼近模型上下文上限，等后台异步总结来不及救场。请求内减压分两级发力：
+              假设上一轮摘要还没覆盖那份 12 KB 的证书日志。今天继续排障，模型只需要检查结论。开启 <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/agent/llmagent/option.go#L1819-L1839"><code>llmagent.WithEnableContextCompaction(true)</code></a>（默认关闭），框架就能在组装请求时压缩旧工具结果。
             </p>
             <p>
-              <strong>第一级：三轮渐进清理工具结果（只改本次请求副本）。</strong>
-              旧工具输出的 12 KB 日志通常已被模型消费完，是最安全也最立竿见影的减重目标。
-              <code>compactIncrementEvents</code> 先浅拷贝事件切片，真要改写消息时再对嵌套 <code>Response</code> 做
-              <code>Clone()</code>，保证 Session 里的原始记录丝毫不变，然后按开销从低到高依次跑三轮
+              <strong>先压缩本轮请求里的工具结果。</strong>
+              <code>compactIncrementEvents</code> 先浅拷贝事件切片，改写消息时才对嵌套的 <code>Response</code> 调用 <code>Clone()</code>。
+              这样即使 12 KB 日志在本轮只剩一个占位符，Session 里的原文仍然完整。清理最多分三轮
               （<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/processor/context_compact.go#L21-L56">默认值与占位符</a>、
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/processor/context_compact.go#L294-L372"><code>compactIncrementEvents</code></a>）：
             </p>
@@ -333,21 +332,25 @@ return true, nil</code></pre>
               <li><strong>Pass 2（超大结果头尾截断）</strong>：显式开启后才生效（默认关闭），对当前请求里单个极端巨型结果保留头尾、中间加截断标记。</li>
             </ol>
             <p>
-              <strong>第二级：清完工具仍然过线（默认 70% 窗口），触发同步 Summary 并从快照重建请求。</strong>
-              <code>llmflow</code> 把当前完整请求作为父请求传给 cache-safe Summary（尽量复用前缀命中 prompt cache），
-              检查前后快照确认 Summary 边界确实前进后，回到 content processor 之前保存的请求快照重跑“读新摘要 → 投影边界后事件 → 清理工具结果”，
-              组装出更短的新 <code>model.Request</code> 再送给模型
-              （<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1924-L1989"><code>maybeCompactContextBeforeLLM</code></a>、
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1990-L2190"><code>runContextCompaction</code></a>、
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L2191-L2219"><code>rebuildRequestForContextCompaction</code></a>）。
-              摘要生成失败、边界没前进，或后续处理器无法重放时，框架沿用原请求。若只有持久化失败，已推进的内存摘要仍能缩短本次请求，框架同时记下警告。
+              <strong>本轮就要用新摘要时，先检查配置。</strong>会话服务需要配好摘要器，LLMAgent 还要打开 <code>llmagent.WithAddSessionSummary(true)</code>，并使用<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2257-L2269">完整时间线</a>（<code>TimelineFilterAll</code>）。
+              清理后消息的 token 数仍达到<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2506-L2577">阈值</a>（默认比例为上下文窗口的 70%）时，<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L1961-L2025"><code>llmflow</code></a> 会在调用模型前尝试一次同步摘要。
+              它把当前请求传给摘要器，便于复用缓存前缀。<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2469-L2488">摘要快照有更新</a>后，框架从内容处理前的快照<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2228-L2255">重建本轮请求</a>，读入新摘要，接上摘要边界之后的消息，再压缩工具结果。
+              如果摘要没有更新，或请求无法重建，框架沿用原请求。若只有持久化失败，内存里的新摘要仍能用于本轮，框架会<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2100-L2226">记录警告</a>。
             </p>
 
             <p>
-              假设昨天的证书检查留下了一大段日志。请求仍然超出预算时，根 LLMAgent 使用的 OpenAI Chat Completions 内置 MiddleOut 策略可能把历史裁到只剩系统提示和最新问题。
+              <strong>另一种情况是本轮直接发送，后台回补摘要。</strong>如果根 LLMAgent 通过 tRPC 的 OpenAI Chat Completions 适配器发送请求，内置的 <code>MiddleOut</code> 策略可能把超预算的请求裁到只剩系统提示和最新问题。
               如果 MySQL 或 Redis 已开启<a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/docs/mkdocs/zh/session/summary.md#L1433-L1446">异步分支摘要</a>，后台可以从裁剪前已选入请求的历史中回补摘要，保留最新一轮原文。本轮无需等待，队列满就跳过这次回补。
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/session/internal/summary/pre_tailoring_async.go#L98-L149">后台任务</a>最多调用两次摘要模型（含重试），每段摘要和游标一起保存。第二段失败时，第一段仍可供后续请求使用。要让模型读到它，需设置 <code>llmagent.WithAddSessionSummary(true)</code>。
             </p>
+            <figure class="figure">
+              <img
+                src="../assets/trpc-summary-timing.png"
+                width="1673" height="942" loading="lazy" decoding="async"
+                alt="同步摘要更新后可重建本轮请求。MiddleOut 裁剪后本轮直接发送，后台从裁剪前历史回补摘要，后续请求可按需带上。原始日志保留在 event-37。"
+              />
+              <figcaption>上路重建成功，本轮就能读到新摘要。下路本轮不等后台，后续请求开启摘要注入后可读到已保存的结果。原始日志仍在 <code>event-37</code>。</figcaption>
+            </figure>
 
             <h2>七、Session Recall：从原始账本精准找回被压掉的细节</h2>
             <p>
@@ -410,9 +413,7 @@ return true, nil</code></pre>
 
             <div class="note key-point">
               <p>
-                <strong>可带走的六步上下文治理顺序：</strong>
-                保留不可变的原始事件账本 → 每轮只投影模型当前需要的视图 → 优先把已消费的旧工具大载荷换成可回溯占位符 →
-                逼近窗口上限再推进滚动 Summary 并从快照重建请求 → 给模型暴露按需检索与分页加载工具 → 把跨会话事实和复用方法分别交给 Memory 与 Evolution。
+                <strong>回到证书排障。</strong>看到摘要里的“已排除网络问题”，模型就可以继续核对证书链。报告里还要写上证书序列号，这时再沿着 <code>event-37</code> 和 <code>cert-2</code> 读回原文。后两篇再看 Memory 怎样跨会话保存事实，Evolution 怎样把排查步骤变成可复用的技能。
               </p>
             </div>
 

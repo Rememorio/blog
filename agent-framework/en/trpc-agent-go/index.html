@@ -324,15 +324,14 @@ return true, nil</code></pre>
               </ul>
             </details>
 
-            <h2 id="context-compaction">6. Context Compaction: trim tool payloads first, then synchronously rebuild</h2>
+            <h2 id="context-compaction">6. Context Compaction: which request sees the new summary?</h2>
             <p>
-              When an active request approaches the context window, a queued background job arrives too late.
-              In-request compaction escalates across two stages:
+              Suppose the last summary hasn’t covered the 12 KB certificate log yet. Today the model needs only the verdict. Enable <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/agent/llmagent/option.go#L1819-L1839"><code>llmagent.WithEnableContextCompaction(true)</code></a> (off by default) to compact old tool results as the framework builds the request.
             </p>
             <p>
-              <strong>Stage 1: Three progressive tool-result passes (request copy only).</strong>
-              Consumed tool dumps are usually the fattest and safest bytes to shrink. <code>compactIncrementEvents</code> copies the
-              event slice and clones nested <code>Response</code> structs lazily on first mutation—leaving Session untouched—then runs
+              <strong>Compact tool results in the request copy first.</strong>
+              <code>compactIncrementEvents</code> copies the event slice and clones each nested <code>Response</code> only when modifying it.
+              Even if a placeholder replaces the entire 12 KB log in this request, the session keeps the original. Compaction runs
               up to three passes (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/processor/context_compact.go#L21-L56">constants &amp; placeholders</a>,
               <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/processor/context_compact.go#L294-L372"><code>compactIncrementEvents</code></a>):
             </p>
@@ -342,21 +341,25 @@ return true, nil</code></pre>
               <li><strong>Pass 2 (oversized truncation)</strong>: opt-in only (disabled by default); keeps head and tail of extreme single payloads inside the current turn.</li>
             </ol>
             <p>
-              <strong>Stage 2: Synchronous Summary and snapshot rebuild (default 70% window).</strong>
-              If projected tokens still exceed the threshold, <code>llmflow</code> hands the current request as a parent to cache-safe Summary
-              (preserving stable prefixes for prompt caching), verifies that the Summary boundary actually advanced, and replays content
-              projection plus tool compaction from a pre-content request snapshot
-              (<a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1924-L1989"><code>maybeCompactContextBeforeLLM</code></a>,
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L1990-L2190"><code>runContextCompaction</code></a>,
-              <a href="https://github.com/trpc-group/trpc-agent-go/blob/6f57fd342d0813e33cd0fa762bf47856b98cc896/internal/flow/llmflow/llmflow.go#L2191-L2219"><code>rebuildRequestForContextCompaction</code></a>).
-              If summarization fails, the boundary stays put, or downstream processors cannot replay, the framework keeps the original request. If only persistence fails, the updated in-memory summary can still shorten this request and the framework logs a warning.
+              <strong>To use a fresh summary in this request, check the configuration.</strong> Configure a summarizer on the session service, enable <code>llmagent.WithAddSessionSummary(true)</code>, and use the <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2257-L2269">full timeline</a> (<code>TimelineFilterAll</code>).
+              If the messages still reach the <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2506-L2577">token threshold</a> (default ratio 70% of the context window), <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L1961-L2025"><code>llmflow</code></a> tries one synchronous refresh before calling the model.
+              It passes the current request to the summarizer so it can reuse a cached prefix. Once the <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2469-L2488">summary snapshot changes</a>, the framework <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2228-L2255">rebuilds this request</a> from a snapshot taken before content processing. It reads the new summary, appends messages after the cutoff, and compacts tool results again.
+              If the summary stays unchanged or the request cannot be rebuilt, the original request proceeds. If only persistence fails, the framework can still use the new in-memory summary for this request and <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/internal/flow/llmflow/llmflow.go#L2100-L2226">logs a warning</a>.
             </p>
 
             <p>
-              Suppose yesterday’s certificate check produced a long log. If the request is still over budget, the built-in MiddleOut strategy for OpenAI Chat Completions on the root LLMAgent may trim the history down to just the system prompt and the latest question.
+              <strong>A different path sends the request immediately.</strong> Suppose the root LLMAgent uses tRPC’s OpenAI Chat Completions adapter. Its built-in <code>MiddleOut</code> strategy can trim an over-budget request down to the system prompt and the latest question.
               With <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/docs/mkdocs/en/session/summary.md#L1520-L1552">asynchronous branch summaries</a> enabled on MySQL or Redis, a worker can summarize history selected before trimming and leave the latest turn intact. The current request proceeds without waiting. A full queue skips the job.
               Each <a href="https://github.com/trpc-group/trpc-agent-go/blob/84401c34c5e6b9dc760e31b7e9ca717db3500a81/session/internal/summary/pre_tailoring_async.go#L98-L149">background job</a> gets at most two summary model calls, including retries. Each segment and its cursor are saved together. If the second segment fails, later requests can still use the first. Set <code>llmagent.WithAddSessionSummary(true)</code> to include it.
             </p>
+            <figure class="figure">
+              <img
+                src="../assets/trpc-summary-timing.png"
+                width="1673" height="942" loading="lazy" decoding="async"
+                alt="A synchronous refresh can rebuild the current request. With MiddleOut, the trimmed request proceeds while a worker summarizes the pre-trim history for later requests. The log remains in event-37."
+              />
+              <figcaption>A successful rebuild includes the new summary in this request. The lower path sends the trimmed request immediately. Later requests can include the saved summary when enabled. Both paths preserve the log in <code>event-37</code>.</figcaption>
+            </figure>
 
             <h2>7. Session Recall: recover exact facts from the raw ledger</h2>
             <p>
@@ -421,10 +424,7 @@ Step 2: session_load(event_id="event-37", tool_call_id="cert-2", before=1, after
 
             <div class="note key-point">
               <p>
-                <strong>Portable six-step order for any agent runtime:</strong>
-                preserve an immutable event ledger → project only what the current turn needs → replace consumed large tool payloads with
-                traceable placeholders → trigger rolling Summary and snapshot rebuild near the window ceiling → expose search and paged load
-                for exact recovery → delegate cross-session facts and reusable procedures to dedicated Memory and Evolution owners.
+                <strong>Back to the certificate.</strong> With network issues ruled out in the summary, the model can focus on the certificate chain. To quote the certificate’s serial number in the report, follow <code>event-37</code> and <code>cert-2</code> back to the log. The next two chapters cover the facts to remember across sessions (Memory) and the investigation steps worth reusing (Evolution).
               </p>
             </div>
 
